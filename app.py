@@ -885,6 +885,27 @@ if os.path.exists(ml_file):
         audit_raw = pd.read_csv(ml_file)
         audit_raw['home_team'] = audit_raw['home_team'].replace(NFL_ABBR_MAP)
         audit_raw['away_team'] = audit_raw['away_team'].replace(NFL_ABBR_MAP)
+        audit_raw['week'] = pd.to_numeric(audit_raw['week'], errors='coerce')
+
+        # Backfill live completed results from nflverse schedule up through current week
+        if not official_schedule.empty and 'game_id' in official_schedule.columns and 'game_id' in audit_raw.columns:
+            live_results = official_schedule[['game_id', 'result']].rename(columns={'result': 'live_result'})
+            audit_raw = audit_raw.merge(live_results, on='game_id', how='left')
+            if 'result' in audit_raw.columns:
+                audit_raw['result'] = audit_raw['result'].combine_first(audit_raw['live_result'])
+            else:
+                audit_raw['result'] = audit_raw['live_result']
+            audit_raw.drop(columns=['live_result'], inplace=True)
+
+        # Alert if weekly_predictions.csv itself is missing recent weeks
+        curr_yr_preds = audit_raw[(audit_raw['season'] == CURRENT_YEAR) & (audit_raw['week'].notna())]
+        max_pred_week = int(curr_yr_preds['week'].max()) if not curr_yr_preds.empty else 0
+        if max_pred_week < DEFAULT_WEEK:
+            st.warning(
+                f"⚠️ `weekly_predictions.csv` only contains model predictions through **Week {max_pred_week}** "
+                f"(current NFL week: **Week {DEFAULT_WEEK}**). Run or update `update_model.py` in GitHub Actions "
+                f"to generate Weeks {max_pred_week + 1}–{DEFAULT_WEEK}."
+            )
 
         tab_team, tab_league, tab_brain = st.tabs([
             f"🔎 {st.session_state.selected_team} Audit",
@@ -896,7 +917,9 @@ if os.path.exists(ml_file):
         with tab_team:
             t_games = audit_raw[
                 ((audit_raw['home_team'] == selected_abbr) | (audit_raw['away_team'] == selected_abbr)) &
-                (audit_raw['result'].notna()) & (audit_raw['season'] == CURRENT_YEAR)
+                (audit_raw['result'].notna()) &
+                (audit_raw['week'].notna()) &
+                (audit_raw['season'] == CURRENT_YEAR)
             ].sort_values('week')
 
             if not t_games.empty:
@@ -926,7 +949,7 @@ if os.path.exists(ml_file):
                                 vegas_proj = float(raw_spread if is_h else -raw_spread)
 
                     audit_records.append({
-                        "Week": f"Wk {int(r['week'])}",
+                        "Week": f"Wk {int(r['week']):02d}",
                         "Model Expectation": round(model_proj, 1),
                         "Actual Outcome": round(actual_margin, 1),
                         "Vegas Line (Reference)": round(vegas_proj, 1) if vegas_proj is not None else "N/A"
@@ -951,7 +974,11 @@ if os.path.exists(ml_file):
 
         # --- TAB 2: LEAGUE-WIDE MACRO AUDIT ---
         with tab_league:
-            macro_games = audit_raw[audit_raw['result'].notna() & (audit_raw['season'] == CURRENT_YEAR)].copy()
+            macro_games = audit_raw[
+                (audit_raw['result'].notna()) &
+                (audit_raw['week'].notna()) &
+                (audit_raw['season'] == CURRENT_YEAR)
+            ].copy()
             if not macro_games.empty:
                 macro_games['abs_err'] = abs(macro_games['result'] - macro_games['model_margin'])
                 def check_win(row):
