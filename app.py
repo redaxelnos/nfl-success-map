@@ -32,12 +32,18 @@ st.set_page_config(
 
 st.title(f"Official NFL Schedule, Distance Travel & Intelligence Hub ({CURRENT_YEAR})")
 st.markdown(
-    "**Click any team's logo on the map** or use the sidebar dropdown to inspect "
-    "official schedules, stadium facility profiles, exact travel distances, team news vitals, and "
-    "interactive simulation sliders."
+    "**Tap any team's logo on the map** for instant stadium and ranking vitals without resetting your view, "
+    "or use the team dropdown to inspect full schedules, travel distances, live win probabilities, and model audits."
 )
 
 NFL_ABBR_MAP = {"LA": "LAR", "OAK": "LV", "SD": "LAC", "WSH": "WAS", "STL": "LAR"}
+
+def safe_int(val, default=0):
+    try:
+        f = float(val)
+        return default if math.isnan(f) else int(f)
+    except Exception:
+        return default
 
 def load_team_data():
     base_data = [
@@ -279,7 +285,7 @@ def load_live_rosters_and_meta():
         return pd.DataFrame(), {}
 
 # =====================================================================
-# SIDEBAR SETUP (SYNCED WITH MAP WITHOUT EXTRA RERUNS)
+# SIDEBAR & INLINE TEAM SELECTOR SYNC
 # =====================================================================
 team_names = df_teams["team"].tolist()
 
@@ -287,17 +293,16 @@ if "selected_team" not in st.session_state:
     st.session_state.selected_team = "Kansas City Chiefs"
 if "sidebar_team_select" not in st.session_state:
     st.session_state.sidebar_team_select = st.session_state.selected_team
-if "last_map_click" not in st.session_state:
-    st.session_state.last_map_click = None
-
-# Apply any fallback map selection before instantiating the selectbox
-if st.session_state.get("pending_team") in team_names:
-    st.session_state.selected_team = st.session_state.pending_team
-    st.session_state.sidebar_team_select = st.session_state.pending_team
-    st.session_state.pending_team = None
+if "main_team_select" not in st.session_state:
+    st.session_state.main_team_select = st.session_state.selected_team
 
 def on_sidebar_team_change():
     st.session_state.selected_team = st.session_state.sidebar_team_select
+    st.session_state.main_team_select = st.session_state.sidebar_team_select
+
+def on_main_team_change():
+    st.session_state.selected_team = st.session_state.main_team_select
+    st.session_state.sidebar_team_select = st.session_state.main_team_select
 
 st.sidebar.title("Matchup & Vitals Hub")
 st.sidebar.selectbox(
@@ -310,12 +315,9 @@ st.sidebar.selectbox(
 team_df_row = df_teams[df_teams["team"] == st.session_state.selected_team].iloc[0]
 selected_abbr = team_df_row["abbr"]
 
-try:
-    to_display = f"{int(float(team_df_row.get('TO', 0))):+d}"
-    off_rank = f"#{int(float(team_df_row.get('Off', 1)))}"
-    def_rank = f"#{int(float(team_df_row.get('Def', 1)))}"
-except Exception:
-    to_display, off_rank, def_rank = "0", "N/A", "N/A"
+to_display = f"{safe_int(team_df_row.get('TO', 0), 0):+d}"
+off_rank = f"#{safe_int(team_df_row.get('Off', 1), 1)}"
+def_rank = f"#{safe_int(team_df_row.get('Def', 1), 1)}"
 
 sos_val = team_df_row.get("SOS", ".500")
 sos_display = "N/A" if pd.isna(sos_val) or str(sos_val).lower() == "nan" else str(sos_val)
@@ -331,7 +333,7 @@ with st.sidebar.expander("🏟️ Stadium & Facility Profile", expanded=False):
     st.markdown(f"**Venue:** `{team_df_row.get('stadium', 'N/A')}`")
     st.markdown(f"**Field Surface:** `{team_df_row.get('surface', 'N/A')}`")
     st.markdown(f"**Roof Type:** `{team_df_row.get('roof', 'N/A')}`")
-    st.markdown(f"**Capacity:** `{int(team_df_row.get('capacity', 0)):,} seats`")
+    st.markdown(f"**Capacity:** `{safe_int(team_df_row.get('capacity', 0), 0):,} seats`")
 
 with st.sidebar.expander("📰 Live Team Vitals & News", expanded=False):
     news_dict = load_team_news(selected_abbr, CURRENT_YEAR)
@@ -607,35 +609,37 @@ if not m_df.empty and 'date' in m_df.columns and len(m_df) > 1:
         st.line_chart(m_df.set_index('date')[['Accuracy %']])
 
 # =====================================================================
-# CARTO MAP (WITH API KEY — NO RESET ON CLICK/PAN/ZOOM)
+# CARTO MAP (ZERO RERUN / ZERO RESET ON PAN, ZOOM, OR CLICK)
 # =====================================================================
 st.markdown("---")
 st.subheader("Interactive NFL Landscape")
-st.caption(f"Active Team: **{st.session_state.selected_team}** (tap any logo once to switch — zoom & pan stay locked)")
+
+st.selectbox(
+    "Active Team (updates sidebar & audit tabs):",
+    team_names,
+    key="main_team_select",
+    on_change=on_main_team_change,
+)
 
 @st.cache_resource
 def build_nfl_map(team_markers_tuple):
     carto_url = "https://basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}.png?key=cb1_4ew2_1_646e85d599c5a7794c05b4ea"
     m = folium.Map(location=[39.8283, -98.5795], zoom_start=4, tiles=carto_url, attr="CARTO")
-    for team, lat, lon, logo_url, base_playoff in team_markers_tuple:
-        icon = folium.CustomIcon(logo_url, icon_size=(35, 35))
-        popup_text = f"<b>{team}</b><br>Base Playoff Odds: {base_playoff}%"
+    for team, lat, lon, logo_url, off_r, def_r, to_m, sos, base_p, stadium in team_markers_tuple:
+        icon = folium.CustomIcon(logo_url, icon_size=(32, 32))
+        popup_html = (
+            f"<b>{team}</b><br>"
+            f"Off: #{off_r} | Def: #{def_r} | TO: {to_m}<br>"
+            f"SOS: {sos} | Base Playoff: {base_p}%<br>"
+            f"<small>{stadium}</small>"
+        )
         folium.Marker(
             location=[lat, lon],
             icon=icon,
             tooltip=team,
-            popup=folium.Popup(popup_text, max_width=300),
+            popup=folium.Popup(popup_html, max_width=240),
         ).add_to(m)
     return m
-
-def sync_team_from_map():
-    map_state = st.session_state.get("fully_loaded_map")
-    if isinstance(map_state, dict):
-        clicked = map_state.get("last_object_clicked_tooltip")
-        if clicked in team_names and clicked != st.session_state.get("last_map_click"):
-            st.session_state.last_map_click = clicked
-            st.session_state.selected_team = clicked
-            st.session_state.sidebar_team_select = clicked
 
 marker_signature = tuple(
     (
@@ -643,31 +647,29 @@ marker_signature = tuple(
         float(row["lat"]),
         float(row["lon"]),
         row["logo_url"],
+        safe_int(row.get("Off", 16), 16),
+        safe_int(row.get("Def", 16), 16),
+        f"{safe_int(row.get('TO', 0), 0):+d}",
+        "N/A" if pd.isna(row.get("SOS")) else str(row.get("SOS")),
         round(float(row["BasePlayoff"]), 1) if pd.notna(row.get("BasePlayoff")) else 50.0,
+        str(row.get("stadium", "")),
     )
     for _, row in df_teams.iterrows()
 )
+
 m = build_nfl_map(marker_signature)
 
 folium_kwargs = {
-    "width": 900,
     "height": 500,
     "key": "fully_loaded_map",
-    "returned_objects": ["last_object_clicked_tooltip"],
+    "returned_objects": [],
 }
-if "on_change" in inspect.signature(st_folium).parameters:
-    folium_kwargs["on_change"] = sync_team_from_map
+if "use_container_width" in inspect.signature(st_folium).parameters:
+    folium_kwargs["use_container_width"] = True
+else:
+    folium_kwargs["width"] = 700
 
-output = st_folium(m, **folium_kwargs)
-
-# Fallback for older streamlit-folium versions without on_change
-if output and output.get("last_object_clicked_tooltip"):
-    clicked_name = output["last_object_clicked_tooltip"]
-    if clicked_name in team_names and clicked_name != st.session_state.get("last_map_click"):
-        st.session_state.last_map_click = clicked_name
-        if clicked_name != st.session_state.selected_team:
-            st.session_state.pending_team = clicked_name
-            st.rerun()
+st_folium(m, **folium_kwargs)
 
 # =====================================================================
 # ZERO-SUM FANTASY COMMAND CENTER & MANAGERIAL AUDIT
