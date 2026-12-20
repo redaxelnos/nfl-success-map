@@ -1,6 +1,7 @@
 import os
 import math
 import json
+import inspect
 import datetime
 import requests
 import folium
@@ -278,17 +279,33 @@ def load_live_rosters_and_meta():
         return pd.DataFrame(), {}
 
 # =====================================================================
-# SIDEBAR SETUP
+# SIDEBAR SETUP (SYNCED WITH MAP WITHOUT EXTRA RERUNS)
 # =====================================================================
+team_names = df_teams["team"].tolist()
+
 if "selected_team" not in st.session_state:
     st.session_state.selected_team = "Kansas City Chiefs"
-team_names = df_teams["team"].tolist()
+if "sidebar_team_select" not in st.session_state:
+    st.session_state.sidebar_team_select = st.session_state.selected_team
+if "last_map_click" not in st.session_state:
+    st.session_state.last_map_click = None
+
+# Apply any fallback map selection before instantiating the selectbox
+if st.session_state.get("pending_team") in team_names:
+    st.session_state.selected_team = st.session_state.pending_team
+    st.session_state.sidebar_team_select = st.session_state.pending_team
+    st.session_state.pending_team = None
+
+def on_sidebar_team_change():
+    st.session_state.selected_team = st.session_state.sidebar_team_select
+
 st.sidebar.title("Matchup & Vitals Hub")
-current_index = team_names.index(st.session_state.selected_team)
-selected_name = st.sidebar.selectbox("Select Team", team_names, index=current_index)
-if selected_name != st.session_state.selected_team:
-    st.session_state.selected_team = selected_name
-    st.rerun()
+st.sidebar.selectbox(
+    "Select Team",
+    team_names,
+    key="sidebar_team_select",
+    on_change=on_sidebar_team_change,
+)
 
 team_df_row = df_teams[df_teams["team"] == st.session_state.selected_team].iloc[0]
 selected_abbr = team_df_row["abbr"]
@@ -337,6 +354,8 @@ trv_val = st.sidebar.slider("Travel Fatigue Multiplier", 0, 10, 0)
 def calculate_adjusted_playoff(row, current_abbr, inj, wea, trv):
     try:
         base = float(row.get("BasePlayoff", 50.0))
+        if math.isnan(base):
+            base = 50.0
     except Exception:
         base = 50.0
     if row["abbr"] == current_abbr:
@@ -588,25 +607,67 @@ if not m_df.empty and 'date' in m_df.columns and len(m_df) > 1:
         st.line_chart(m_df.set_index('date')[['Accuracy %']])
 
 # =====================================================================
-# CARTO MAP (WITH API KEY)
+# CARTO MAP (WITH API KEY — NO RESET ON CLICK/PAN/ZOOM)
 # =====================================================================
 st.markdown("---")
 st.subheader("Interactive NFL Landscape")
+st.caption(f"Active Team: **{st.session_state.selected_team}** (tap any logo once to switch — zoom & pan stay locked)")
 
-carto_url = "https://basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}.png?key=cb1_4ew2_1_646e85d599c5a7794c05b4ea"
-m = folium.Map(location=[39.8283, -98.5795], zoom_start=4, tiles=carto_url, attr="CARTO")
+@st.cache_resource
+def build_nfl_map(team_markers_tuple):
+    carto_url = "https://basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}.png?key=cb1_4ew2_1_646e85d599c5a7794c05b4ea"
+    m = folium.Map(location=[39.8283, -98.5795], zoom_start=4, tiles=carto_url, attr="CARTO")
+    for team, lat, lon, logo_url, base_playoff in team_markers_tuple:
+        icon = folium.CustomIcon(logo_url, icon_size=(35, 35))
+        popup_text = f"<b>{team}</b><br>Base Playoff Odds: {base_playoff}%"
+        folium.Marker(
+            location=[lat, lon],
+            icon=icon,
+            tooltip=team,
+            popup=folium.Popup(popup_text, max_width=300),
+        ).add_to(m)
+    return m
 
-for _, row in df_teams.iterrows():
-    icon = folium.CustomIcon(row["logo_url"], icon_size=(35, 35))
-    popup_text = f"<b>{row['team']}</b><br>Playoff Odds: {row.get('adjusted_playoff', 50.0)}%"
-    folium.Marker(location=[row["lat"], row["lon"]], icon=icon, tooltip=row["team"], popup=folium.Popup(popup_text, max_width=300)).add_to(m)
+def sync_team_from_map():
+    map_state = st.session_state.get("fully_loaded_map")
+    if isinstance(map_state, dict):
+        clicked = map_state.get("last_object_clicked_tooltip")
+        if clicked in team_names and clicked != st.session_state.get("last_map_click"):
+            st.session_state.last_map_click = clicked
+            st.session_state.selected_team = clicked
+            st.session_state.sidebar_team_select = clicked
 
-output = st_folium(m, width=900, height=500, key="fully_loaded_map")
+marker_signature = tuple(
+    (
+        row["team"],
+        float(row["lat"]),
+        float(row["lon"]),
+        row["logo_url"],
+        round(float(row["BasePlayoff"]), 1) if pd.notna(row.get("BasePlayoff")) else 50.0,
+    )
+    for _, row in df_teams.iterrows()
+)
+m = build_nfl_map(marker_signature)
+
+folium_kwargs = {
+    "width": 900,
+    "height": 500,
+    "key": "fully_loaded_map",
+    "returned_objects": ["last_object_clicked_tooltip"],
+}
+if "on_change" in inspect.signature(st_folium).parameters:
+    folium_kwargs["on_change"] = sync_team_from_map
+
+output = st_folium(m, **folium_kwargs)
+
+# Fallback for older streamlit-folium versions without on_change
 if output and output.get("last_object_clicked_tooltip"):
     clicked_name = output["last_object_clicked_tooltip"]
-    if clicked_name in team_names and clicked_name != st.session_state.selected_team:
-        st.session_state.selected_team = clicked_name
-        st.rerun()
+    if clicked_name in team_names and clicked_name != st.session_state.get("last_map_click"):
+        st.session_state.last_map_click = clicked_name
+        if clicked_name != st.session_state.selected_team:
+            st.session_state.pending_team = clicked_name
+            st.rerun()
 
 # =====================================================================
 # ZERO-SUM FANTASY COMMAND CENTER & MANAGERIAL AUDIT
