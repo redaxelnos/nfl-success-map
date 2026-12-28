@@ -50,6 +50,15 @@ vercel_analytics_script = """
 """
 html(vercel_analytics_script, height=0)
 
+# Vercel injects this route when Speed Insights is enabled for the project.
+speed_insights_script = """
+<script>
+  window.si = window.si || function () { (window.siq = window.siq || []).push(arguments); };
+</script>
+<script defer src="/_vercel/speed-insights/script.js"></script>
+"""
+html(speed_insights_script, height=0)
+
 NFL_ABBR_MAP = {"LA": "LAR", "OAK": "LV", "SD": "LAC", "WSH": "WAS", "STL": "LAR"}
 
 def safe_int(val, default=0):
