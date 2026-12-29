@@ -1,9 +1,35 @@
 import json
+import logging
 import os
 from collections.abc import Mapping
 
 import pandas as pd
 from yahoo_oauth import OAuth2
+
+logger = logging.getLogger(__name__)
+
+ROSTER_COLUMNS = [
+    "League",
+    "Fantasy_Team",
+    "Player",
+    "NFL_Team",
+    "Real_Pos",
+    "Fantasy_Slot",
+    "Health_Status",
+    "Player_ID",
+]
+
+DEFAULT_LEAGUE_SETTINGS = {
+    "IR": 1,
+    "BN": 6,
+    "QB": 1,
+    "RB": 2,
+    "WR": 2,
+    "TE": 1,
+    "W/R/T": 1,
+    "K": 1,
+    "DEF": 1,
+}
 
 REQUIRED_OAUTH_FIELDS = (
     "consumer_key",
@@ -12,6 +38,45 @@ REQUIRED_OAUTH_FIELDS = (
     "refresh_token",
     "token_type",
 )
+
+
+def parse_allowed_league_ids(raw_allowlist):
+    """Normalizes an optional league ID allowlist (str or iterable) into a set of strings."""
+    if raw_allowlist is None:
+        return set()
+    if isinstance(raw_allowlist, str):
+        items = raw_allowlist.split(",")
+    elif isinstance(raw_allowlist, (list, tuple, set)):
+        items = raw_allowlist
+    else:
+        items = [raw_allowlist]
+    return {str(item).strip() for item in items if str(item).strip()}
+
+
+def get_allowed_league_ids(explicit_allowlist=None):
+    """Resolves optional Yahoo league ID allowlist from argument, env vars, or Streamlit secrets."""
+    if explicit_allowlist is not None:
+        return parse_allowed_league_ids(explicit_allowlist)
+
+    for env_key in ("YAHOO_ALLOWED_LEAGUE_IDS", "YAHOO_LEAGUE_ALLOWLIST"):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            return parse_allowed_league_ids(env_val)
+
+    try:
+        import streamlit as st
+
+        if "yahoo" in st.secrets:
+            yahoo_sec = st.secrets["yahoo"]
+            if "allowed_league_ids" in yahoo_sec:
+                return parse_allowed_league_ids(yahoo_sec["allowed_league_ids"])
+        for secret_key in ("YAHOO_ALLOWED_LEAGUE_IDS", "YAHOO_LEAGUE_ALLOWLIST"):
+            if secret_key in st.secrets:
+                return parse_allowed_league_ids(st.secrets[secret_key])
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Streamlit secrets unavailable for league allowlist: %s", exc)
+
+    return set()
 
 
 def _normalize_oauth_credentials(oauth_credentials):
@@ -84,24 +149,63 @@ def get_authenticated_session(oauth_credentials):
         oauth.session = oauth.oauth.get_session(token=oauth.access_token)
     return oauth
 
-def fetch_league_settings(oauth, league_key):
-    """Dynamically queries roster slot constraints (e.g., exact IR and BN limits)."""
+
+def _extract_league_name(league_payload, fallback_name):
+    """Extracts the league name from Yahoo's league metadata payload."""
+    if isinstance(league_payload, list) and league_payload:
+        meta = league_payload[0]
+        if isinstance(meta, dict) and meta.get("name"):
+            return str(meta["name"]).strip()
+        if isinstance(meta, list):
+            for item in meta:
+                if isinstance(item, dict) and item.get("name"):
+                    return str(item["name"]).strip()
+    elif isinstance(league_payload, dict) and league_payload.get("name"):
+        return str(league_payload["name"]).strip()
+    return fallback_name
+
+
+def _extract_roster_limits(league_payload):
+    """Extracts roster slot limits from Yahoo's league settings payload."""
+    if isinstance(league_payload, list) and len(league_payload) > 1:
+        settings_block = league_payload[1]
+        if isinstance(settings_block, dict) and "settings" in settings_block:
+            settings_list = settings_block["settings"]
+            if isinstance(settings_list, list) and settings_list:
+                roster_positions = settings_list[0].get("roster_positions", [])
+                limits = {}
+                for pos_obj in roster_positions:
+                    p_info = pos_obj.get("roster_position", {})
+                    pos = p_info.get("position")
+                    if pos:
+                        limits[pos] = int(p_info.get("count", 0))
+                if limits:
+                    return limits
+    return dict(DEFAULT_LEAGUE_SETTINGS)
+
+
+def fetch_league_details(oauth, league_key, fallback_name=None):
+    """Queries Yahoo league metadata and roster slot limits in a single API call."""
+    default_name = fallback_name or f"League {league_key.split('.l.')[-1]}"
     url = f"https://fantasysports.yahooapis.com/fantasy/v2/league/{league_key}/settings?format=json"
     try:
         res = oauth.session.get(url, timeout=10)
         if res.status_code == 200:
             data = res.json()
-            roster_positions = data['fantasy_content']['league'][1]['settings'][0]['roster_positions']
-            limits = {}
-            for pos_obj in roster_positions:
-                p_info = pos_obj.get('roster_position', {})
-                pos = p_info.get('position')
-                count = int(p_info.get('count', 0))
-                limits[pos] = count
-            return limits
-    except Exception:
-        pass
-    return {"IR": 1, "BN": 6, "QB": 1, "RB": 2, "WR": 2, "TE": 1, "W/R/T": 1, "K": 1, "DEF": 1}
+            league_payload = data.get("fantasy_content", {}).get("league", [])
+            league_name = _extract_league_name(league_payload, default_name)
+            limits = _extract_roster_limits(league_payload)
+            return league_name, limits
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Failed to fetch Yahoo league details for %s: %s", league_key, exc)
+    return default_name, dict(DEFAULT_LEAGUE_SETTINGS)
+
+
+def fetch_league_settings(oauth, league_key):
+    """Dynamically queries roster slot constraints (e.g., exact IR and BN limits)."""
+    _, limits = fetch_league_details(oauth, league_key)
+    return limits
+
 
 def fetch_top_available_players(oauth, league_key, position="QB", count=4):
     """Scans the waiver wire and free agent pool for top-ranked replacement assets."""
@@ -120,58 +224,64 @@ def fetch_top_available_players(oauth, league_key, position="QB", count=4):
                 pos = next((i['primary_position'] for i in p_entry if isinstance(i, dict) and 'primary_position' in i), position)
                 status = next((i['status'] for i in p_entry if isinstance(i, dict) and 'status' in i), "Healthy")
                 available.append({"Player": name, "NFL_Team": team, "Position": pos, "Status": status})
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Failed to fetch Yahoo waivers for %s (%s): %s", league_key, position, exc)
     return available
 
-def fetch_complete_fantasy_state(oauth_credentials):
-    """Primary execution pipeline using the safe /roster endpoint."""
+def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None):
+    """Primary execution pipeline fetching all authenticated NFL leagues (or an optional allowlist)."""
     oauth = get_authenticated_session(oauth_credentials)
-    
+    allowlist = get_allowed_league_ids(allowed_league_ids)
     url = "https://fantasysports.yahooapis.com/fantasy/v2/users;use_login=1/games;game_keys=nfl/teams/roster?format=json"
     response = oauth.session.get(url, timeout=12)
-    
+
     if response.status_code != 200:
         raise ConnectionError(f"Yahoo API Error {response.status_code}: {response.text}")
-        
+
     data = response.json()
     teams_data = data['fantasy_content']['users']['0']['user'][1]['games']['0']['game'][1]['teams']
-    
+
     roster_rows = []
     league_meta = {}
+    league_key_to_name = {}
 
-    for team_idx in range(teams_data['count']):
+    for team_idx in range(teams_data.get('count', 0)):
         team = teams_data[str(team_idx)]['team']
         team_key = team[0][0]['team_key']
         league_id = team_key.split('.l.')[1].split('.t.')[0]
         league_key = team_key.rsplit('.t.', 1)[0]
         team_name = next((item['name'] for item in team[0] if isinstance(item, dict) and 'name' in item), "Unknown")
 
-        if league_id == "859017":
-            league_name = "KP league"
-        elif league_id == "341689":
-            league_name = "League ICT 2.0"
-        else:
+        if allowlist and league_id not in allowlist:
             continue
 
-        if league_name not in league_meta:
-            settings = fetch_league_settings(oauth, league_key)
+        if league_key in league_key_to_name:
+            league_name = league_key_to_name[league_key]
+        else:
+            fallback_name = f"League {league_id}"
+            resolved_name, settings = fetch_league_details(oauth, league_key, fallback_name=fallback_name)
+            league_name = resolved_name
+            if league_name in league_meta and league_meta[league_name].get("league_key") != league_key:
+                league_name = f"{resolved_name} ({league_id})"
+            league_key_to_name[league_key] = league_name
+
             waiver_qbs = fetch_top_available_players(oauth, league_key, position="QB", count=3)
             waiver_rbs = fetch_top_available_players(oauth, league_key, position="RB", count=3)
             waiver_wrs = fetch_top_available_players(oauth, league_key, position="WR", count=3)
             league_meta[league_name] = {
                 "league_key": league_key,
+                "league_id": league_id,
                 "settings": settings,
-                "waivers": {"QB": waiver_qbs, "RB": waiver_rbs, "WR": waiver_wrs}
+                "waivers": {"QB": waiver_qbs, "RB": waiver_rbs, "WR": waiver_wrs},
             }
 
         roster_container = next((item for item in team if isinstance(item, dict) and 'roster' in item), None)
         if not roster_container:
             continue
-            
+
         roster_data = roster_container['roster']['0']['players']
-        
-        for p_idx in range(roster_data['count']):
+
+        for p_idx in range(roster_data.get('count', 0)):
             player = roster_data[str(p_idx)]['player']
             details = player[0]
 
@@ -192,7 +302,7 @@ def fetch_complete_fantasy_state(oauth_credentials):
                 "Real_Pos": real_pos,
                 "Fantasy_Slot": fantasy_slot,
                 "Health_Status": status,
-                "Player_ID": p_id
+                "Player_ID": p_id,
             })
 
-    return pd.DataFrame(roster_rows), league_meta
+    return pd.DataFrame(roster_rows, columns=ROSTER_COLUMNS), league_meta

@@ -214,7 +214,7 @@ class TestAppSecretsAndLeagueAuthGate:
                 },
             )
             at.text_input[0].set_value("secret-pass")
-            at.button[0].click()
+            next(b for b in at.button if b.label == "Unlock Private League Data").click()
             req_patch, csv_patch = _mock_offline_network()
             with req_patch, csv_patch:
                 at.run()
@@ -242,7 +242,7 @@ class TestAppSecretsAndLeagueAuthGate:
 
             # Wrong passcode fails closed
             at.text_input[0].set_value("wrong-passcode")
-            at.button[0].click()
+            next(b for b in at.button if b.label == "Unlock Private League Data").click()
             req_patch, csv_patch = _mock_offline_network()
             with req_patch, csv_patch:
                 at.run()
@@ -253,7 +253,7 @@ class TestAppSecretsAndLeagueAuthGate:
 
             # Correct passcode unlocks private fantasy view and passes in-memory dict
             at.text_input[0].set_value("owner-only-passcode")
-            at.button[0].click()
+            next(b for b in at.button if b.label == "Unlock Private League Data").click()
             with req_patch, csv_patch:
                 at.run()
 
