@@ -1,13 +1,26 @@
 import os
+import json
 import datetime
 import pandas as pd
 import numpy as np
-import nfl_data_py as nfl
 from sklearn.linear_model import LogisticRegressionCV, RidgeCV
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import Pipeline
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.metrics import accuracy_score, brier_score_loss, log_loss
+
+DEFAULT_NFLVERSE_SCHEDULE_URL = (
+    "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv"
+)
+DEFAULT_NFLVERSE_PBP_URL_TEMPLATE = (
+    "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_{year}.parquet"
+)
+PBP_COLUMNS = [
+    "game_id", "season", "week", "posteam", "defteam",
+    "pass", "rush", "qtr", "wp", "down", "epa",
+    "yards_gained", "interception", "fumble", "fumble_lost",
+]
+MANIFEST_FILE = "data_manifest.json"
 
 NFL_ABBR_MAP = {"LA": "LAR", "OAK": "LV", "SD": "LAC", "WSH": "WAS", "STL": "LAR"}
 AFC_TEAMS = {'BAL', 'BUF', 'CIN', 'CLE', 'DEN', 'HOU', 'IND', 'JAX', 'KC', 'LAC', 'LV', 'MIA', 'NE', 'NYJ', 'PIT', 'TEN'}
@@ -21,17 +34,41 @@ def clean_abbr(df, cols):
             df[col] = df[col].replace(NFL_ABBR_MAP)
     return df
 
+def get_active_nfl_season(now=None):
+    """Apply the August season boundary so Jan/Feb runs query the active NFL season."""
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    return now.year if now.month >= 8 else now.year - 1
+
+def load_nflverse_schedules(years, schedule_url=None):
+    url = schedule_url or os.environ.get("NFLVERSE_SCHEDULE_URL", DEFAULT_NFLVERSE_SCHEDULE_URL)
+    sched_df = pd.read_csv(url, low_memory=False)
+    sched_df = sched_df[sched_df["season"].isin(years)].copy()
+    if sched_df.empty:
+        raise RuntimeError(f"No schedule rows returned for seasons {years} from {url}")
+    return sched_df
+
+def load_nflverse_pbp(years, pbp_url_template=None):
+    url_template = pbp_url_template or os.environ.get(
+        "NFLVERSE_PBP_URL_TEMPLATE", DEFAULT_NFLVERSE_PBP_URL_TEMPLATE
+    )
+    frames = []
+    for year in years:
+        url = url_template.format(year=year)
+        df = pd.read_parquet(url, columns=PBP_COLUMNS)
+        if df.empty:
+            raise RuntimeError(f"No play-by-play rows returned for season {year} from {url}")
+        frames.append(df)
+    return pd.concat(frames, ignore_index=True)
+
 def main():
-    current_year = datetime.datetime.now().year
+    run_ts = datetime.datetime.now(datetime.timezone.utc)
+    current_year = get_active_nfl_season(run_ts)
     years_to_pull = [current_year - 3, current_year - 2, current_year - 1, current_year]
-    print(f"[{datetime.datetime.now()}] Ingesting data for seasons {years_to_pull}...")
-    
-    try:
-        raw_sched = nfl.import_schedules(years_to_pull)
-        raw_pbp = nfl.import_pbp_data(years_to_pull)
-    except Exception as e:
-        print(f"ERROR pulling nflverse data: {e}")
-        return
+    print(f"[{run_ts.strftime('%Y-%m-%dT%H:%M:%SZ')}] Ingesting data for seasons {years_to_pull}...")
+
+    raw_sched = load_nflverse_schedules(years_to_pull)
+    raw_pbp = load_nflverse_pbp(years_to_pull)
 
     sched = raw_sched[raw_sched['game_type'] == 'REG'].copy()
     sched = clean_abbr(sched, ['home_team', 'away_team'])
@@ -165,7 +202,7 @@ def main():
         probs = eval_pipe.predict_proba(X_test)[:, 1]
         
         new_metric = pd.DataFrame([{
-            'date': datetime.datetime.now().strftime('%Y-%m-%d'),
+            'date': run_ts.strftime('%Y-%m-%d'),
             'accuracy': float(accuracy_score(y_test, preds)),
             'brier_score': float(brier_score_loss(y_test, probs)),
             'log_loss': float(log_loss(y_test, probs))
@@ -175,7 +212,7 @@ def main():
         if os.path.exists(metrics_file):
             try:
                 old_m = pd.read_csv(metrics_file)
-                if 'date' not in old_m.columns: old_m['date'] = datetime.datetime.now().strftime('%Y-%m-%d')
+                if 'date' not in old_m.columns: old_m['date'] = run_ts.strftime('%Y-%m-%d')
                 m_df = pd.concat([old_m, new_metric]).drop_duplicates(subset=['date'], keep='last')
             except Exception:
                 m_df = new_metric
@@ -341,6 +378,43 @@ def main():
         rank_df['Off'] = rank_df['raw_off'].rank(ascending=False, method='min').astype(int)
         rank_df['Def'] = rank_df['raw_def'].rank(ascending=True, method='min').astype(int)
         rank_df[['abbr', 'Off', 'Def', 'TO', 'SOS', 'Rating', 'BasePlayoff']].to_csv("team_rankings.csv", index=False)
+
+    # -------------------------------------------------------------------------
+    # PART F: WRITE DATA FRESHNESS MANIFEST
+    # -------------------------------------------------------------------------
+    output_files = [
+        "weekly_predictions.csv",
+        "team_rankings.csv",
+        "model_metrics.csv",
+        "feature_weights.csv",
+    ]
+    row_counts = {}
+    for filename in output_files:
+        if os.path.exists(filename):
+            row_counts[filename] = int(len(pd.read_csv(filename)))
+        else:
+            row_counts[filename] = 0
+
+    latest_completed_week = 0
+    if os.path.exists("weekly_predictions.csv"):
+        preds_check = pd.read_csv("weekly_predictions.csv")
+        completed_season = preds_check[
+            (preds_check["season"] == current_year) & (preds_check["result"].notna())
+        ]
+        if not completed_season.empty:
+            latest_completed_week = int(completed_season["week"].max())
+
+    manifest = {
+        "last_run_utc": run_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "season": int(current_year),
+        "seasons_ingested": [int(y) for y in years_to_pull],
+        "latest_completed_week": latest_completed_week,
+        "row_counts": row_counts,
+    }
+    with open(MANIFEST_FILE, "w", encoding="utf-8") as mf:
+        json.dump(manifest, mf, indent=2)
+        mf.write("\n")
+    print(f"Exported pipeline manifest to {MANIFEST_FILE} (season={current_year}, latest_completed_week={latest_completed_week}).")
 
 if __name__ == "__main__":
     main()

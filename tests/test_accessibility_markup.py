@@ -171,6 +171,7 @@ def test_build_nfl_map_popup_uses_semantic_html_and_escapes_values():
             "+7",
             ".529",
             82.0,
+            84.5,
             "M&T Bank Stadium",
         ),
         (
@@ -183,12 +184,13 @@ def test_build_nfl_map_popup_uses_semantic_html_and_escapes_values():
             "+7",
             ".564",
             85.0,
+            88.0,
             "Levi's Stadium <script>alert(1)</script>",
         ),
     )
 
-    m = build_nfl_map(sample_markers)
-    markers = [child for child in m._children.values() if isinstance(child, folium.Marker)]
+    m = build_nfl_map(sample_markers, active_team="Baltimore Ravens")
+    markers = [child for child in m._children.values() if type(child) is folium.Marker]
     assert len(markers) == 2
 
     popups_html = []
