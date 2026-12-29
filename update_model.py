@@ -1,8 +1,8 @@
 import os
+import sys
 import datetime
 import pandas as pd
 import numpy as np
-import nfl_data_py as nfl
 from sklearn.linear_model import LogisticRegressionCV, RidgeCV
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import Pipeline
@@ -15,23 +15,76 @@ NFC_TEAMS = {'ARI', 'ATL', 'CAR', 'CHI', 'DAL', 'DET', 'GB', 'LAR', 'MIN', 'NO',
 TEAM_CONF = {t: 'AFC' for t in AFC_TEAMS}
 TEAM_CONF.update({t: 'NFC' for t in NFC_TEAMS})
 
+SCHEDULE_URLS = [
+    "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv",
+    "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv",
+]
+PBP_PARQUET_URL = "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_{year}.parquet"
+PBP_CSV_GZ_URL = "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_{year}.csv.gz"
+
 def clean_abbr(df, cols):
     for col in cols:
         if col in df.columns:
             df[col] = df[col].replace(NFL_ABBR_MAP)
     return df
 
+def load_schedules(years_to_pull):
+    errors = []
+    for url in SCHEDULE_URLS:
+        try:
+            sched_df = pd.read_csv(url, low_memory=False)
+            filtered = sched_df[sched_df['season'].isin(years_to_pull)].copy()
+            if not filtered.empty:
+                return filtered
+            errors.append(f"{url}: returned 0 rows for seasons {years_to_pull}")
+        except Exception as e:
+            errors.append(f"{url}: {e}")
+    raise RuntimeError("Failed to load nflverse schedules: " + "; ".join(errors))
+
+def load_pbp_data(years_to_pull):
+    frames = []
+    for year in years_to_pull:
+        season_df = None
+        errors = []
+        parquet_url = PBP_PARQUET_URL.format(year=year)
+        try:
+            season_df = pd.read_parquet(parquet_url)
+        except Exception as e:
+            errors.append(f"{parquet_url}: {e}")
+            csv_url = PBP_CSV_GZ_URL.format(year=year)
+            try:
+                season_df = pd.read_csv(csv_url, low_memory=False)
+            except Exception as csv_err:
+                errors.append(f"{csv_url}: {csv_err}")
+
+        if season_df is None or season_df.empty:
+            detail = "; ".join(errors) if errors else "returned 0 rows"
+            raise RuntimeError(f"Failed to load nflverse play-by-play data for {year}: {detail}")
+        frames.append(season_df)
+
+    if not frames:
+        raise RuntimeError(f"No play-by-play datasets loaded for seasons {years_to_pull}")
+
+    pbp_df = pd.concat(frames, ignore_index=True)
+    if pbp_df.empty:
+        raise RuntimeError(f"Concatenated play-by-play dataset is empty for seasons {years_to_pull}")
+    return pbp_df
+
 def main():
     current_year = datetime.datetime.now().year
     years_to_pull = [current_year - 3, current_year - 2, current_year - 1, current_year]
     print(f"[{datetime.datetime.now()}] Ingesting data for seasons {years_to_pull}...")
-    
+
     try:
-        raw_sched = nfl.import_schedules(years_to_pull)
-        raw_pbp = nfl.import_pbp_data(years_to_pull)
+        raw_sched = load_schedules(years_to_pull)
+        raw_pbp = load_pbp_data(years_to_pull)
     except Exception as e:
-        print(f"ERROR pulling nflverse data: {e}")
-        return
+        print(f"ERROR pulling nflverse data: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if raw_sched.empty or raw_pbp.empty:
+        print("ERROR: Ingested nflverse schedule or play-by-play dataset is empty.", file=sys.stderr)
+        sys.exit(1)
 
     sched = raw_sched[raw_sched['game_type'] == 'REG'].copy()
     sched = clean_abbr(sched, ['home_team', 'away_team'])
