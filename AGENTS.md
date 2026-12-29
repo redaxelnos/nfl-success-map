@@ -50,7 +50,7 @@ Do not import `app.py` directly because it runs Streamlit page configuration and
 python -c "
 import streamlit
 import pandas
-import nfl_data_py
+import pyarrow
 import requests
 import folium
 import streamlit_folium

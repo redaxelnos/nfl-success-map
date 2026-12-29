@@ -23,6 +23,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
+          # Install pinned runtime dependencies (including pandas, numpy, scikit-learn, and pyarrow)
           pip install -r requirements.txt
       - name: Run Update Script
         run: python update_model.py
@@ -30,6 +31,10 @@ jobs:
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add weekly_predictions.csv team_rankings.csv model_metrics.csv feature_weights.csv || true
-          git commit -m "Automated update: NFL weekly odds, live SOS, and team metrics" || echo "No changes to commit"
-          git push
+          git add weekly_predictions.csv team_rankings.csv model_metrics.csv feature_weights.csv data_manifest.json
+          if git diff --cached --quiet; then
+            echo "No data changes to commit."
+          else
+            git commit -m "Automated update: NFL weekly odds, live SOS, and team metrics"
+            git push
+          fi

@@ -6,8 +6,6 @@ anyio==4.16.0
     # via
     #   starlette
     #   streamlit
-appdirs==1.4.4
-    # via nfl-data-py
 attrs==26.1.0
     # via
     #   jsonschema
@@ -26,16 +24,10 @@ click==8.5.1
     #   uvicorn
 cloudpickle==3.1.3
     # via joblib
-cramjam==2.15.1
-    # via fastparquet
-fastparquet==2026.11.0
-    # via nfl-data-py
 folium==1.0.0
     # via
     #   nfl-success-map (pyproject.toml)
     #   streamlit-folium
-fsspec==2026.9.0
-    # via fastparquet
 h11==0.16.0
     # via uvicorn
 idna==3.22
@@ -65,12 +57,9 @@ narwhals==2.31.0
     # via
     #   altair
     #   scikit-learn
-nfl-data-py==0.3.2
-    # via nfl-success-map (pyproject.toml)
 numpy==2.4.6
     # via
     #   nfl-success-map (pyproject.toml)
-    #   fastparquet
     #   folium
     #   pandas
     #   pydeck
@@ -84,13 +73,10 @@ oauthlib==4.0.1
 packaging==26.4
     # via
     #   altair
-    #   fastparquet
     #   streamlit
 pandas==3.1.2
     # via
     #   nfl-success-map (pyproject.toml)
-    #   fastparquet
-    #   nfl-data-py
     #   streamlit
 pillow==13.0.0
     # via streamlit
@@ -99,7 +85,9 @@ protobuf==7.37.1
 pyaml==24.12.1
     # via yahoo-oauth
 pyarrow==26.0.1
-    # via streamlit
+    # via
+    #   nfl-success-map (pyproject.toml)
+    #   streamlit
 pydeck==0.9.4
     # via streamlit
 python-dateutil==4.0.0

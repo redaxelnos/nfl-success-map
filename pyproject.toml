@@ -5,9 +5,9 @@ description = "NFL Matchup, Travel & Intelligence Hub Streamlit application"
 requires-python = ">=3.11"
 dependencies = [
     "folium",
-    "nfl_data_py",
     "numpy",
     "pandas",
+    "pyarrow",
     "requests",
     "scikit-learn",
     "streamlit",
