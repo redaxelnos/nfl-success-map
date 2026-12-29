@@ -161,6 +161,28 @@ def test_apptest_offline_rendered_map_has_no_credential_query_params(monkeypatch
     fake_fantasy_module.fetch_complete_fantasy_state = lambda *args, **kwargs: (_ for _ in ()).throw(
         FileNotFoundError("offline test")
     )
+    fake_fantasy_module.get_allowed_league_ids = lambda *args, **kwargs: set()
+    fake_fantasy_module.ROSTER_COLUMNS = [
+        "League",
+        "Fantasy_Team",
+        "Player",
+        "NFL_Team",
+        "Real_Pos",
+        "Fantasy_Slot",
+        "Health_Status",
+        "Player_ID",
+    ]
+    fake_fantasy_module.DEFAULT_LEAGUE_SETTINGS = {
+        "IR": 1,
+        "BN": 6,
+        "QB": 1,
+        "RB": 2,
+        "WR": 2,
+        "TE": 1,
+        "W/R/T": 1,
+        "K": 1,
+        "DEF": 1,
+    }
 
     mock_response = MagicMock()
     mock_response.status_code = 503
