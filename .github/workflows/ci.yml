@@ -37,4 +37,4 @@ jobs:
           ruff format --check .
 
       - name: Compile Python modules
-        run: python -m py_compile app.py fantasy_pipeline.py update_model.py
+        run: python -m py_compile app.py fantasy_pipeline.py fantasy_roster.py update_model.py

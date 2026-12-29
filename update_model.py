@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import sys
 
 import numpy as np
 import pandas as pd
@@ -13,8 +14,14 @@ from sklearn.preprocessing import StandardScaler
 DEFAULT_NFLVERSE_SCHEDULE_URL = (
     "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv"
 )
+FALLBACK_NFLVERSE_SCHEDULE_URL = (
+    "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv"
+)
 DEFAULT_NFLVERSE_PBP_URL_TEMPLATE = (
     "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_{year}.parquet"
+)
+FALLBACK_NFLVERSE_PBP_CSV_GZ_URL_TEMPLATE = (
+    "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_{year}.csv.gz"
 )
 PBP_COLUMNS = [
     "game_id",
@@ -90,27 +97,86 @@ def get_active_nfl_season(now=None):
     return now.year if now.month >= 8 else now.year - 1
 
 
+def _fetch_schedule_csv(url, years):
+    try:
+        sched_df = pd.read_csv(url, low_memory=False)
+        filtered = sched_df[sched_df["season"].isin(years)].copy()
+        if not filtered.empty:
+            return filtered, None
+        return None, f"{url}: returned 0 rows for seasons {years}"
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        pd.errors.ParserError,
+        pd.errors.EmptyDataError,
+    ) as e:
+        return None, f"{url}: {e}"
+
+
 def load_nflverse_schedules(years, schedule_url=None):
-    url = schedule_url or os.environ.get("NFLVERSE_SCHEDULE_URL", DEFAULT_NFLVERSE_SCHEDULE_URL)
-    sched_df = pd.read_csv(url, low_memory=False)
-    sched_df = sched_df[sched_df["season"].isin(years)].copy()
-    if sched_df.empty:
-        raise RuntimeError(f"No schedule rows returned for seasons {years} from {url}")
-    return sched_df
+    custom_url = schedule_url or os.environ.get("NFLVERSE_SCHEDULE_URL")
+    candidate_urls = (
+        [custom_url]
+        if custom_url
+        else [DEFAULT_NFLVERSE_SCHEDULE_URL, FALLBACK_NFLVERSE_SCHEDULE_URL]
+    )
+    errors = []
+    for url in candidate_urls:
+        filtered, err = _fetch_schedule_csv(url, years)
+        if filtered is not None:
+            return filtered
+        if err:
+            errors.append(err)
+    raise RuntimeError("Failed to load nflverse schedules: " + "; ".join(errors))
 
 
 def load_nflverse_pbp(years, pbp_url_template=None):
-    url_template = pbp_url_template or os.environ.get(
-        "NFLVERSE_PBP_URL_TEMPLATE", DEFAULT_NFLVERSE_PBP_URL_TEMPLATE
-    )
+    custom_template = pbp_url_template or os.environ.get("NFLVERSE_PBP_URL_TEMPLATE")
     frames = []
     for year in years:
-        url = url_template.format(year=year)
-        df = pd.read_parquet(url, columns=PBP_COLUMNS)
-        if df.empty:
-            raise RuntimeError(f"No play-by-play rows returned for season {year} from {url}")
-        frames.append(df)
-    return pd.concat(frames, ignore_index=True)
+        season_df = None
+        errors = []
+        parquet_url = (custom_template or DEFAULT_NFLVERSE_PBP_URL_TEMPLATE).format(year=year)
+        try:
+            season_df = pd.read_parquet(parquet_url, columns=PBP_COLUMNS)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            ImportError,
+            pd.errors.ParserError,
+            pd.errors.EmptyDataError,
+        ) as e:
+            errors.append(f"{parquet_url}: {e}")
+            if not custom_template:
+                csv_url = FALLBACK_NFLVERSE_PBP_CSV_GZ_URL_TEMPLATE.format(year=year)
+                try:
+                    season_df = pd.read_csv(csv_url, usecols=PBP_COLUMNS, low_memory=False)
+                except (
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    RuntimeError,
+                    pd.errors.ParserError,
+                    pd.errors.EmptyDataError,
+                ) as csv_err:
+                    errors.append(f"{csv_url}: {csv_err}")
+
+        if season_df is None or season_df.empty:
+            detail = "; ".join(errors) if errors else "returned 0 rows"
+            raise RuntimeError(f"Failed to load nflverse play-by-play data for {year}: {detail}")
+        frames.append(season_df)
+
+    if not frames:
+        raise RuntimeError(f"No play-by-play datasets loaded for seasons {years}")
+
+    pbp_df = pd.concat(frames, ignore_index=True)
+    if pbp_df.empty:
+        raise RuntimeError(f"Concatenated play-by-play dataset is empty for seasons {years}")
+    return pbp_df
 
 
 def main():
@@ -121,8 +187,18 @@ def main():
         f"[{run_ts.strftime('%Y-%m-%dT%H:%M:%SZ')}] Ingesting data for seasons {years_to_pull}..."
     )
 
-    raw_sched = load_nflverse_schedules(years_to_pull)
-    raw_pbp = load_nflverse_pbp(years_to_pull)
+    try:
+        raw_sched = load_nflverse_schedules(years_to_pull)
+        raw_pbp = load_nflverse_pbp(years_to_pull)
+    except (RuntimeError, OSError, ValueError) as e:
+        print(f"ERROR pulling nflverse data: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if raw_sched.empty or raw_pbp.empty:
+        print(
+            "ERROR: Ingested nflverse schedule or play-by-play dataset is empty.", file=sys.stderr
+        )
+        sys.exit(1)
 
     sched = raw_sched[raw_sched["game_type"] == "REG"].copy()
     sched = clean_abbr(sched, ["home_team", "away_team"])
@@ -289,7 +365,7 @@ def main():
     try:
         coefs = margin_pipe.named_steps["model"].coef_
         imp_dict = {}
-        for feat, w in zip(features, coefs, strict=True):
+        for feat, w in zip(features, coefs, strict=False):
             base_name = feat.replace("home_", "").replace("away_", "").replace("_", " ").title()
             if base_name not in imp_dict:
                 imp_dict[base_name] = 0.0
@@ -299,7 +375,7 @@ def main():
             "Importance", ascending=False
         )
         w_df.to_csv("feature_weights.csv", index=False)
-    except (AttributeError, KeyError, OSError, TypeError, ValueError) as e:
+    except (AttributeError, KeyError, ValueError, TypeError, OSError) as e:
         print(f"Could not export feature weights: {e}")
 
     # Out-of-Sample Logging
@@ -336,13 +412,7 @@ def main():
                 if "date" not in old_m.columns:
                     old_m["date"] = run_ts.strftime("%Y-%m-%d")
                 m_df = pd.concat([old_m, new_metric]).drop_duplicates(subset=["date"], keep="last")
-            except (
-                OSError,
-                KeyError,
-                ValueError,
-                pd.errors.EmptyDataError,
-                pd.errors.ParserError,
-            ):
+            except (OSError, ValueError, KeyError, pd.errors.ParserError, pd.errors.EmptyDataError):
                 m_df = new_metric
         else:
             m_df = new_metric
@@ -499,7 +569,7 @@ def main():
 
             sim_st = {t: np.full(n_sims, base_wins.get(t, 0.0)) for t in all_teams}
             for i, (h, a) in enumerate(
-                zip(upcoming["home_team"].values, upcoming["away_team"].values, strict=True)
+                zip(upcoming["home_team"].values, upcoming["away_team"].values, strict=False)
             ):
                 sim_st[h] += sim_hw[:, i]
                 sim_st[a] += sim_aw[:, i]
