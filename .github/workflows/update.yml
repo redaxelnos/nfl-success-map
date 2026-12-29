@@ -7,10 +7,18 @@ on:
     paths:
       - 'update_model.py'
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   update:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -24,10 +32,18 @@ jobs:
           pip install nfl_data_py pandas numpy scikit-learn
       - name: Run Update Script
         run: python update_model.py
-      - name: Commit and Push Updated Data
-        run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          git add weekly_predictions.csv team_rankings.csv model_metrics.csv feature_weights.csv || true
-          git commit -m "Automated update: NFL weekly odds, live SOS, and team metrics" || echo "No changes to commit"
-          git push
+      - name: Open Pull Request for Updated Data
+        uses: peter-evans/create-pull-request@v7
+        with:
+          commit-message: "Automated update: NFL weekly odds, live SOS, and team metrics"
+          branch: "automated/nfl-model-update"
+          title: "chore(data): automated NFL weekly odds, live SOS, and team metrics update"
+          body: |
+            Automated update of NFL weekly predictions, team rankings, model metrics, and feature weights.
+            Review the updated CSV files before merging.
+          add-paths: |
+            weekly_predictions.csv
+            team_rankings.csv
+            model_metrics.csv
+            feature_weights.csv
+          delete-branch: true
