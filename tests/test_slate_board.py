@@ -76,18 +76,32 @@ def test_week_1_matches_predictions_and_sidebar_spread_edge_math(real_prediction
 def test_unpublished_weeks_show_na_and_no_false_edges(real_predictions_df):
     slate = build_weekly_slate_df(real_predictions_df, official_schedule=None, season=2026)
 
-    for wk in (17, 18):
-        w_df = filter_weekly_slate(slate, week=wk)
-        assert len(w_df) == 16
-        assert (w_df["Line Status"] == "Unpublished").all()
-        assert (w_df["Market Spread"] == "N/A").all()
-        assert w_df["Spread Edge (pts)"].isna().all()
-        assert (w_df["Recommended Side"] == "N/A").all()
-        # Model Spread is still populated
-        assert (w_df["Model Spread"] != "N/A").all()
+    # Week 18 has unpublished lines in weekly_predictions.csv
+    w18 = filter_weekly_slate(slate, week=18)
+    assert len(w18) == 16
+    assert (w18["Line Status"] == "Unpublished").all()
+    assert (w18["Market Spread"] == "N/A").all()
+    assert w18["Spread Edge (pts)"].isna().all()
+    assert (w18["Recommended Side"] == "N/A").all()
+    # Model Spread is still populated
+    assert (w18["Model Spread"] != "N/A").all()
 
-        summary = compute_slate_summary(w_df)
-        assert summary == {"total_games": 16, "published_lines": 0, "actionable_edges": 0}
+    summary = compute_slate_summary(w18)
+    assert summary == {"total_games": 16, "published_lines": 0, "actionable_edges": 0}
+
+    # Every row lacking a market_margin across the full season must be Unpublished with no false edge
+    missing_ids = set(
+        real_predictions_df.loc[
+            (real_predictions_df["season"] == 2026) & (real_predictions_df["market_margin"].isna()),
+            "game_id",
+        ]
+    )
+    assert len(missing_ids) >= 16
+    unpub_rows = slate[slate["game_id"].isin(missing_ids)]
+    assert (unpub_rows["Line Status"] == "Unpublished").all()
+    assert (unpub_rows["Market Spread"] == "N/A").all()
+    assert unpub_rows["Spread Edge (pts)"].isna().all()
+    assert (unpub_rows["Recommended Side"] == "N/A").all()
 
 
 def test_backfills_missing_market_margin_from_official_schedule_and_sorts_unpublished_last():
