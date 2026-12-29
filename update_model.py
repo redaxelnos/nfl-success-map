@@ -1,8 +1,11 @@
+import argparse
 import os
+import sys
 import json
 import datetime
 import pandas as pd
 import numpy as np
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegressionCV, RidgeCV
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import Pipeline
@@ -12,8 +15,14 @@ from sklearn.metrics import accuracy_score, brier_score_loss, log_loss
 DEFAULT_NFLVERSE_SCHEDULE_URL = (
     "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv"
 )
+FALLBACK_NFLVERSE_SCHEDULE_URL = (
+    "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv"
+)
 DEFAULT_NFLVERSE_PBP_URL_TEMPLATE = (
     "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_{year}.parquet"
+)
+FALLBACK_NFLVERSE_PBP_CSV_GZ_URL_TEMPLATE = (
+    "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_{year}.csv.gz"
 )
 PBP_COLUMNS = [
     "game_id", "season", "week", "posteam", "defteam",
@@ -28,6 +37,18 @@ NFC_TEAMS = {'ARI', 'ATL', 'CAR', 'CHI', 'DAL', 'DET', 'GB', 'LAR', 'MIN', 'NO',
 TEAM_CONF = {t: 'AFC' for t in AFC_TEAMS}
 TEAM_CONF.update({t: 'NFC' for t in NFC_TEAMS})
 
+DEFAULT_TOTAL_LINE = 45.0
+
+MARKET_FEATURES = ['spread_line', 'total_line']
+TEAM_EFFICIENCY_FEATURES = [
+    'home_off_early_pass_epa', 'home_off_rush_epa', 'home_off_success', 'home_off_explosive',
+    'home_def_early_pass_epa', 'home_def_rush_epa', 'home_def_success', 'home_def_explosive', 'home_exp_to_margin',
+    'away_off_early_pass_epa', 'away_off_rush_epa', 'away_off_success', 'away_off_explosive',
+    'away_def_early_pass_epa', 'away_def_rush_epa', 'away_def_success', 'away_def_explosive', 'away_exp_to_margin',
+]
+MODEL_FEATURES = MARKET_FEATURES + TEAM_EFFICIENCY_FEATURES
+
+
 def clean_abbr(df, cols):
     for col in cols:
         if col in df.columns:
@@ -40,35 +61,195 @@ def get_active_nfl_season(now=None):
         now = datetime.datetime.now(datetime.timezone.utc)
     return now.year if now.month >= 8 else now.year - 1
 
+
 def load_nflverse_schedules(years, schedule_url=None):
-    url = schedule_url or os.environ.get("NFLVERSE_SCHEDULE_URL", DEFAULT_NFLVERSE_SCHEDULE_URL)
-    sched_df = pd.read_csv(url, low_memory=False)
-    sched_df = sched_df[sched_df["season"].isin(years)].copy()
-    if sched_df.empty:
-        raise RuntimeError(f"No schedule rows returned for seasons {years} from {url}")
-    return sched_df
+    custom_url = schedule_url or os.environ.get("NFLVERSE_SCHEDULE_URL")
+    candidate_urls = (
+        [custom_url]
+        if custom_url
+        else [DEFAULT_NFLVERSE_SCHEDULE_URL, FALLBACK_NFLVERSE_SCHEDULE_URL]
+    )
+    errors = []
+    for url in candidate_urls:
+        try:
+            sched_df = pd.read_csv(url, low_memory=False)
+            filtered = sched_df[sched_df["season"].isin(years)].copy()
+            if not filtered.empty:
+                return filtered
+            errors.append(f"{url}: returned 0 rows for seasons {years}")
+        except Exception as e:
+            errors.append(f"{url}: {e}")
+    raise RuntimeError("Failed to load nflverse schedules: " + "; ".join(errors))
+
 
 def load_nflverse_pbp(years, pbp_url_template=None):
-    url_template = pbp_url_template or os.environ.get(
-        "NFLVERSE_PBP_URL_TEMPLATE", DEFAULT_NFLVERSE_PBP_URL_TEMPLATE
-    )
+    custom_template = pbp_url_template or os.environ.get("NFLVERSE_PBP_URL_TEMPLATE")
     frames = []
     for year in years:
-        url = url_template.format(year=year)
-        df = pd.read_parquet(url, columns=PBP_COLUMNS)
-        if df.empty:
-            raise RuntimeError(f"No play-by-play rows returned for season {year} from {url}")
-        frames.append(df)
-    return pd.concat(frames, ignore_index=True)
+        season_df = None
+        errors = []
+        parquet_url = (custom_template or DEFAULT_NFLVERSE_PBP_URL_TEMPLATE).format(year=year)
+        try:
+            season_df = pd.read_parquet(parquet_url, columns=PBP_COLUMNS)
+        except Exception as e:
+            errors.append(f"{parquet_url}: {e}")
+            if not custom_template:
+                csv_url = FALLBACK_NFLVERSE_PBP_CSV_GZ_URL_TEMPLATE.format(year=year)
+                try:
+                    season_df = pd.read_csv(csv_url, usecols=PBP_COLUMNS, low_memory=False)
+                except Exception as csv_err:
+                    errors.append(f"{csv_url}: {csv_err}")
 
-def main():
+        if season_df is None or season_df.empty:
+            detail = "; ".join(errors) if errors else "returned 0 rows"
+            raise RuntimeError(f"Failed to load nflverse play-by-play data for {year}: {detail}")
+        frames.append(season_df)
+
+    if not frames:
+        raise RuntimeError(f"No play-by-play datasets loaded for seasons {years}")
+
+    pbp_df = pd.concat(frames, ignore_index=True)
+    if pbp_df.empty:
+        raise RuntimeError(f"Concatenated play-by-play dataset is empty for seasons {years}")
+    return pbp_df
+
+
+def compute_feature_medians(train_df, features=MODEL_FEATURES):
+    medians = {}
+    for col in features:
+        if col in train_df.columns:
+            med = train_df[col].median()
+        else:
+            med = np.nan
+        if pd.isna(med):
+            medians[col] = DEFAULT_TOTAL_LINE if col == 'total_line' else 0.0
+        else:
+            medians[col] = float(med)
+    return medians
+
+
+def impute_features(df, features, feature_medians, neutral_spread=False):
+    imputed = df[features].copy()
+    for col in features:
+        if neutral_spread and col == 'spread_line':
+            fill_val = 0.0
+        elif col == 'total_line':
+            fill_val = feature_medians.get('total_line', DEFAULT_TOTAL_LINE)
+        else:
+            fill_val = feature_medians.get(col, 0.0)
+        imputed[col] = imputed[col].fillna(fill_val)
+    return imputed
+
+
+def build_prediction_pipelines(tscv):
+    prob_pipe = Pipeline([
+        ('imputer', SimpleImputer(strategy='median')),
+        ('scaler', StandardScaler()),
+        ('model', LogisticRegressionCV(Cs=10, cv=tscv, scoring='neg_log_loss', max_iter=1000, random_state=42)),
+    ])
+    margin_pipe = Pipeline([
+        ('imputer', SimpleImputer(strategy='median')),
+        ('scaler', StandardScaler()),
+        ('model', RidgeCV(cv=tscv)),
+    ])
+    team_rating_pipe = Pipeline([
+        ('imputer', SimpleImputer(strategy='median')),
+        ('scaler', StandardScaler()),
+        ('model', RidgeCV(cv=tscv)),
+    ])
+    return prob_pipe, margin_pipe, team_rating_pipe
+
+
+def extract_feature_weights(team_rating_pipe, team_features=TEAM_EFFICIENCY_FEATURES):
+    coefs = team_rating_pipe.named_steps['model'].coef_
+    imp_dict = {}
+    for feat, w in zip(team_features, coefs):
+        base_name = feat.replace('home_', '').replace('away_', '').replace('_', ' ').title()
+        imp_dict[base_name] = imp_dict.get(base_name, 0.0) + abs(float(w))
+    return pd.DataFrame(
+        list(imp_dict.items()), columns=['Feature', 'Importance']
+    ).sort_values('Importance', ascending=False).reset_index(drop=True)
+
+
+def compute_neutral_site_ratings(team_rating_pipe, all_teams, latest_metrics, avg_team_features, team_features=TEAM_EFFICIENCY_FEATURES):
+    metric_keys = [
+        'off_early_pass_epa', 'off_rush_epa', 'off_success', 'off_explosive',
+        'def_early_pass_epa', 'def_rush_epa', 'def_success', 'def_explosive', 'exp_to_margin',
+    ]
+    ratings = {}
+    for t in all_teams:
+        mock_home = avg_team_features.copy()
+        mock_away = avg_team_features.copy()
+        for key in metric_keys:
+            mock_home[f'home_{key}'] = latest_metrics[t][key]
+            mock_away[f'away_{key}'] = latest_metrics[t][key]
+
+        mock_df = pd.DataFrame([mock_home, mock_away])[team_features]
+        preds = team_rating_pipe.predict(mock_df)
+        # Average home and away perspectives vs league-average opponent to cancel home-field advantage
+        expected_pt_diff = 0.5 * (float(preds[0]) - float(preds[1]))
+        ratings[t] = 1500.0 + (expected_pt_diff * (400.0 / 14.0))
+    return ratings
+
+
+def build_season_predictions(season_games, prob_pipe, margin_pipe, feature_medians, features=MODEL_FEATURES):
+    scored = season_games.copy()
+    X_season = impute_features(scored, features, feature_medians, neutral_spread=True)
+
+    probs = prob_pipe.predict_proba(X_season)
+    scored['home_win_prob'] = probs[:, 1]
+    scored['away_win_prob'] = probs[:, 0]
+    scored['model_margin'] = margin_pipe.predict(X_season)
+    # nflverse spread_line is positive when the home team is favored (matching app.py)
+    scored['market_margin'] = scored['spread_line']
+    scored['home_edge'] = np.where(
+        scored['market_margin'].notna(),
+        scored['model_margin'] - scored['market_margin'],
+        np.nan,
+    )
+    return scored
+
+
+def merge_prediction_ledger(fresh_preds, sched, pred_file="weekly_predictions.csv", backfill=False):
+    if not backfill and os.path.exists(pred_file):
+        old_preds = pd.read_csv(pred_file).dropna(subset=['model_margin'])
+
+        # Identify games that have already kicked off (result is not null in our master schedule)
+        completed_games = sched[sched['result'].notna()]['game_id'].tolist()
+
+        # Lock in the historical predictions for completed games
+        locked_preds = old_preds[old_preds['game_id'].isin(completed_games)].copy()
+
+        # Use fresh predictions ONLY for games that haven't happened yet
+        upcoming_preds = fresh_preds[~fresh_preds['game_id'].isin(locked_preds['game_id'])]
+
+        # Combine locked past predictions with fresh future predictions
+        final_preds = pd.concat([locked_preds, upcoming_preds]).drop_duplicates(subset=['game_id'], keep='last')
+
+        # Sync the actual final results back into the ledger so the app can chart them
+        final_preds = final_preds.drop(columns=['result'], errors='ignore')
+        final_preds = pd.merge(final_preds, sched[['game_id', 'result']], on='game_id', how='left')
+    else:
+        final_preds = fresh_preds.copy()
+    return final_preds
+
+
+def main(backfill=False):
     run_ts = datetime.datetime.now(datetime.timezone.utc)
     current_year = get_active_nfl_season(run_ts)
     years_to_pull = [current_year - 3, current_year - 2, current_year - 1, current_year]
     print(f"[{run_ts.strftime('%Y-%m-%dT%H:%M:%SZ')}] Ingesting data for seasons {years_to_pull}...")
 
-    raw_sched = load_nflverse_schedules(years_to_pull)
-    raw_pbp = load_nflverse_pbp(years_to_pull)
+    try:
+        raw_sched = load_nflverse_schedules(years_to_pull)
+        raw_pbp = load_nflverse_pbp(years_to_pull)
+    except Exception as e:
+        print(f"ERROR pulling nflverse data: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if raw_sched.empty or raw_pbp.empty:
+        print("ERROR: Ingested nflverse schedule or play-by-play dataset is empty.", file=sys.stderr)
+        sys.exit(1)
 
     sched = raw_sched[raw_sched['game_type'] == 'REG'].copy()
     sched = clean_abbr(sched, ['home_team', 'away_team'])
@@ -156,36 +337,25 @@ def main():
     completed = completed.dropna(subset=['home_off_success', 'away_off_success'])
     completed['home_win'] = (completed['result'] > 0).astype(int)
     
-    features = [
-        'spread_line', 'total_line',
-        'home_off_early_pass_epa', 'home_off_rush_epa', 'home_off_success', 'home_off_explosive',
-        'home_def_early_pass_epa', 'home_def_rush_epa', 'home_def_success', 'home_def_explosive', 'home_exp_to_margin',
-        'away_off_early_pass_epa', 'away_off_rush_epa', 'away_off_success', 'away_off_explosive',
-        'away_def_early_pass_epa', 'away_def_rush_epa', 'away_def_success', 'away_def_explosive', 'away_exp_to_margin'
-    ]
-    
-    X = completed[features].fillna(0)
+    features = MODEL_FEATURES
+    team_features = TEAM_EFFICIENCY_FEATURES
+
+    feature_medians = compute_feature_medians(completed, features)
+    X = impute_features(completed, features, feature_medians, neutral_spread=True)
+    X_team = impute_features(completed, team_features, feature_medians, neutral_spread=False)
     y_prob = completed['home_win']
-    y_margin = completed['result'] 
+    y_margin = completed['result']
 
     tscv = TimeSeriesSplit(n_splits=5)
 
-    prob_pipe = Pipeline([('scaler', StandardScaler()), ('model', LogisticRegressionCV(Cs=10, cv=tscv, scoring='neg_log_loss', max_iter=1000, random_state=42))])
+    prob_pipe, margin_pipe, team_rating_pipe = build_prediction_pipelines(tscv)
     prob_pipe.fit(X, y_prob)
-
-    margin_pipe = Pipeline([('scaler', StandardScaler()), ('model', RidgeCV(cv=tscv))])
     margin_pipe.fit(X, y_margin)
+    team_rating_pipe.fit(X_team, y_margin)
 
-    # BRAND NEW: Extracting the actual feature weights from the RidgeCV regression
+    # Extract feature weights from the market-free team efficiency model
     try:
-        coefs = margin_pipe.named_steps['model'].coef_
-        imp_dict = {}
-        for feat, w in zip(features, coefs):
-            base_name = feat.replace('home_', '').replace('away_', '').replace('_', ' ').title()
-            if base_name not in imp_dict: imp_dict[base_name] = 0.0
-            imp_dict[base_name] += abs(w)
-            
-        w_df = pd.DataFrame(list(imp_dict.items()), columns=['Feature', 'Importance']).sort_values('Importance', ascending=False)
+        w_df = extract_feature_weights(team_rating_pipe, team_features)
         w_df.to_csv("feature_weights.csv", index=False)
     except Exception as e:
         print(f"Could not export feature weights: {e}")
@@ -193,10 +363,15 @@ def main():
     # Out-of-Sample Logging
     if len(completed) > 50:
         split_idx = int(len(completed) * 0.8)
-        X_train, X_test = X.iloc[:split_idx], X.iloc[split_idx:]
+        X_raw = completed[features]
+        X_train, X_test = X_raw.iloc[:split_idx], X_raw.iloc[split_idx:]
         y_train, y_test = y_prob.iloc[:split_idx], y_prob.iloc[split_idx:]
         
-        eval_pipe = Pipeline([('scaler', StandardScaler()), ('model', LogisticRegressionCV(Cs=10, cv=tscv, max_iter=1000))])
+        eval_pipe = Pipeline([
+            ('imputer', SimpleImputer(strategy='median')),
+            ('scaler', StandardScaler()),
+            ('model', LogisticRegressionCV(Cs=10, cv=tscv, max_iter=1000)),
+        ])
         eval_pipe.fit(X_train, y_train)
         preds = eval_pipe.predict(X_test)
         probs = eval_pipe.predict_proba(X_test)[:, 1]
@@ -220,7 +395,7 @@ def main():
         m_df.to_csv(metrics_file, index=False)
 
     # -------------------------------------------------------------------------
-    # PART C: POWER RATINGS
+    # PART C: POWER RATINGS (MARKET-FREE NEUTRAL-SITE)
     # -------------------------------------------------------------------------
     latest_metrics = {}
     for t in all_teams:
@@ -230,25 +405,10 @@ def main():
             prev = team_games[(team_games['season'] == ranking_year - 1) & (team_games['team'] == t)]
             latest_metrics[t] = {c: prev[f'cum_{c}'].iloc[-1] if not prev.empty else 0.0 for c in cols_to_expand}
 
-    avg_features = X.mean().to_dict()
-    ratings = {}
-    for t in all_teams:
-        mock_game = avg_features.copy()
-        mock_game['spread_line'] = 0.0 
-        mock_game['total_line'] = 45.0 
-        mock_game['home_off_early_pass_epa'] = latest_metrics[t]['off_early_pass_epa']
-        mock_game['home_off_rush_epa'] = latest_metrics[t]['off_rush_epa']
-        mock_game['home_off_success'] = latest_metrics[t]['off_success']
-        mock_game['home_off_explosive'] = latest_metrics[t]['off_explosive']
-        mock_game['home_def_early_pass_epa'] = latest_metrics[t]['def_early_pass_epa']
-        mock_game['home_def_rush_epa'] = latest_metrics[t]['def_rush_epa']
-        mock_game['home_def_success'] = latest_metrics[t]['def_success']
-        mock_game['home_def_explosive'] = latest_metrics[t]['def_explosive']
-        mock_game['home_exp_to_margin'] = latest_metrics[t]['exp_to_margin']
-        
-        mock_df = pd.DataFrame([mock_game])[features]
-        expected_pt_diff = margin_pipe.predict(mock_df)[0]
-        ratings[t] = 1500.0 + (expected_pt_diff * (400.0 / 14.0))
+    avg_team_features = X_team.mean().to_dict()
+    ratings = compute_neutral_site_ratings(
+        team_rating_pipe, all_teams, latest_metrics, avg_team_features, team_features
+    )
 
     # -------------------------------------------------------------------------
     # PART D: PREDICTIONS & IMMUTABLE LEDGER
@@ -271,40 +431,16 @@ def main():
                 season_games.loc[season_games[col] == t, f'{prefix}_def_explosive'] = latest_metrics[t]['def_explosive']
                 season_games.loc[season_games[col] == t, f'{prefix}_exp_to_margin'] = latest_metrics[t]['exp_to_margin']
 
-        X_season = season_games[features].fillna(0)
-        
-        probs = prob_pipe.predict_proba(X_season)
-        season_games['home_win_prob'] = probs[:, 1]
-        season_games['away_win_prob'] = probs[:, 0]
-        season_games['model_margin'] = margin_pipe.predict(X_season)
-        season_games['market_margin'] = -season_games['spread_line']
-        season_games['home_edge'] = season_games['model_margin'] - season_games['market_margin'].fillna(0)
+        season_games = build_season_predictions(
+            season_games, prob_pipe, margin_pipe, feature_medians, features
+        )
         
         out_cols = ['game_id', 'season', 'week', 'home_team', 'away_team', 'home_win_prob', 'away_win_prob', 'model_margin', 'market_margin', 'home_edge', 'result']
         fresh_preds = season_games[[c for c in out_cols if c in season_games.columns]]
 
-        # IMMUTABLE LEDGER LOGIC: Never overwrite past predictions.
+        # IMMUTABLE LEDGER LOGIC: Never overwrite past predictions unless --backfill is passed.
         pred_file = "weekly_predictions.csv"
-        if os.path.exists(pred_file):
-            old_preds = pd.read_csv(pred_file).dropna(subset=['model_margin'])
-            
-            # Identify games that have already kicked off (result is not null in our master schedule)
-            completed_games = sched[sched['result'].notna()]['game_id'].tolist()
-            
-            # Lock in the historical predictions for completed games
-            locked_preds = old_preds[old_preds['game_id'].isin(completed_games)].copy()
-            
-            # Use fresh predictions ONLY for games that haven't happened yet
-            upcoming_preds = fresh_preds[~fresh_preds['game_id'].isin(locked_preds['game_id'])]
-            
-            # Combine locked past predictions with fresh future predictions
-            final_preds = pd.concat([locked_preds, upcoming_preds]).drop_duplicates(subset=['game_id'], keep='last')
-            
-            # Sync the actual final results back into the ledger so the app can chart them
-            final_preds = final_preds.drop(columns=['result'], errors='ignore')
-            final_preds = pd.merge(final_preds, sched[['game_id', 'result']], on='game_id', how='left')
-        else:
-            final_preds = fresh_preds
+        final_preds = merge_prediction_ledger(fresh_preds, sched, pred_file=pred_file, backfill=backfill)
 
         final_preds.to_csv(pred_file, index=False)
         print("Exported Immutable Prediction Ledger to weekly_predictions.csv.")
@@ -417,4 +553,11 @@ def main():
     print(f"Exported pipeline manifest to {MANIFEST_FILE} (season={current_year}, latest_completed_week={latest_completed_week}).")
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Update NFL prediction model, power ratings, and weekly odds.")
+    parser.add_argument(
+        "--backfill",
+        action="store_true",
+        help="Recompute and overwrite historical completed rows in weekly_predictions.csv (one-time repair).",
+    )
+    args = parser.parse_args()
+    main(backfill=args.backfill)
