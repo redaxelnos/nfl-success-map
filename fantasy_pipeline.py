@@ -1,5 +1,7 @@
+import json
 import logging
 import os
+from collections.abc import Mapping
 
 import pandas as pd
 from yahoo_oauth import OAuth2
@@ -28,6 +30,14 @@ DEFAULT_LEAGUE_SETTINGS = {
     "K": 1,
     "DEF": 1,
 }
+
+REQUIRED_OAUTH_FIELDS = (
+    "consumer_key",
+    "consumer_secret",
+    "access_token",
+    "refresh_token",
+    "token_type",
+)
 
 
 def parse_allowed_league_ids(raw_allowlist):
@@ -69,13 +79,74 @@ def get_allowed_league_ids(explicit_allowlist=None):
     return set()
 
 
-def get_authenticated_session(oauth_file='oauth2.json'):
-    """Authenticates and refreshes the Yahoo OAuth session."""
-    if not os.path.exists(oauth_file):
-        raise FileNotFoundError(f"Missing {oauth_file}. Ensure authentication file is present.")
-    oauth = OAuth2(None, None, from_file=oauth_file)
+def _normalize_oauth_credentials(oauth_credentials):
+    """Normalizes and validates Yahoo OAuth2 credentials in memory."""
+    if oauth_credentials is None:
+        raise ValueError("Missing Yahoo OAuth2 credentials.")
+
+    if isinstance(oauth_credentials, Mapping):
+        creds = dict(oauth_credentials)
+    elif isinstance(oauth_credentials, str):
+        raw = oauth_credentials.strip()
+        if not raw:
+            raise ValueError("Empty Yahoo OAuth2 credentials.")
+        if raw.startswith("{"):
+            try:
+                creds = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ValueError("Malformed Yahoo OAuth2 JSON credentials.") from exc
+        else:
+            if not os.path.exists(raw):
+                raise FileNotFoundError(f"Missing {raw}. Ensure authentication file is present.")
+            with open(raw, "r", encoding="utf-8") as f:
+                creds = json.load(f)
+    else:
+        raise TypeError("Yahoo OAuth2 credentials must be a mapping, JSON string, or file path.")
+
+    if not isinstance(creds, dict):
+        raise ValueError("Yahoo OAuth2 credentials must decode to a dictionary.")
+
+    missing = [
+        field
+        for field in REQUIRED_OAUTH_FIELDS
+        if not isinstance(creds.get(field), str) or not creds[field].strip()
+    ]
+    if missing:
+        raise ValueError(f"Missing required Yahoo OAuth2 fields: {', '.join(missing)}")
+
+    return creds
+
+
+def get_authenticated_session(oauth_credentials):
+    """Authenticates and refreshes the Yahoo OAuth2 session in memory without writing to disk."""
+    creds = _normalize_oauth_credentials(oauth_credentials)
+
+    token_time = creds.get("token_time", 0.0)
+    try:
+        token_time = float(token_time)
+    except (TypeError, ValueError):
+        token_time = 0.0
+
+    oauth_kwargs = {
+        "access_token": creds["access_token"],
+        "refresh_token": creds["refresh_token"],
+        "token_type": creds["token_type"],
+        "token_time": token_time,
+        "store_file": False,
+        "browser_callback": False,
+    }
+    for optional_key in ("guid", "callback_uri", "base_url"):
+        if creds.get(optional_key):
+            oauth_kwargs[optional_key] = creds[optional_key]
+
+    oauth = OAuth2(
+        creds["consumer_key"],
+        creds["consumer_secret"],
+        **oauth_kwargs,
+    )
     if not oauth.token_is_valid():
         oauth.refresh_access_token()
+        oauth.session = oauth.oauth.get_session(token=oauth.access_token)
     return oauth
 
 
@@ -157,12 +228,10 @@ def fetch_top_available_players(oauth, league_key, position="QB", count=4):
         logger.debug("Failed to fetch Yahoo waivers for %s (%s): %s", league_key, position, exc)
     return available
 
-
-def fetch_complete_fantasy_state(oauth_file='oauth2.json', allowed_league_ids=None):
+def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None):
     """Primary execution pipeline fetching all authenticated NFL leagues (or an optional allowlist)."""
-    oauth = get_authenticated_session(oauth_file)
+    oauth = get_authenticated_session(oauth_credentials)
     allowlist = get_allowed_league_ids(allowed_league_ids)
-
     url = "https://fantasysports.yahooapis.com/fantasy/v2/users;use_login=1/games;game_keys=nfl/teams/roster?format=json"
     response = oauth.session.get(url, timeout=12)
 
