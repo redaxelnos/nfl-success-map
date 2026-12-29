@@ -3,6 +3,7 @@ import math
 import json
 import inspect
 import datetime
+import urllib.parse
 import requests
 import folium
 import pandas as pd
@@ -644,10 +645,46 @@ st.selectbox(
     on_change=on_main_team_change,
 )
 
+_CREDENTIAL_QUERY_PARAMS = frozenset({"key", "api_key", "apikey", "access_token", "token"})
+
+def _get_configured_tile_proxy_url():
+    env_url = os.getenv("TILE_PROXY_URL", "").strip()
+    if env_url:
+        return env_url
+    try:
+        secret_url = st.secrets.get("TILE_PROXY_URL", "")
+        if isinstance(secret_url, str) and secret_url.strip():
+            return secret_url.strip()
+    except Exception:
+        pass
+    return ""
+
+def resolve_map_tiles(tile_proxy_url=None):
+    candidate = _get_configured_tile_proxy_url() if tile_proxy_url is None else str(tile_proxy_url).strip()
+    if candidate:
+        parsed = urllib.parse.urlparse(candidate)
+        query_params = {k.lower() for k in urllib.parse.parse_qs(parsed.query, keep_blank_values=True)}
+        if (
+            parsed.scheme == "https"
+            and parsed.netloc
+            and parsed.username is None
+            and parsed.password is None
+            and not (query_params & _CREDENTIAL_QUERY_PARAMS)
+        ):
+            return candidate, "CARTO"
+    return "CartoDB positron", None
+
 @st.cache_resource
-def build_nfl_map(team_markers_tuple):
-    carto_url = "https://basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}.png?key=cb1_4ew2_1_646e85d599c5a7794c05b4ea"
-    m = folium.Map(location=[39.8283, -98.5795], zoom_start=4, tiles=carto_url, attr="CARTO")
+def build_nfl_map(team_markers_tuple, tile_proxy_url=None):
+    tiles, attr = resolve_map_tiles(tile_proxy_url)
+    map_kwargs = {
+        "location": [39.8283, -98.5795],
+        "zoom_start": 4,
+        "tiles": tiles,
+    }
+    if attr is not None:
+        map_kwargs["attr"] = attr
+    m = folium.Map(**map_kwargs)
     for team, lat, lon, logo_url, off_r, def_r, to_m, sos, base_p, stadium in team_markers_tuple:
         icon = folium.CustomIcon(logo_url, icon_size=(32, 32))
         popup_html = (
@@ -680,7 +717,7 @@ marker_signature = tuple(
     for _, row in df_teams.iterrows()
 )
 
-m = build_nfl_map(marker_signature)
+m = build_nfl_map(marker_signature, _get_configured_tile_proxy_url())
 
 folium_kwargs = {
     "height": 500,
