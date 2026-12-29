@@ -2,8 +2,10 @@ import os
 import hmac
 import math
 import json
+import time
 import inspect
 import datetime
+import threading
 import requests
 import folium
 import pandas as pd
@@ -1450,14 +1452,45 @@ if isinstance(map_data, dict):
 # ZERO-SUM FANTASY COMMAND CENTER & MANAGERIAL AUDIT
 # =====================================================================
 st.markdown("---")
+
+MANUAL_SYNC_COOLDOWN_SECONDS = 60
+
+@st.cache_resource
+def get_sync_cooldown_state():
+    return {"lock": threading.Lock(), "last_sync_ts": None}
+
+def try_acquire_sync_cooldown(cooldown_seconds=MANUAL_SYNC_COOLDOWN_SECONDS):
+    state = get_sync_cooldown_state()
+    now = time.monotonic()
+    with state["lock"]:
+        last_ts = state["last_sync_ts"]
+        if last_ts is not None:
+            elapsed = now - last_ts
+            if elapsed < cooldown_seconds:
+                remaining = max(1, math.ceil(cooldown_seconds - elapsed))
+                return False, remaining
+        state["last_sync_ts"] = now
+        return True, 0
+
+sync_cooldown_remaining = None
 col_head, col_sync = st.columns([3.5, 1])
 with col_head:
     st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
 with col_sync:
     st.write("")
     if st.button("🔄 Force Real-Time Sync", use_container_width=True):
-        st.cache_data.clear()
-        st.rerun()
+        allowed, remaining = try_acquire_sync_cooldown()
+        if allowed:
+            fetch_espn_scoreboard.clear()
+            load_live_rosters_and_meta.clear()
+            st.rerun()
+        else:
+            sync_cooldown_remaining = remaining
+
+if sync_cooldown_remaining is not None:
+    st.info(
+        f"Live data was recently refreshed. Please wait {sync_cooldown_remaining}s before syncing again."
+    )
 
 def clean_player_name(name):
     if not isinstance(name, str):
