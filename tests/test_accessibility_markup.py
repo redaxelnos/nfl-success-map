@@ -4,6 +4,12 @@ from pathlib import Path
 
 import folium
 
+from a11y_helpers import (
+    DEFAULT_MAP_ACCESSIBLE_TITLE,
+    add_map_a11y_attributes,
+    create_accessible_team_marker,
+)
+
 
 APP_PATH = Path(__file__).resolve().parent.parent / "app.py"
 
@@ -58,7 +64,13 @@ def _load_build_nfl_map():
     )
     module = ast.Module(body=[func_node], type_ignores=[])
     ast.fix_missing_locations(module)
-    namespace = {"folium": folium, "html_escape": html_escape}
+    namespace = {
+        "folium": folium,
+        "html_escape": html_escape,
+        "create_accessible_team_marker": create_accessible_team_marker,
+        "add_map_a11y_attributes": add_map_a11y_attributes,
+        "DEFAULT_MAP_ACCESSIBLE_TITLE": DEFAULT_MAP_ACCESSIBLE_TITLE,
+    }
     exec(compile(module, str(APP_PATH), "exec"), namespace)
     return namespace["build_nfl_map"]
 
