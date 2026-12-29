@@ -9,7 +9,6 @@ import folium
 import pandas as pd
 import streamlit as st
 from streamlit_folium import st_folium
-from streamlit.components.v1 import html
 from fantasy_pipeline import fetch_complete_fantasy_state, get_allowed_league_ids
 from fantasy_roster import (
     DEMO_LEAGUE_NAME,
@@ -23,6 +22,17 @@ from fantasy_roster import (
     get_demo_roster_entries,
     get_fallback_player_catalog,
     remove_manual_player,
+)
+from a11y_helpers import (
+    DEFAULT_ANALYTICS_IFRAME_TITLE,
+    DEFAULT_MAP_ACCESSIBLE_TITLE,
+    add_map_a11y_attributes,
+    build_audit_chart_caption,
+    create_accessible_team_marker,
+    get_audit_bar_palette,
+    render_accessible_chart,
+    render_accessible_map,
+    render_hidden_analytics_iframe,
 )
 
 # =====================================================================
@@ -196,24 +206,25 @@ st.markdown(
 # =====================================================================
 # VERCEL WEB ANALYTICS
 # =====================================================================
-# Inject Vercel Web Analytics script for tracking visitor data
-# This uses the official Vercel CDN approach for non-JavaScript frameworks
+# Inject Vercel Web Analytics & Speed Insights in one non-visual, screen-reader-hidden iframe
 vercel_analytics_script = """
 <script>
   window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
 </script>
 <script defer src="/_vercel/insights/script.js"></script>
 """
-html(vercel_analytics_script, height=0)
 
-# Vercel injects this route when Speed Insights is enabled for the project.
 speed_insights_script = """
 <script>
   window.si = window.si || function () { (window.siq = window.siq || []).push(arguments); };
 </script>
 <script defer src="/_vercel/speed-insights/script.js"></script>
 """
-html(speed_insights_script, height=0)
+
+render_hidden_analytics_iframe(
+    [vercel_analytics_script, speed_insights_script],
+    title=DEFAULT_ANALYTICS_IFRAME_TITLE,
+)
 
 NFL_ABBR_MAP = {"LA": "LAR", "OAK": "LV", "SD": "LAC", "WSH": "WAS", "STL": "LAR"}
 
@@ -845,7 +856,21 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
 
                     st.markdown("**Spread Comparison Indicator**")
                     comp_df = pd.DataFrame({"Points": [team_market_spread, team_model_spread]}, index=["Vegas Spread", "Model Spread"])
-                    st.bar_chart(comp_df, height=150, color="#1f77b4")
+                    spread_summary = (
+                        f"Spread comparison for {st.session_state.selected_team}: "
+                        f"Vegas Spread is {format_spread(team_market_spread)} points and "
+                        f"Model Spread is {format_spread(team_model_spread)} points."
+                    )
+                    render_accessible_chart(
+                        "bar",
+                        comp_df,
+                        title=f"{st.session_state.selected_team} Spread Comparison",
+                        summary=spread_summary,
+                        index_label="Spread Source",
+                        max_decimals=1,
+                        height=150,
+                        color="#1f77b4",
+                    )
 
                     favored_team = st.session_state.selected_team if team_edge > 0 else opp_name
                     st.markdown("---")
@@ -971,10 +996,26 @@ col3.metric("Log Loss", f"{ll}", help="Penalizes extreme misconfidence.")
 if not m_df.empty and 'date' in m_df.columns and len(m_df) > 1:
     tab1, tab2 = st.tabs(["📉 Calibration Over Time (Log Loss & Brier)", "🎯 Accuracy Over Time"])
     with tab1:
-        st.line_chart(m_df.set_index('date')[['log_loss', 'brier_score']])
+        cal_df = m_df.set_index('date')[['log_loss', 'brier_score']].rename(
+            columns={'log_loss': 'Log Loss', 'brier_score': 'Brier Score'}
+        )
+        render_accessible_chart(
+            "line",
+            cal_df,
+            title="Calibration Over Time (Log Loss and Brier Score)",
+            index_label="Date",
+            max_decimals=3,
+        )
     with tab2:
         m_df['Accuracy %'] = m_df['accuracy'] * 100.0
-        st.line_chart(m_df.set_index('date')[['Accuracy %']])
+        acc_df = m_df.set_index('date')[['Accuracy %']]
+        render_accessible_chart(
+            "line",
+            acc_df,
+            title="Historical Win/Loss Accuracy Over Time (%)",
+            index_label="Date",
+            max_decimals=1,
+        )
 
 # =====================================================================
 # INTERACTIVE CARTO MAP (CLICK-TO-SELECT, HIGHLIGHTS & TRAVEL ARC)
@@ -1056,7 +1097,6 @@ def build_nfl_map(
 ):
     carto_url = "https://basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}.png?key=cb1_4ew2_1_646e85d599c5a7794c05b4ea"
     m = folium.Map(location=[39.8283, -98.5795], zoom_start=4, tiles=carto_url, attr="CARTO")
-
     active_coords = None
     for team, lat, lon, logo_url, off_r, def_r, to_m, sos, base_p, adj_p, stadium in team_markers_tuple:
         is_selected = (team == active_team)
@@ -1087,7 +1127,7 @@ def build_nfl_map(
             ).add_to(m)
 
         icon_size = (38, 38) if is_selected else (32, 32)
-        icon = folium.CustomIcon(logo_url, icon_size=icon_size)
+        popup_html = None
         if is_selected:
             badge_label = "INTL" if is_intl else matchup_loc.upper()
             popup_html = (
@@ -1102,19 +1142,20 @@ def build_nfl_map(
                 f"Adjusted Playoff: <b style='color:#bb0027;'>{adj_p}%</b> <span style='color:#44474e;'>(Base {base_p}%)</span>"
                 f"</div>"
             )
-        else:
-            popup_html = (
-                f"<b>{team}</b><br>"
-                f"Off: #{off_r} | Def: #{def_r} | TO: {to_m}<br>"
-                f"SOS: {sos} | Base Playoff: {base_p}%<br>"
-                f"<small>{stadium}</small>"
-            )
 
-        folium.Marker(
+        create_accessible_team_marker(
             location=[lat, lon],
-            icon=icon,
-            tooltip=team,
-            popup=folium.Popup(popup_html, max_width=260),
+            logo_url=logo_url,
+            team=team,
+            stadium=stadium,
+            off_rank=off_r,
+            def_rank=def_r,
+            to_margin=to_m,
+            sos=sos,
+            base_playoff=base_p,
+            icon_size=icon_size,
+            popup_max_width=260,
+            popup_html=popup_html,
         ).add_to(m)
 
     if is_intl and dest_lat is not None and dest_lon is not None:
@@ -1140,6 +1181,7 @@ def build_nfl_map(
             icon=folium.Icon(color="darkblue", icon="plane", prefix="fa"),
             tooltip=f"{intl_label} (International Venue)",
             popup=folium.Popup(intl_popup, max_width=260),
+            alt=f"{intl_label} - Week {week_num} International Venue ({active_team} vs {opponent_team or 'Opponent'})",
         ).add_to(m)
 
     if active_coords is not None and dest_lat is not None and dest_lon is not None and travel_miles > 0:
@@ -1165,7 +1207,7 @@ def build_nfl_map(
             interactive=False,
         ).add_to(m)
 
-    return m
+    return add_map_a11y_attributes(m, title=DEFAULT_MAP_ACCESSIBLE_TITLE)
 
 marker_signature = tuple(
     (
@@ -1207,7 +1249,7 @@ if "use_container_width" in inspect.signature(st_folium).parameters:
 else:
     folium_kwargs["width"] = 700
 
-map_data = st_folium(m, **folium_kwargs)
+map_data = render_accessible_map(m, folium_kwargs, title=DEFAULT_MAP_ACCESSIBLE_TITLE)
 
 if isinstance(map_data, dict):
     clicked_tooltip = map_data.get("last_object_clicked_tooltip")
@@ -1898,8 +1940,20 @@ if os.path.exists(ml_file):
                 c3.metric("Straight-Up Win/Loss Accuracy", f"{win_rate:.0f}%", help="Percentage of games where the model picked the correct outright winner.")
 
                 st.markdown("**Model Expectation vs. Actual Reality**")
-                st.bar_chart(audit_df[["Model Expectation", "Actual Outcome"]], color=["#1f77b4", "#2ca02c"], stack=False)
-                st.caption("This chart visually pairs **what your model expected to happen** (Blue) alongside **what actually happened on the field** (Green). A highly accurate prediction means the two bars are nearly identical in height and direction.")
+                render_accessible_chart(
+                    "bar",
+                    audit_df[["Model Expectation", "Actual Outcome"]],
+                    title=f"{st.session_state.selected_team}: Model Expectation vs. Actual Outcome",
+                    summary=(
+                        f"{st.session_state.selected_team} across {len(model_errors)} completed game(s): "
+                        f"mean point error ±{mean_model_err:.1f} pts, straight-up win/loss accuracy {win_rate:.0f}%."
+                    ),
+                    index_label="Week",
+                    caption=build_audit_chart_caption(),
+                    max_decimals=1,
+                    color=get_audit_bar_palette(),
+                    stack=False,
+                )
                 st.markdown("**Raw Margin Ledger**")
                 st.dataframe(audit_df, use_container_width=True)
             else:
@@ -1952,7 +2006,20 @@ if os.path.exists(ml_file):
 
             if os.path.exists("feature_weights.csv"):
                 weights_df = pd.read_csv("feature_weights.csv").set_index("Feature")
-                st.bar_chart(weights_df, color="#9467bd")
+                top_feature = weights_df.iloc[:, 0].idxmax() if not weights_df.empty else "N/A"
+                top_weight = weights_df.iloc[:, 0].max() if not weights_df.empty else 0.0
+                render_accessible_chart(
+                    "bar",
+                    weights_df,
+                    title="Ridge Regression Feature Weights",
+                    summary=(
+                        f"Ridge regression importance across {len(weights_df)} features; "
+                        f"highest weight is {top_feature} ({top_weight:.2f})."
+                    ),
+                    index_label="Feature",
+                    max_decimals=3,
+                    color="#9467bd",
+                )
             else:
                 st.info("Live feature weights will be extracted and displayed after your next automated pipeline run.")
 
