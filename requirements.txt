@@ -1,6 +1,6 @@
 streamlit
 pandas
-nfl_data_py
+pyarrow
 requests
 folium
 streamlit-folium
