@@ -26,6 +26,7 @@ SAMPLE_MARKERS = (
         "+8",
         ".488",
         92.0,
+        92.0,
         "GEHA Field at Arrowhead",
     ),
 )
@@ -46,7 +47,13 @@ def _load_map_helpers(fake_secrets=None):
     source = APP_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(APP_PATH))
 
-    wanted_names = {"_CREDENTIAL_QUERY_PARAMS", "_get_configured_tile_proxy_url", "resolve_map_tiles", "build_nfl_map"}
+    wanted_names = {
+        "_CREDENTIAL_QUERY_PARAMS",
+        "_get_configured_tile_proxy_url",
+        "resolve_map_tiles",
+        "build_travel_arc_points",
+        "build_nfl_map",
+    }
     selected_nodes = []
     for node in tree.body:
         if isinstance(node, ast.Assign):
@@ -63,6 +70,7 @@ def _load_map_helpers(fake_secrets=None):
     fake_st = types.SimpleNamespace(secrets=fake_secrets if fake_secrets is not None else {})
     ns = {
         "os": __import__("os"),
+        "math": __import__("math"),
         "urllib": urllib,
         "folium": folium,
         "st": fake_st,
