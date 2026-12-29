@@ -3,6 +3,7 @@ import math
 import json
 import inspect
 import datetime
+from html import escape as html_escape
 import requests
 import folium
 import pandas as pd
@@ -327,7 +328,7 @@ def on_main_team_change():
     st.session_state.selected_team = st.session_state.main_team_select
     st.session_state.sidebar_team_select = st.session_state.main_team_select
 
-st.sidebar.title("Matchup & Vitals Hub")
+st.sidebar.header("Matchup & Vitals Hub")
 st.sidebar.selectbox(
     "Select Team",
     team_names,
@@ -582,7 +583,10 @@ if live_data and live_data['status'] == 'in':
     st.sidebar.caption(f"Clock: {live_data['clock']}")
     current_wp = live_data['wp'] if live_data['wp'] is not None else win_prob
     st.sidebar.metric(label="In-Game Live Win Probability", value=f"{current_wp}%")
-    st.sidebar.progress(safe_progress_val(current_wp))
+    st.sidebar.progress(
+        safe_progress_val(current_wp),
+        text=f"In-game win probability: {current_wp}%",
+    )
     if live_data.get('possession'):
         st.sidebar.caption(f"Last Play: {live_data['possession']}")
 elif live_data and live_data['status'] == 'post':
@@ -592,7 +596,10 @@ elif live_data and live_data['status'] == 'post':
 else:
     st.sidebar.info(f"⏳ **Upcoming Matchup:** vs. {opp_name}")
     st.sidebar.metric(label="Projected Pre-Game Win Likelihood", value=f"{win_prob}%")
-    st.sidebar.progress(safe_progress_val(win_prob))
+    st.sidebar.progress(
+        safe_progress_val(win_prob),
+        text=f"Projected pre-game win likelihood: {win_prob}%",
+    )
 
 # =====================================================================
 # ALGORITHMIC PERFORMANCE (OUT-OF-TIME BACKTESTED)
@@ -615,7 +622,7 @@ if os.path.exists(metrics_file):
     except Exception:
         pass
 
-st.subheader("📊 Algorithmic Performance (Out-of-Time Backtested)")
+st.header("📊 Algorithmic Performance (Out-of-Time Backtested)")
 st.caption(f"Pipeline Status: **{freshness_label}**")
 
 col1, col2, col3 = st.columns(3)
@@ -635,7 +642,7 @@ if not m_df.empty and 'date' in m_df.columns and len(m_df) > 1:
 # CARTO MAP (ZERO RERUN / ZERO RESET ON PAN, ZOOM, OR CLICK)
 # =====================================================================
 st.markdown("---")
-st.subheader("Interactive NFL Landscape")
+st.header("Interactive NFL Landscape")
 
 st.selectbox(
     "Active Team (updates sidebar & audit tabs):",
@@ -650,11 +657,22 @@ def build_nfl_map(team_markers_tuple):
     m = folium.Map(location=[39.8283, -98.5795], zoom_start=4, tiles=carto_url, attr="CARTO")
     for team, lat, lon, logo_url, off_r, def_r, to_m, sos, base_p, stadium in team_markers_tuple:
         icon = folium.CustomIcon(logo_url, icon_size=(32, 32))
+        team_safe = html_escape(str(team))
+        to_safe = html_escape(str(to_m))
+        sos_safe = html_escape(str(sos))
+        stadium_safe = html_escape(str(stadium))
         popup_html = (
-            f"<b>{team}</b><br>"
-            f"Off: #{off_r} | Def: #{def_r} | TO: {to_m}<br>"
-            f"SOS: {sos} | Base Playoff: {base_p}%<br>"
-            f"<small>{stadium}</small>"
+            f'<div style="font-family: sans-serif; font-size: 13px; line-height: 1.35;">'
+            f'<h3 style="margin: 0 0 6px 0; font-size: 14px;">{team_safe}</h3>'
+            f'<ul style="margin: 0; padding-left: 16px;">'
+            f'<li><strong>Offense:</strong> #{off_r}</li>'
+            f'<li><strong>Defense:</strong> #{def_r}</li>'
+            f'<li><strong>Turnover Margin:</strong> {to_safe}</li>'
+            f'<li><strong>SOS:</strong> {sos_safe}</li>'
+            f'<li><strong>Base Playoff:</strong> {base_p}%</li>'
+            f'<li><strong>Stadium:</strong> {stadium_safe}</li>'
+            f'</ul>'
+            f'</div>'
         )
         folium.Marker(
             location=[lat, lon],
@@ -849,16 +867,16 @@ if not live_roster_df.empty:
             for _, ir_p in ir_eligible_on_bench.iterrows():
                 if ir_occupied_count >= max_ir:
                     st.error(
-                        f"⛔ **STRUCTURAL BOTTLENECK: IR Overflow**  \n"
-                        f"• **Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).  \n"
-                        f"• **Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).  \n"
-                        f"• **Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition."
+                        f"⛔ **STRUCTURAL BOTTLENECK: IR Overflow**\n\n"
+                        f"- **Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).\n"
+                        f"- **Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).\n"
+                        f"- **Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition."
                     )
                 else:
                     st.info(
-                        f"💡 **OPTIMIZATION: Open IR Slot Available**  \n"
-                        f"• **Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.  \n"
-                        f"• **Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff."
+                        f"💡 **OPTIMIZATION: Open IR Slot Available**\n\n"
+                        f"- **Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.\n"
+                        f"- **Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff."
                     )
 
         benched_skill = bench[(bench["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])) & (bench["Matchup_Proj"] > 0)]
@@ -903,10 +921,10 @@ if not live_roster_df.empty:
             for move in start_sit_moves:
                 if move["Starter_Player"] not in seen_starters:
                     st.error(
-                        f"🚨 **SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected**  \n"
-                        f"• **Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.  \n"
-                        f"• **Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.  \n"
-                        f"• **Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points."
+                        f"🚨 **SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected**\n\n"
+                        f"- **Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.\n"
+                        f"- **Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.\n"
+                        f"- **Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points."
                     )
                     seen_starters.add(move["Starter_Player"])
 
@@ -925,17 +943,17 @@ if not live_roster_df.empty:
 
                 if pos_bench.empty:
                     st.warning(
-                        f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**  \n"
-                        f"• **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.  \n"
-                        f"• **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
+                        f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**\n\n"
+                        f"- **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.\n"
+                        f"- **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
                     )
                 else:
                     healthy_backup = pos_bench[pos_bench["Health_Status"] == "Healthy"]
                     backup_name = healthy_backup.iloc[0]["Player"] if not healthy_backup.empty else pos_bench.iloc[0]["Player"]
                     st.info(
-                        f"⚠️ **LINEUP ALERT: Pre-Game Contingency Swap**  \n"
-                        f"• **Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.  \n"
-                        f"• **In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs."
+                        f"⚠️ **LINEUP ALERT: Pre-Game Contingency Swap**\n\n"
+                        f"- **Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.\n"
+                        f"- **In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs."
                     )
 
         kickers_on_bench = bench[bench["Real_Pos"] == "K"]
@@ -962,7 +980,7 @@ else:
 # TRUE MODEL AUDIT: EXPECTATION VS. REALITY & LEAGUE OVERVIEW
 # =====================================================================
 st.markdown("---")
-st.subheader("🎯 Model Calibration & Accuracy Audit")
+st.header("🎯 Model Calibration & Accuracy Audit")
 
 ml_file = "weekly_predictions.csv"
 
