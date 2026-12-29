@@ -1,0 +1,240 @@
+"""Unit tests for shared accessibility helpers and app.py WCAG 2.2 compliance."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import folium
+import pandas as pd
+import pytest
+
+import a11y_helpers
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+# ---------------------------------------------------------------------
+# 1. Color contrast & non-color-only caption tests (SC 1.4.11, SC 1.4.1)
+# ---------------------------------------------------------------------
+def test_light_palette_meets_wcag_aa_contrast():
+    c1, c2 = a11y_helpers.get_audit_bar_palette("light")
+    assert a11y_helpers.contrast_ratio(c1, "#FFFFFF") >= 3.0
+    assert a11y_helpers.contrast_ratio(c2, "#FFFFFF") >= 3.0
+    assert a11y_helpers.contrast_ratio(c1, c2) >= 3.0
+
+
+def test_dark_palette_meets_wcag_aa_contrast():
+    c1, c2 = a11y_helpers.get_audit_bar_palette("dark")
+    assert a11y_helpers.contrast_ratio(c1, "#0E1117") >= 3.0
+    assert a11y_helpers.contrast_ratio(c2, "#0E1117") >= 3.0
+    assert a11y_helpers.contrast_ratio(c1, c2) >= 3.0
+
+
+def test_audit_caption_has_no_color_only_references():
+    caption = a11y_helpers.build_audit_chart_caption()
+    assert "Model Expectation" in caption
+    assert "Actual Outcome" in caption
+    lowered = caption.lower()
+    assert "blue" not in lowered
+    assert "green" not in lowered
+
+
+# ---------------------------------------------------------------------
+# 2. Consolidated hidden analytics iframe tests (SC 1.1.1, SC 4.1.2)
+# ---------------------------------------------------------------------
+def test_hidden_analytics_html_consolidates_scripts_and_hides_frame():
+    s1 = '<script defer src="/_vercel/insights/script.js"></script>'
+    s2 = '<script defer src="/_vercel/speed-insights/script.js"></script>'
+    payload = a11y_helpers.build_hidden_analytics_html(
+        [s1, s2], title="Background analytics scripts (non-visual)"
+    )
+
+    assert s1 in payload
+    assert s2 in payload
+    assert "<title>Background analytics scripts (non-visual)</title>" in payload
+    assert 'setAttribute("aria-hidden", "true")' in payload
+    assert 'setAttribute("tabindex", "-1")' in payload
+    assert 'setAttribute("title", frameTitle)' in payload
+    assert "try {" in payload and "catch (_err)" in payload
+
+
+def test_render_hidden_analytics_iframe_calls_components_html_once(monkeypatch):
+    mock_html = MagicMock()
+    monkeypatch.setattr(a11y_helpers, "st_components_html", mock_html)
+
+    a11y_helpers.render_hidden_analytics_iframe(
+        ["<script>window.va=1;</script>", "<script>window.si=1;</script>"]
+    )
+
+    assert mock_html.call_count == 1
+    _, kwargs = mock_html.call_args
+    assert kwargs["height"] == 0
+
+
+# ---------------------------------------------------------------------
+# 3. Folium markers & map ARIA labeling tests (SC 1.1.1, SC 2.4.6, SC 4.1.2)
+# ---------------------------------------------------------------------
+def test_build_team_marker_alt_is_descriptive():
+    alt = a11y_helpers.build_team_marker_alt(
+        team="Kansas City Chiefs",
+        stadium="GEHA Field at Arrowhead",
+        off_rank=4,
+        def_rank=2,
+        base_playoff=92.0,
+    )
+    assert "Kansas City Chiefs" in alt
+    assert "GEHA Field at Arrowhead" in alt
+    assert "Offense #4" in alt
+    assert "Defense #2" in alt
+    assert "92.0%" in alt
+    assert alt != "Marker"
+
+
+def test_32_team_markers_produce_unique_alt_attributes():
+    teams = [
+        (f"Team {i}", 35.0 + i * 0.1, -90.0 - i * 0.1, f"Stadium {i}", i, 33 - i, 50.0 + i)
+        for i in range(1, 33)
+    ]
+    m = folium.Map(location=[39.8283, -98.5795], zoom_start=4)
+    alts = []
+    for team, lat, lon, stadium, off_r, def_r, base_p in teams:
+        marker = a11y_helpers.create_accessible_team_marker(
+            location=[lat, lon],
+            logo_url=f"https://example.com/{off_r}.png",
+            team=team,
+            stadium=stadium,
+            off_rank=off_r,
+            def_rank=def_r,
+            to_margin="+1",
+            sos=".500",
+            base_playoff=base_p,
+        )
+        alts.append(marker.options["alt"])
+        marker.add_to(m)
+
+    assert len(alts) == 32
+    assert len(set(alts)) == 32
+    assert all(a != "Marker" for a in alts)
+
+    a11y_helpers.add_map_a11y_attributes(m)
+    rendered_html = m.get_root().render()
+    for alt in alts:
+        assert alt in rendered_html
+    assert 'setAttribute("role", "region")' in rendered_html
+    assert 'setAttribute("aria-label", mapTitle)' in rendered_html
+    assert "window.frameElement" in rendered_html
+
+    import streamlit_folium
+
+    leaflet_js = streamlit_folium._get_map_string(m)
+    assert 'setAttribute("role", "region")' in leaflet_js
+    assert 'setAttribute("aria-label", mapTitle)' in leaflet_js
+    assert "window.frameElement" in leaflet_js
+
+
+# ---------------------------------------------------------------------
+# 4. Accessible chart summary & semantic table tests (SC 1.1.1; G95, G92)
+# ---------------------------------------------------------------------
+def test_build_chart_summary_and_semantic_table_html():
+    df = pd.DataFrame(
+        {"Model Expectation": [3.5, -2.0], "Actual Outcome": [7.0, -3.0]},
+        index=pd.Index(["Wk 01", "Wk 02"], name="Week"),
+    )
+    summary = a11y_helpers.build_chart_summary(df, title="Audit Comparison")
+    assert "Audit Comparison" in summary
+    assert "Model Expectation" in summary
+    assert "Actual Outcome" in summary
+
+    table_html = a11y_helpers.build_semantic_table_html(
+        df, caption="Audit Comparison", index_label="Week"
+    )
+    assert "<details" in table_html
+    assert "<summary" in table_html
+    assert "<table" in table_html
+    assert "<caption" in table_html and "Audit Comparison" in table_html
+    assert '<th scope="col"' in table_html
+    assert '<th scope="row"' in table_html
+    assert "Wk 01" in table_html and "Wk 02" in table_html
+
+
+def test_build_semantic_table_html_escapes_html_and_handles_empty_df():
+    df = pd.DataFrame({"Val <script>": [1.23456]}, index=["Row & 1"])
+    table_html = a11y_helpers.build_semantic_table_html(df, caption="Test <Caption>")
+    assert "<script>" not in table_html
+    assert "&lt;script&gt;" in table_html
+    assert "Row &amp; 1" in table_html
+    assert "Test &lt;Caption&gt;" in table_html
+
+    empty_html = a11y_helpers.build_semantic_table_html(pd.DataFrame(), caption="Empty")
+    assert "No data available" in empty_html
+
+
+def test_render_accessible_chart_dispatches_bar_and_line(monkeypatch):
+    bar_mock = MagicMock()
+    line_mock = MagicMock()
+    caption_mock = MagicMock()
+    markdown_mock = MagicMock()
+    monkeypatch.setattr(a11y_helpers.st, "bar_chart", bar_mock)
+    monkeypatch.setattr(a11y_helpers.st, "line_chart", line_mock)
+    monkeypatch.setattr(a11y_helpers.st, "caption", caption_mock)
+    monkeypatch.setattr(a11y_helpers.st, "markdown", markdown_mock)
+
+    df = pd.DataFrame({"Points": [-3.0, -4.5]}, index=["Vegas Spread", "Model Spread"])
+    a11y_helpers.render_accessible_chart("bar", df, title="Spread", height=150)
+    assert bar_mock.call_count == 1
+    assert bar_mock.call_args.kwargs["height"] == 150
+
+    a11y_helpers.render_accessible_chart("line", df, title="Trend")
+    assert line_mock.call_count == 1
+    assert markdown_mock.call_count == 2
+
+    with pytest.raises(ValueError):
+        a11y_helpers.render_accessible_chart("pie", df, title="Invalid")
+
+
+# ---------------------------------------------------------------------
+# 5. Static regression checks on app.py & requirements.txt
+# ---------------------------------------------------------------------
+def test_app_py_uses_helpers_and_has_no_raw_chart_or_legacy_palette():
+    source = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    # Ensure no raw st.bar_chart, st.line_chart, or components html() calls remain in app.py
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "bar_chart",
+                "line_chart",
+            }:
+                pytest.fail(f"Found unwrapped st.{node.func.attr} at line {node.lineno}")
+            if isinstance(node.func, ast.Name) and node.func.id == "html":
+                pytest.fail(f"Found unwrapped components html() at line {node.lineno}")
+
+    assert "#2ca02c" not in source
+    assert "(Blue)" not in source
+    assert "(Green)" not in source
+    assert source.count("render_accessible_chart(") == 5
+    assert source.count("render_hidden_analytics_iframe(") == 1
+    assert "def build_nfl_map(" in source
+    assert "create_accessible_team_marker(" in source
+    assert "add_map_a11y_attributes(" in source
+    assert "render_accessible_map(" in source
+
+
+def test_requirements_txt_unchanged():
+    req_lines = [
+        line.strip()
+        for line in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert req_lines == [
+        "streamlit",
+        "pandas",
+        "pyarrow",
+        "requests",
+        "folium",
+        "streamlit-folium",
+        "yfpy",
+    ]
