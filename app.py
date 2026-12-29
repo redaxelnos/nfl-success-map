@@ -1,3 +1,4 @@
+import io
 import os
 import math
 import json
@@ -11,16 +12,55 @@ from streamlit_folium import st_folium
 from streamlit.components.v1 import html
 from fantasy_pipeline import fetch_complete_fantasy_state
 
+HTTP_TIMEOUT_SECONDS = 8
+HTTP_FALLBACK_TIMEOUT_SECONDS = 5
+STALE_METRICS_DAYS = 14
+
+
+def get_secret_safe(key, default=None):
+    """Safely reads a key from st.secrets without crashing when secrets.toml is absent."""
+    try:
+        if key in st.secrets:
+            return st.secrets[key]
+    except Exception:
+        return default
+    return default
+
+
+def ensure_oauth_credentials(oauth_path="oauth2.json"):
+    """Rebuilds oauth2.json from Streamlit secrets when available, failing safely if absent."""
+    if os.path.exists(oauth_path):
+        return True
+    yahoo_secret = get_secret_safe("yahoo")
+    if yahoo_secret is not None:
+        try:
+            with open(oauth_path, "w") as f:
+                json.dump(dict(yahoo_secret), f)
+            return True
+        except Exception:
+            return False
+    yahoo_keys = get_secret_safe("YAHOO_KEYS")
+    if yahoo_keys is not None:
+        try:
+            with open(oauth_path, "w") as f:
+                f.write(str(yahoo_keys))
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def fetch_csv_from_url(url, timeout=HTTP_TIMEOUT_SECONDS):
+    """Downloads a remote CSV with an explicit HTTP timeout and parses it from memory."""
+    resp = requests.get(url, timeout=timeout)
+    resp.raise_for_status()
+    return pd.read_csv(io.StringIO(resp.text), low_memory=False)
+
+
 # =====================================================================
 # SECURE CLOUD AUTHENTICATION REBUILD
 # =====================================================================
-if not os.path.exists("oauth2.json"):
-    if "yahoo" in st.secrets:
-        with open("oauth2.json", "w") as f:
-            json.dump(dict(st.secrets["yahoo"]), f)
-    elif "YAHOO_KEYS" in st.secrets:
-        with open("oauth2.json", "w") as f:
-            f.write(st.secrets["YAHOO_KEYS"])
+ensure_oauth_credentials("oauth2.json")
 
 # Keeps NFL season year accurate through January/February playoffs
 _now = datetime.datetime.now()
@@ -132,25 +172,35 @@ team_dict = df_teams.set_index("abbr").to_dict("index")
 # =====================================================================
 # DIRECT NFLVERSE CSV LOADERS (Bypasses archived nfl_data_py package)
 # =====================================================================
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_official_schedules(year):
     urls = [
         "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv",
         "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv",
     ]
+    any_fetch_succeeded = False
     for url in urls:
         try:
-            sched_df = pd.read_csv(url, low_memory=False)
+            sched_df = fetch_csv_from_url(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
+            any_fetch_succeeded = True
             reg_df = sched_df[(sched_df["season"] == year) & (sched_df["game_type"] == "REG")].copy()
             if not reg_df.empty:
                 reg_df["home_team"] = reg_df["home_team"].replace(NFL_ABBR_MAP)
                 reg_df["away_team"] = reg_df["away_team"].replace(NFL_ABBR_MAP)
-                return reg_df
+                return {"status": "ok", "data": reg_df, "error": None}
         except Exception:
             continue
-    return pd.DataFrame()
+    if any_fetch_succeeded:
+        return {"status": "empty", "data": pd.DataFrame(), "error": None}
+    return {
+        "status": "error",
+        "data": pd.DataFrame(),
+        "error": "Official schedule feed is temporarily unavailable.",
+    }
 
-official_schedule = load_official_schedules(CURRENT_YEAR)
+with st.spinner("Loading official NFL schedule..."):
+    schedule_result = load_official_schedules(CURRENT_YEAR)
+official_schedule = schedule_result["data"]
 
 def get_default_nfl_week(sched_df):
     """Auto-detects the current live NFL week instead of hardcoding a stale week."""
@@ -164,15 +214,18 @@ def get_default_nfl_week(sched_df):
 
 DEFAULT_WEEK = get_default_nfl_week(official_schedule)
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_team_news(team_abbr, year):
-    results = {'injuries': [], 'news': []}
+    injuries_payload = {"status": "empty", "data": [], "error": None}
+    news_payload = {"status": "empty", "data": [], "error": None}
+
     try:
         inj_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
-        injuries = pd.read_csv(inj_url, low_memory=False)
+        injuries = fetch_csv_from_url(inj_url, timeout=HTTP_TIMEOUT_SECONDS)
         if 'team' in injuries.columns:
             injuries['team'] = injuries['team'].replace(NFL_ABBR_MAP)
-        team_injuries = injuries[injuries['team'] == team_abbr]
+        team_injuries = injuries[injuries['team'] == team_abbr] if 'team' in injuries.columns else pd.DataFrame()
+        injury_items = []
         if not team_injuries.empty:
             latest_week = team_injuries['week'].max()
             current_inj = team_injuries[team_injuries['week'] == latest_week].copy()
@@ -199,39 +252,62 @@ def load_team_news(team_abbr, year):
                 if pd.isna(injury) or str(injury).strip() == "":
                     injury = row.get('practice_primary_injury', 'Undisclosed')
                 if 'Full' not in status and 'FP' not in status:
-                    results['injuries'].append(f"**{position} {player}:** {status} ({injury})")
+                    injury_items.append(f"**{position} {player}:** {status} ({injury})")
+        if injury_items:
+            injuries_payload = {"status": "ok", "data": injury_items, "error": None}
+        else:
+            injuries_payload = {"status": "empty", "data": [], "error": None}
     except Exception:
-        pass
-    if not results['injuries']:
-        results['injuries'].append("✅ No active impact injuries reported (or injury feed unavailable).")
+        injuries_payload = {
+            "status": "error",
+            "data": [],
+            "error": "Injury report feed is currently unavailable.",
+        }
 
     try:
         espn_abbr = 'WSH' if team_abbr == 'WAS' else team_abbr
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{espn_abbr}/news"
-        resp = requests.get(url, timeout=5)
+        resp = requests.get(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
+        resp.raise_for_status()
         data = resp.json()
         articles = data.get('articles', [])
+        news_items = []
         for art in articles[:6]:
             headline = art.get('headline', '')
             link = art.get('links', {}).get('web', {}).get('href', '#')
-            results['news'].append(f"📰 [{headline}]({link})")
+            if headline:
+                news_items.append(f"📰 [{headline}]({link})")
+        if news_items:
+            news_payload = {"status": "ok", "data": news_items, "error": None}
+        else:
+            news_payload = {"status": "empty", "data": [], "error": None}
     except Exception:
-        pass
-    if not results['news']:
-        results['news'].append("No breaking team headlines right now.")
-    return results
+        news_payload = {
+            "status": "error",
+            "data": [],
+            "error": "Team headlines feed is currently unavailable.",
+        }
 
-@st.cache_data(ttl=900)
+    return {"injuries": injuries_payload, "news": news_payload}
+
+@st.cache_data(ttl=900, show_spinner=False)
 def get_live_stadium_weather(lat, lon, roof_type):
     if "Dome" in str(roof_type) or "Retractable" in str(roof_type):
-        return {"temp": 72.0, "wind": 0.0, "precip": 0.0, "condition": "Controlled (Indoor)", "penalty": 0.0}
+        return {
+            "status": "ok",
+            "data": {"temp": 72.0, "wind": 0.0, "precip": 0.0, "condition": "Controlled (Indoor)", "penalty": 0.0},
+            "error": None,
+        }
     try:
         url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,wind_speed_10m,precipitation&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch"
-        resp = requests.get(url, timeout=5)
-        data = resp.json().get('current', {})
-        temp = data.get('temperature_2m', 70.0)
-        wind = data.get('wind_speed_10m', 0.0)
-        precip = data.get('precipitation', 0.0)
+        resp = requests.get(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
+        resp.raise_for_status()
+        data = resp.json().get('current')
+        if not isinstance(data, dict) or data.get('temperature_2m') is None or data.get('wind_speed_10m') is None:
+            raise ValueError("Incomplete weather payload")
+        temp = float(data['temperature_2m'])
+        wind = float(data['wind_speed_10m'])
+        precip = float(data.get('precipitation') or 0.0)
         penalty = 0.0
         if temp < 32: penalty += 3.0
         elif temp < 40: penalty += 1.0
@@ -242,16 +318,25 @@ def get_live_stadium_weather(lat, lon, roof_type):
         if precip > 0.05: condition = "Active Precipitation"
         elif wind > 15: condition = "High Winds"
         elif temp < 32: condition = "Freezing Conditions"
-        return {"temp": temp, "wind": wind, "precip": precip, "condition": condition, "penalty": min(10.0, penalty)}
+        return {
+            "status": "ok",
+            "data": {"temp": temp, "wind": wind, "precip": precip, "condition": condition, "penalty": min(10.0, penalty)},
+            "error": None,
+        }
     except Exception:
-        return {"temp": 70.0, "wind": 0.0, "precip": 0.0, "condition": "Data Unavailable", "penalty": 0.0}
+        return {
+            "status": "error",
+            "data": None,
+            "error": "Live stadium weather feed is temporarily unavailable.",
+        }
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=30, show_spinner=False)
 def get_live_game_data(team_abbr, week_num):
     espn_abbr = 'WSH' if team_abbr == 'WAS' else team_abbr
     try:
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={CURRENT_YEAR}&seasontype=2&week={week_num}"
-        resp = requests.get(url, timeout=5)
+        resp = requests.get(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
+        resp.raise_for_status()
         data = resp.json()
         for event in data.get('events', []):
             competition = event['competitions'][0]
@@ -300,8 +385,10 @@ def calculate_travel_distance(lat1, lon1, lat2, lon2):
     a = (math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2)
     return round(R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a)), 1)
 
-@st.cache_data(ttl=600)
+@st.cache_data(ttl=600, show_spinner=False)
 def load_live_rosters_and_meta():
+    if not os.path.exists("oauth2.json"):
+        return pd.DataFrame(), {}
     try:
         return fetch_complete_fantasy_state("oauth2.json")
     except Exception:
@@ -359,16 +446,43 @@ with st.sidebar.expander("🏟️ Stadium & Facility Profile", expanded=False):
     st.markdown(f"**Capacity:** `{safe_int(team_df_row.get('capacity', 0), 0):,} seats`")
 
 with st.sidebar.expander("📰 Live Team Vitals & News", expanded=False):
-    news_dict = load_team_news(selected_abbr, CURRENT_YEAR)
-    t1, t2 = st.tabs(["🏥 Injuries", "📰 Headlines"])
-    with t1:
-        with st.container(height=220):
-            for item in news_dict['injuries']:
-                st.markdown(f"- {item}")
-    with t2:
-        with st.container(height=220):
-            for item in news_dict['news']:
-                st.markdown(f"- {item}")
+    if "team_news_requested" not in st.session_state:
+        st.session_state.team_news_requested = set()
+    news_key = f"{selected_abbr}_{CURRENT_YEAR}"
+    already_loaded = news_key in st.session_state.team_news_requested
+    btn_label = "🔄 Refresh Team News & Injuries" if already_loaded else "📥 Load Team News & Injuries"
+    if st.button(btn_label, key=f"load_news_btn_{selected_abbr}"):
+        if already_loaded:
+            load_team_news.clear()
+        st.session_state.team_news_requested.add(news_key)
+        already_loaded = True
+
+    if already_loaded:
+        with st.spinner(f"Loading injuries & headlines for {st.session_state.selected_team}..."):
+            news_dict = load_team_news(selected_abbr, CURRENT_YEAR)
+        inj_res = news_dict["injuries"]
+        news_res = news_dict["news"]
+        t1, t2 = st.tabs(["🏥 Injuries", "📰 Headlines"])
+        with t1:
+            if inj_res["status"] == "error":
+                st.warning(f"Injury report unavailable: {inj_res['error']}")
+            elif inj_res["status"] == "empty" or not inj_res["data"]:
+                st.info("No active impact injuries reported for the latest available week.")
+            else:
+                with st.container(height=220):
+                    for item in inj_res["data"]:
+                        st.markdown(f"- {item}")
+        with t2:
+            if news_res["status"] == "error":
+                st.warning(f"Team headlines unavailable: {news_res['error']}")
+            elif news_res["status"] == "empty" or not news_res["data"]:
+                st.info("No breaking team headlines right now.")
+            else:
+                with st.container(height=220):
+                    for item in news_res["data"]:
+                        st.markdown(f"- {item}")
+    else:
+        st.caption("Click **Load Team News & Injuries** to fetch live injury reports and headlines on demand.")
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("Manual Forecast Controls")
@@ -458,15 +572,27 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
             st.markdown(f"🌱 **Field Surface:** `{dest_surface}`")
             st.markdown(f"✈️ **Flight Distance:** `{travel_distance_miles:,.1f} miles`" if travel_distance_miles > 0 else "🏠 **No Travel Required**")
 
-            live_weather = get_live_stadium_weather(target_lat_weather, target_lon_weather, dest_roof)
-            st.markdown(f"🌤️ **Live Stadium Weather:** `{live_weather['temp']}°F | {live_weather['wind']} mph wind | {live_weather['condition']}`")
+            with st.spinner("Fetching live stadium weather..."):
+                weather_res = get_live_stadium_weather(target_lat_weather, target_lon_weather, dest_roof)
+            weather_available = weather_res["status"] == "ok" and weather_res["data"] is not None
+            if weather_available:
+                live_weather = weather_res["data"]
+                st.markdown(f"🌤️ **Live Stadium Weather:** `{live_weather['temp']}°F | {live_weather['wind']} mph wind | {live_weather['condition']}`")
+            else:
+                live_weather = None
+                st.warning(f"🌤️ **Live Stadium Weather Unavailable:** {weather_res['error']}")
 
             if away_usual_surface != dest_surface and "Unknown" not in [away_usual_surface, dest_surface]:
                 st.caption(f"⚠️ **Surface Change:** The {away_team_name} normally play on {away_usual_surface}, but this game is on {dest_surface}.")
             if any(term in away_usual_roof for term in ["Dome", "Retractable"]) and "Open" in dest_roof:
                 st.caption(f"❄️ **Weather Exposure:** The {away_team_name} are an indoor/dome team traveling outdoors.")
 
-            apply_live_weather = st.checkbox("Inject live weather penalty into odds", value=False)
+            apply_live_weather = st.checkbox(
+                "Inject live weather penalty into odds",
+                value=False,
+                disabled=not weather_available,
+                help="Unavailable while live stadium weather cannot be fetched." if not weather_available else None,
+            )
 
             ml_file = "weekly_predictions.csv"
             used_ml = False
@@ -496,7 +622,7 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
             raw_home_prob = max(0.01, min(0.99, raw_home_prob))
             home_log_odds = math.log(raw_home_prob / (1.0 - raw_home_prob))
 
-            active_wea_val = live_weather['penalty'] if apply_live_weather else wea_val
+            active_wea_val = live_weather['penalty'] if (apply_live_weather and weather_available) else wea_val
             away_lat = team_dict.get(away_abbr, {}).get("lat", target_lat_weather)
             away_lon = team_dict.get(away_abbr, {}).get("lon", target_lon_weather)
             actual_away_flight = calculate_travel_distance(away_lat, away_lon, target_lat_weather, target_lon_weather) if not is_international else 0.0
@@ -524,7 +650,9 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
                         market_margin = float(raw_spread if m_row['home_team'] == selected_abbr else -raw_spread)
 
                 if pd.notna(model_margin):
-                    with st.expander("💰 Market Discrepancy & Spread Edge", expanded=True):
+                    st.markdown("---")
+                    st.markdown("#### 💰 Market Discrepancy & Spread Edge")
+                    with st.container():
                         team_model_margin = float(model_margin if is_home else -model_margin)
                         team_market_margin = market_margin if pd.notna(market_margin) else 0.0
                         team_edge = team_model_margin - team_market_margin
@@ -570,12 +698,16 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
                                 bold_alert = "**Actionable Edge:** " if edge_val >= 2.0 else "**How to read this:** "
                                 st.caption(f"{icon} {bold_alert}{logic_text} Therefore, the model identifies **{edge_val:.1f} points of betting value** on the **{favored_team}**.")
     else:
-        st.warning("Official schedule feed could not be reached. Using manual week selector.")
+        if schedule_result["status"] == "empty":
+            st.info(f"No regular-season schedule games found for {CURRENT_YEAR}. Using manual week selector.")
+        else:
+            st.warning(f"{schedule_result['error']} Using manual week selector.")
         selected_week = st.selectbox("Select Week", list(range(1, 19)), index=0)
 
 st.sidebar.markdown("---")
 st.sidebar.subheader(f"📡 Week {selected_week} Game Tracker")
-live_data = get_live_game_data(selected_abbr, selected_week)
+with st.spinner("Checking live scoreboard..."):
+    live_data = get_live_game_data(selected_abbr, selected_week)
 if live_data and live_data['status'] == 'in':
     st.sidebar.markdown(f"**{live_data['away_abbr']} @ {live_data['home_abbr']}**")
     st.sidebar.markdown(f"Live Score: `{live_data['away_score']} - {live_data['home_score']}`")
@@ -601,22 +733,41 @@ st.markdown("---")
 metrics_file = "model_metrics.csv"
 acc, brier, ll = 65.4, 0.215, 0.612
 freshness_label = "Baseline Mock"
+latest_run_date = None
+stale_days = None
 m_df = pd.DataFrame()
 if os.path.exists(metrics_file):
     try:
         m_df = pd.read_csv(metrics_file)
         if not m_df.empty:
-            latest_m = m_df.iloc[-1]
-            acc = round(latest_m['accuracy'] * 100.0, 1)
-            brier = round(latest_m['brier_score'], 3)
-            ll = round(latest_m['log_loss'], 3)
-            mtime = datetime.datetime.fromtimestamp(os.path.getmtime(metrics_file))
-            freshness_label = f"Last Pipeline Run: {mtime.strftime('%b %d, %Y %H:%M UTC')}"
+            if "date" in m_df.columns:
+                parsed_dates = pd.to_datetime(m_df["date"], errors="coerce")
+                valid_dates = parsed_dates.dropna()
+                if not valid_dates.empty:
+                    latest_idx = valid_dates.idxmax()
+                    latest_m = m_df.loc[latest_idx]
+                    latest_run_date = valid_dates.loc[latest_idx].date()
+                    freshness_label = f"Last Pipeline Run: {latest_run_date.isoformat()}"
+                    stale_days = (datetime.date.today() - latest_run_date).days
+                else:
+                    latest_m = m_df.iloc[-1]
+                    freshness_label = "Last Pipeline Run: Unknown"
+            else:
+                latest_m = m_df.iloc[-1]
+                freshness_label = "Last Pipeline Run: Unknown"
+            acc = round(float(latest_m['accuracy']) * 100.0, 1)
+            brier = round(float(latest_m['brier_score']), 3)
+            ll = round(float(latest_m['log_loss']), 3)
     except Exception:
         pass
 
 st.subheader("📊 Algorithmic Performance (Out-of-Time Backtested)")
 st.caption(f"Pipeline Status: **{freshness_label}**")
+if stale_days is not None and stale_days > STALE_METRICS_DAYS and latest_run_date is not None:
+    st.info(
+        f"Model metrics were last recorded on **{latest_run_date.isoformat()}** "
+        f"({stale_days} days ago) and may be stale until the next pipeline run."
+    )
 
 col1, col2, col3 = st.columns(3)
 col1.metric("Historical Win/Loss Accuracy", f"{acc}%", help="Walk-forward accuracy on strictly unseen historical games.")
@@ -700,12 +851,6 @@ st_folium(m, **folium_kwargs)
 st.markdown("---")
 st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
 
-col_head, col_sync = st.columns([3, 1])
-with col_sync:
-    if st.button("🔄 Force Real-Time Sync"):
-        st.cache_data.clear()
-        st.rerun()
-
 def clean_player_name(name):
     if not isinstance(name, str):
         return name
@@ -713,13 +858,14 @@ def clean_player_name(name):
         name = name.replace(suffix, "")
     return name.strip()
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=60, show_spinner=False)
 def get_locked_nfl_teams(year, week):
     """Pings ESPN live scoreboard to flag teams whose games have already started/finished."""
     locked = set()
     try:
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={year}&seasontype=2&week={week}"
-        resp = requests.get(url, timeout=5)
+        resp = requests.get(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
+        resp.raise_for_status()
         data = resp.json()
         for event in data.get('events', []):
             state = event['status']['type']['state']
@@ -734,13 +880,27 @@ def get_locked_nfl_teams(year, week):
         pass
     return locked
 
-@st.cache_data(ttl=3600)
+col_head, col_sync = st.columns([3, 1])
+with col_sync:
+    if st.button("🔄 Force Real-Time Sync"):
+        with st.spinner("Refreshing live fantasy and scoreboard caches..."):
+            load_live_rosters_and_meta.clear()
+            get_locked_nfl_teams.clear()
+            get_live_game_data.clear()
+        st.session_state["last_realtime_sync"] = datetime.datetime.now().strftime("%H:%M:%S")
+        st.rerun()
+    if "last_realtime_sync" in st.session_state:
+        st.caption(f"Live caches synced at {st.session_state['last_realtime_sync']}")
+
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_real_ppg_baselines(year):
     """Extracts live Fantasy PPG directly from nflverse's active stats_player release."""
+    any_fetch_succeeded = False
     for yr in [year, year - 1]:
         try:
             url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
-            weekly_df = pd.read_csv(url, low_memory=False)
+            weekly_df = fetch_csv_from_url(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
+            any_fetch_succeeded = True
             if weekly_df.empty:
                 continue
             if "season_type" in weekly_df.columns:
@@ -755,10 +915,16 @@ def load_real_ppg_baselines(year):
                 filtered = weekly_df[weekly_df["clean_name"].isin(valid)]
                 ppg_dict = filtered.groupby("clean_name")[pts_col].mean().to_dict()
                 if ppg_dict:
-                    return ppg_dict
+                    return {"status": "ok", "data": ppg_dict, "error": None}
         except Exception:
             continue
-    return {}
+    if any_fetch_succeeded:
+        return {"status": "empty", "data": {}, "error": None}
+    return {
+        "status": "error",
+        "data": {},
+        "error": "Player PPG baseline feed is temporarily unavailable.",
+    }
 
 def get_opponent_def_rank(team_abbr, week, sched_df, team_data_dict):
     """Determines how elite the opposing defense is this specific week."""
@@ -799,10 +965,15 @@ def get_algorithmic_projection(player, nfl_team, pos, status, ppg_dict, week, sc
 
     return max(0.0, round(val, 1))
 
-real_ppg_data = load_real_ppg_baselines(CURRENT_YEAR)
-live_roster_df, league_metadata = load_live_rosters_and_meta()
+with st.spinner("Loading live Yahoo Fantasy rosters..."):
+    live_roster_df, league_metadata = load_live_rosters_and_meta()
 
 if not live_roster_df.empty:
+    with st.spinner("Loading player PPG baselines..."):
+        ppg_result = load_real_ppg_baselines(CURRENT_YEAR)
+    real_ppg_data = ppg_result["data"]
+    if ppg_result["status"] == "error":
+        st.warning(f"{ppg_result['error']} Using positional baseline estimates.")
     available_leagues = live_roster_df["League"].unique().tolist()
 
     col_sel, _ = st.columns([1, 2])
@@ -1109,7 +1280,7 @@ if os.path.exists(ml_file):
             else:
                 st.info("Live feature weights will be extracted and displayed after your next automated pipeline run.")
 
-    except Exception as e:
-        st.warning(f"Model Audit rendering error: {e}")
+    except Exception:
+        st.warning("Unable to render model audit data. Please verify `weekly_predictions.csv`.")
 else:
     st.info("`weekly_predictions.csv` was not found in the repository root. Run your GitHub Actions workflow to populate model predictions and audit metrics.")
