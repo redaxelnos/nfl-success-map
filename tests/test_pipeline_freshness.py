@@ -1,0 +1,204 @@
+import ast
+import datetime
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import update_model  # noqa: E402
+
+
+def _load_app_helpers():
+    """Extract pure helper functions from app.py without executing Streamlit UI code."""
+    app_source = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(app_source)
+    target_names = {"get_pipeline_freshness_label", "get_max_completed_week"}
+    selected = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in target_names
+    ]
+    assert {node.name for node in selected} == target_names
+    mod = ast.Module(body=selected, type_ignores=[])
+    namespace = {
+        "os": os,
+        "json": json,
+        "datetime": datetime,
+        "pd": pd,
+    }
+    exec(compile(mod, str(REPO_ROOT / "app.py"), "exec"), namespace)
+    return (
+        namespace["get_pipeline_freshness_label"],
+        namespace["get_max_completed_week"],
+    )
+
+
+def test_august_season_boundary():
+    utc = datetime.timezone.utc
+    assert update_model.get_active_nfl_season(datetime.datetime(2027, 1, 15, tzinfo=utc)) == 2026
+    assert update_model.get_active_nfl_season(datetime.datetime(2027, 2, 10, tzinfo=utc)) == 2026
+    assert update_model.get_active_nfl_season(datetime.datetime(2027, 7, 31, tzinfo=utc)) == 2026
+    assert update_model.get_active_nfl_season(datetime.datetime(2026, 8, 1, tzinfo=utc)) == 2026
+    assert update_model.get_active_nfl_season(datetime.datetime(2026, 12, 29, tzinfo=utc)) == 2026
+
+
+def test_invalid_schedule_url_raises_and_exits_nonzero(tmp_path):
+    csv_files = [
+        "weekly_predictions.csv",
+        "team_rankings.csv",
+        "model_metrics.csv",
+        "feature_weights.csv",
+    ]
+    for fname in csv_files:
+        (tmp_path / fname).write_text("col\noriginal\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    env["NFLVERSE_SCHEDULE_URL"] = "file:///nonexistent/path/games.csv"
+    result = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "update_model.py")],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert not (tmp_path / "data_manifest.json").exists()
+    for fname in csv_files:
+        assert (tmp_path / fname).read_text(encoding="utf-8") == "col\noriginal\n"
+
+
+def test_invalid_pbp_url_raises():
+    with pytest.raises((OSError, RuntimeError, ValueError)):
+        update_model.load_nflverse_pbp(
+            [2026],
+            pbp_url_template="file:///nonexistent/play_by_play_{year}.parquet",
+        )
+
+
+def test_manifest_and_csv_schemas():
+    manifest_path = REPO_ROOT / "data_manifest.json"
+    assert manifest_path.exists()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "last_run_utc" in manifest
+    assert manifest["season"] >= 2026
+    assert manifest["latest_completed_week"] > 11
+    assert set(manifest["row_counts"].keys()) == {
+        "weekly_predictions.csv",
+        "team_rankings.csv",
+        "model_metrics.csv",
+        "feature_weights.csv",
+    }
+
+    expected_schemas = {
+        "weekly_predictions.csv": [
+            "game_id",
+            "season",
+            "week",
+            "home_team",
+            "away_team",
+            "home_win_prob",
+            "away_win_prob",
+            "model_margin",
+            "market_margin",
+            "home_edge",
+            "result",
+        ],
+        "team_rankings.csv": [
+            "abbr",
+            "Off",
+            "Def",
+            "TO",
+            "SOS",
+            "Rating",
+            "BasePlayoff",
+        ],
+        "model_metrics.csv": ["accuracy", "brier_score", "log_loss", "date"],
+        "feature_weights.csv": ["Feature", "Importance"],
+    }
+    for filename, expected_cols in expected_schemas.items():
+        df = pd.read_csv(REPO_ROOT / filename)
+        assert list(df.columns) == expected_cols
+        assert manifest["row_counts"][filename] == len(df)
+
+
+def test_app_freshness_label_uses_manifest_then_metrics_fallback(tmp_path):
+    get_freshness, _ = _load_app_helpers()
+    manifest_file = tmp_path / "data_manifest.json"
+    manifest_file.write_text(
+        json.dumps(
+            {
+                "last_run_utc": "2026-12-29T18:57:01Z",
+                "season": 2026,
+                "latest_completed_week": 16,
+            }
+        ),
+        encoding="utf-8",
+    )
+    metrics_df = pd.DataFrame([{"date": "2026-11-24", "accuracy": 0.638}])
+
+    # Primary: reads data_manifest.json
+    label = get_freshness(str(manifest_file), metrics_df)
+    assert "Dec 29, 2026 18:57 UTC" in label
+    assert "Week 16" in label
+
+    # Fallback 1: missing manifest falls back to latest model_metrics.csv date
+    fallback_label = get_freshness(str(tmp_path / "missing.json"), metrics_df)
+    assert "Nov 24, 2026" in fallback_label
+
+    # Fallback 2: missing both falls back to Baseline Mock
+    empty_label = get_freshness(str(tmp_path / "missing.json"), pd.DataFrame())
+    assert empty_label == "Baseline Mock"
+
+    # Guardrail: app.py must not use os.path.getmtime for freshness
+    app_source = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    assert "os.path.getmtime" not in app_source
+
+
+def test_app_max_completed_week_detects_staleness_with_prepopulated_week18():
+    _, get_max_completed_week = _load_app_helpers()
+    # Stale CSV: rows exist through Week 18, but results stop at Week 11
+    stale_df = pd.DataFrame(
+        [
+            {"season": 2026, "week": 11, "result": 7.0},
+            {"season": 2026, "week": 12, "result": None},
+            {"season": 2026, "week": 18, "result": None},
+        ]
+    )
+    default_week = 17
+    max_completed = get_max_completed_week(stale_df, 2026)
+    assert max_completed == 11
+    assert max_completed < default_week - 1
+
+    # Fresh CSV: results through Week 16 when DEFAULT_WEEK is 17
+    fresh_df = pd.DataFrame(
+        [
+            {"season": 2026, "week": 16, "result": -3.0},
+            {"season": 2026, "week": 17, "result": None},
+            {"season": 2026, "week": 18, "result": None},
+        ]
+    )
+    max_completed_fresh = get_max_completed_week(fresh_df, 2026)
+    assert max_completed_fresh == 16
+    assert not (max_completed_fresh < default_week - 1)
+
+
+def test_workflow_and_requirements_guardrails():
+    wf_path = REPO_ROOT / ".github" / "workflows" / "update.yml"
+    workflow = wf_path.read_text(encoding="utf-8")
+    assert "nfl_data_py" not in workflow
+    assert "pyarrow" in workflow
+    assert "|| true" not in workflow
+    assert "data_manifest.json" in workflow
+    assert "git diff --cached --quiet" in workflow
+
+    reqs = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "nfl_data_py" not in reqs
+    assert "pyarrow" in reqs
