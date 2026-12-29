@@ -29,7 +29,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install nfl_data_py pandas numpy scikit-learn
+          pip install pandas numpy scikit-learn pyarrow
       - name: Run Update Script
         run: python update_model.py
       - name: Open Pull Request for Updated Data
@@ -39,11 +39,12 @@ jobs:
           branch: "automated/nfl-model-update"
           title: "chore(data): automated NFL weekly odds, live SOS, and team metrics update"
           body: |
-            Automated update of NFL weekly predictions, team rankings, model metrics, and feature weights.
-            Review the updated CSV files before merging.
+            Automated update of NFL weekly predictions, team rankings, model metrics, feature weights, and data manifest.
+            Review the updated CSV files and data manifest before merging.
           add-paths: |
             weekly_predictions.csv
             team_rankings.csv
             model_metrics.csv
             feature_weights.csv
+            data_manifest.json
           delete-branch: true
