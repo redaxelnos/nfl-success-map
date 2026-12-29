@@ -10,6 +10,14 @@ import streamlit as st
 from streamlit_folium import st_folium
 from streamlit.components.v1 import html
 from fantasy_pipeline import fetch_complete_fantasy_state
+from slate_board import (
+    DISPLAY_COLUMNS,
+    MIN_EDGE_OPTIONS,
+    NFL_ABBR_MAP,
+    build_weekly_slate_df,
+    compute_slate_summary,
+    filter_weekly_slate,
+)
 
 # =====================================================================
 # SECURE CLOUD AUTHENTICATION REBUILD
@@ -58,8 +66,6 @@ speed_insights_script = """
 <script defer src="/_vercel/speed-insights/script.js"></script>
 """
 html(speed_insights_script, height=0)
-
-NFL_ABBR_MAP = {"LA": "LAR", "OAK": "LV", "SD": "LAC", "WSH": "WAS", "STL": "LAR"}
 
 def safe_int(val, default=0):
     try:
@@ -163,6 +169,19 @@ def get_default_nfl_week(sched_df):
     return int(sched_df["week"].max())
 
 DEFAULT_WEEK = get_default_nfl_week(official_schedule)
+
+@st.cache_data(ttl=3600)
+def load_weekly_predictions_csv(csv_path, file_mtime):
+    """Load weekly_predictions.csv once per file modification time."""
+    if not os.path.exists(csv_path):
+        return pd.DataFrame()
+    return pd.read_csv(csv_path)
+
+@st.cache_data(ttl=3600)
+def load_cached_weekly_slate(csv_path, file_mtime, sched_df, season):
+    """Build and cache the full-season weekly slate DataFrame."""
+    preds_df = load_weekly_predictions_csv(csv_path, file_mtime)
+    return build_weekly_slate_df(preds_df, sched_df, season)
 
 @st.cache_data(ttl=3600)
 def load_team_news(team_abbr, year):
@@ -311,6 +330,7 @@ def load_live_rosters_and_meta():
 # SIDEBAR & INLINE TEAM SELECTOR SYNC
 # =====================================================================
 team_names = df_teams["team"].tolist()
+abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"]))
 
 if "selected_team" not in st.session_state:
     st.session_state.selected_team = "Kansas City Chiefs"
@@ -318,6 +338,22 @@ if "sidebar_team_select" not in st.session_state:
     st.session_state.sidebar_team_select = st.session_state.selected_team
 if "main_team_select" not in st.session_state:
     st.session_state.main_team_select = st.session_state.selected_team
+if "slate_week" not in st.session_state:
+    st.session_state.slate_week = DEFAULT_WEEK
+if "sidebar_week_select" not in st.session_state:
+    st.session_state.sidebar_week_select = DEFAULT_WEEK
+
+# Apply pending matchup row selection before instantiating any bound widgets
+_pending_selection = st.session_state.pop("_pending_slate_selection", None)
+if _pending_selection is not None:
+    _target_team, _target_week = _pending_selection
+    if _target_team in team_names:
+        st.session_state.selected_team = _target_team
+        st.session_state.sidebar_team_select = _target_team
+        st.session_state.main_team_select = _target_team
+    if isinstance(_target_week, int) and 1 <= _target_week <= 18:
+        st.session_state.slate_week = _target_week
+        st.session_state.sidebar_week_select = _target_week
 
 def on_sidebar_team_change():
     st.session_state.selected_team = st.session_state.sidebar_team_select
@@ -406,13 +442,14 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
         ]
         weeks = sorted(team_games["week"].dropna().astype(int).unique().tolist())
         if weeks:
-            if DEFAULT_WEEK in weeks:
-                default_idx = weeks.index(DEFAULT_WEEK)
-            else:
-                upcoming = [w for w in weeks if w >= DEFAULT_WEEK]
-                default_idx = weeks.index(upcoming[0]) if upcoming else len(weeks) - 1
+            if st.session_state.get("sidebar_week_select") not in weeks:
+                if DEFAULT_WEEK in weeks:
+                    st.session_state.sidebar_week_select = DEFAULT_WEEK
+                else:
+                    upcoming = [w for w in weeks if w >= DEFAULT_WEEK]
+                    st.session_state.sidebar_week_select = upcoming[0] if upcoming else weeks[-1]
 
-            selected_week = st.selectbox("Select Week", weeks, index=default_idx)
+            selected_week = st.selectbox("Select Week", weeks, key="sidebar_week_select")
             game = team_games[team_games["week"] == selected_week].iloc[0]
 
             home_abbr = game["home_team"]
@@ -593,6 +630,154 @@ else:
     st.sidebar.info(f"⏳ **Upcoming Matchup:** vs. {opp_name}")
     st.sidebar.metric(label="Projected Pre-Game Win Likelihood", value=f"{win_prob}%")
     st.sidebar.progress(safe_progress_val(win_prob))
+
+# =====================================================================
+# WEEKLY SLATE & SPREAD EDGE BOARD
+# =====================================================================
+st.markdown("---")
+st.subheader("Weekly Slate & Spread Edge Board")
+
+_predictions_path = "weekly_predictions.csv"
+_predictions_mtime = os.path.getmtime(_predictions_path) if os.path.exists(_predictions_path) else 0.0
+full_slate_df = load_cached_weekly_slate(
+    _predictions_path,
+    _predictions_mtime,
+    official_schedule,
+    CURRENT_YEAR,
+)
+
+if not full_slate_df.empty:
+    available_slate_weeks = list(range(1, 19))
+    if st.session_state.get("slate_week") not in available_slate_weeks:
+        st.session_state.slate_week = DEFAULT_WEEK if DEFAULT_WEEK in available_slate_weeks else available_slate_weeks[0]
+
+    f_col1, f_col2, f_col3, f_col4 = st.columns([1.15, 1.3, 1.45, 1.5], vertical_alignment="bottom")
+    with f_col1:
+        active_slate_week = st.selectbox(
+            "Week",
+            available_slate_weeks,
+            key="slate_week",
+            format_func=lambda w: f"Week {w}",
+        )
+    with f_col2:
+        min_edge_choice = st.selectbox(
+            "Min Edge",
+            MIN_EDGE_OPTIONS,
+            index=0,
+            key="slate_min_edge",
+        )
+    with f_col3:
+        hide_unpublished = st.checkbox(
+            "Hide unpublished lines",
+            value=False,
+            key="slate_hide_unpublished",
+        )
+    with f_col4:
+        team_search = st.text_input(
+            "Filter by team",
+            placeholder="Filter by team...",
+            label_visibility="collapsed",
+            key="slate_team_search",
+        )
+
+    filtered_slate = filter_weekly_slate(
+        full_slate_df,
+        week=active_slate_week,
+        min_edge_label=min_edge_choice,
+        hide_unpublished=hide_unpublished,
+        team_query=team_search,
+        team_name_map=abbr_to_team_name,
+    )
+    summary = compute_slate_summary(filtered_slate)
+
+    st.markdown(
+        f"<div style='font-size: 0.85rem; color: #555867; margin: 0.15rem 0 0.65rem 0; font-variant-numeric: tabular-nums;'>"
+        f"<strong style='color: #31333F;'>{summary['total_games']}</strong> Games on Slate"
+        f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
+        f"<strong style='color: #31333F;'>{summary['published_lines']}</strong> Published Lines"
+        f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
+        f"<strong style='color: #31333F;'>{summary['actionable_edges']}</strong> Actionable Edges (&gt;= 2.0 pts)"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    if filtered_slate.empty:
+        st.info("No games match the current filters for this week. Adjust the edge threshold, toggle unpublished lines, or clear the team search.")
+    else:
+        display_df = filtered_slate[DISPLAY_COLUMNS].copy()
+        has_missing_edges = display_df["Spread Edge (pts)"].isna().any()
+
+        def _highlight_actionable_edge(val):
+            if isinstance(val, str):
+                if val.endswith(" pts"):
+                    try:
+                        if float(val.replace(" pts", "")) >= 2.0:
+                            return "background-color: #E6F4EA; color: #137333; font-weight: 600;"
+                    except ValueError:
+                        return ""
+                return "color: #808495;"
+            if pd.notna(val) and float(val) >= 2.0:
+                return "background-color: #E6F4EA; color: #137333; font-weight: 600;"
+            return ""
+
+        formatters = {
+            "Home Win %": lambda v: f"{v:.1f}%",
+            "Away Win %": lambda v: f"{v:.1f}%",
+        }
+        if has_missing_edges:
+            display_df["Spread Edge (pts)"] = display_df["Spread Edge (pts)"].apply(
+                lambda v: f"{v:.1f} pts" if pd.notna(v) else "N/A"
+            )
+        else:
+            formatters["Spread Edge (pts)"] = lambda v: f"{v:.1f} pts"
+
+        styled_slate = (
+            display_df.style
+            .format(formatters, na_rep="N/A")
+            .map(_highlight_actionable_edge, subset=["Spread Edge (pts)"])
+        )
+
+        slate_column_config = {
+            "Matchup": st.column_config.TextColumn("Matchup", width="small"),
+            "Market Spread": st.column_config.TextColumn("Market Spread", width="small"),
+            "Model Spread": st.column_config.TextColumn("Model Spread", width="small"),
+            "Spread Edge (pts)": st.column_config.Column("Spread Edge (pts)", width=130),
+            "Recommended Side": st.column_config.TextColumn("Recommended Side", width=120),
+            "Home Win %": st.column_config.Column("Home Win %", width=95),
+            "Away Win %": st.column_config.Column("Away Win %", width=95),
+            "Line Status": st.column_config.TextColumn("Line Status", width=105),
+        }
+
+        table_height = min(600, 38 + len(display_df) * 35)
+        slate_event = st.dataframe(
+            styled_slate,
+            use_container_width=True,
+            hide_index=True,
+            height=table_height,
+            column_config=slate_column_config,
+            on_select="rerun",
+            selection_mode="single-row",
+            key=f"weekly_slate_table_w{active_slate_week}",
+        )
+        st.caption("Click any matchup row to sync the sidebar profile, weather, and spread breakdown.")
+
+        selected_rows = slate_event.selection.rows if slate_event and slate_event.selection else []
+        if selected_rows:
+            sel_idx = selected_rows[0]
+            if 0 <= sel_idx < len(filtered_slate):
+                sel_row = filtered_slate.iloc[sel_idx]
+                target_abbr = str(sel_row["select_team_abbr"])
+                target_team = abbr_to_team_name.get(target_abbr)
+                target_week = int(sel_row["week"])
+                selection_token = (str(sel_row["game_id"]), target_team, target_week)
+                if target_team and st.session_state.get("_last_handled_slate_selection") != selection_token:
+                    st.session_state._last_handled_slate_selection = selection_token
+                    st.session_state._pending_slate_selection = (target_team, target_week)
+                    st.rerun()
+        else:
+            st.session_state._last_handled_slate_selection = None
+else:
+    st.info("`weekly_predictions.csv` was not found or has no predictions for the current season.")
 
 # =====================================================================
 # ALGORITHMIC PERFORMANCE (OUT-OF-TIME BACKTESTED)
