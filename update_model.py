@@ -1,5 +1,6 @@
 import argparse
 import os
+import sys
 import json
 import datetime
 import pandas as pd
@@ -14,8 +15,14 @@ from sklearn.metrics import accuracy_score, brier_score_loss, log_loss
 DEFAULT_NFLVERSE_SCHEDULE_URL = (
     "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv"
 )
+FALLBACK_NFLVERSE_SCHEDULE_URL = (
+    "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv"
+)
 DEFAULT_NFLVERSE_PBP_URL_TEMPLATE = (
     "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_{year}.parquet"
+)
+FALLBACK_NFLVERSE_PBP_CSV_GZ_URL_TEMPLATE = (
+    "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_{year}.csv.gz"
 )
 PBP_COLUMNS = [
     "game_id", "season", "week", "posteam", "defteam",
@@ -56,26 +63,55 @@ def get_active_nfl_season(now=None):
 
 
 def load_nflverse_schedules(years, schedule_url=None):
-    url = schedule_url or os.environ.get("NFLVERSE_SCHEDULE_URL", DEFAULT_NFLVERSE_SCHEDULE_URL)
-    sched_df = pd.read_csv(url, low_memory=False)
-    sched_df = sched_df[sched_df["season"].isin(years)].copy()
-    if sched_df.empty:
-        raise RuntimeError(f"No schedule rows returned for seasons {years} from {url}")
-    return sched_df
+    custom_url = schedule_url or os.environ.get("NFLVERSE_SCHEDULE_URL")
+    candidate_urls = (
+        [custom_url]
+        if custom_url
+        else [DEFAULT_NFLVERSE_SCHEDULE_URL, FALLBACK_NFLVERSE_SCHEDULE_URL]
+    )
+    errors = []
+    for url in candidate_urls:
+        try:
+            sched_df = pd.read_csv(url, low_memory=False)
+            filtered = sched_df[sched_df["season"].isin(years)].copy()
+            if not filtered.empty:
+                return filtered
+            errors.append(f"{url}: returned 0 rows for seasons {years}")
+        except Exception as e:
+            errors.append(f"{url}: {e}")
+    raise RuntimeError("Failed to load nflverse schedules: " + "; ".join(errors))
 
 
 def load_nflverse_pbp(years, pbp_url_template=None):
-    url_template = pbp_url_template or os.environ.get(
-        "NFLVERSE_PBP_URL_TEMPLATE", DEFAULT_NFLVERSE_PBP_URL_TEMPLATE
-    )
+    custom_template = pbp_url_template or os.environ.get("NFLVERSE_PBP_URL_TEMPLATE")
     frames = []
     for year in years:
-        url = url_template.format(year=year)
-        df = pd.read_parquet(url, columns=PBP_COLUMNS)
-        if df.empty:
-            raise RuntimeError(f"No play-by-play rows returned for season {year} from {url}")
-        frames.append(df)
-    return pd.concat(frames, ignore_index=True)
+        season_df = None
+        errors = []
+        parquet_url = (custom_template or DEFAULT_NFLVERSE_PBP_URL_TEMPLATE).format(year=year)
+        try:
+            season_df = pd.read_parquet(parquet_url, columns=PBP_COLUMNS)
+        except Exception as e:
+            errors.append(f"{parquet_url}: {e}")
+            if not custom_template:
+                csv_url = FALLBACK_NFLVERSE_PBP_CSV_GZ_URL_TEMPLATE.format(year=year)
+                try:
+                    season_df = pd.read_csv(csv_url, usecols=PBP_COLUMNS, low_memory=False)
+                except Exception as csv_err:
+                    errors.append(f"{csv_url}: {csv_err}")
+
+        if season_df is None or season_df.empty:
+            detail = "; ".join(errors) if errors else "returned 0 rows"
+            raise RuntimeError(f"Failed to load nflverse play-by-play data for {year}: {detail}")
+        frames.append(season_df)
+
+    if not frames:
+        raise RuntimeError(f"No play-by-play datasets loaded for seasons {years}")
+
+    pbp_df = pd.concat(frames, ignore_index=True)
+    if pbp_df.empty:
+        raise RuntimeError(f"Concatenated play-by-play dataset is empty for seasons {years}")
+    return pbp_df
 
 
 def compute_feature_medians(train_df, features=MODEL_FEATURES):
@@ -204,8 +240,16 @@ def main(backfill=False):
     years_to_pull = [current_year - 3, current_year - 2, current_year - 1, current_year]
     print(f"[{run_ts.strftime('%Y-%m-%dT%H:%M:%SZ')}] Ingesting data for seasons {years_to_pull}...")
 
-    raw_sched = load_nflverse_schedules(years_to_pull)
-    raw_pbp = load_nflverse_pbp(years_to_pull)
+    try:
+        raw_sched = load_nflverse_schedules(years_to_pull)
+        raw_pbp = load_nflverse_pbp(years_to_pull)
+    except Exception as e:
+        print(f"ERROR pulling nflverse data: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if raw_sched.empty or raw_pbp.empty:
+        print("ERROR: Ingested nflverse schedule or play-by-play dataset is empty.", file=sys.stderr)
+        sys.exit(1)
 
     sched = raw_sched[raw_sched['game_type'] == 'REG'].copy()
     sched = clean_abbr(sched, ['home_team', 'away_team'])
