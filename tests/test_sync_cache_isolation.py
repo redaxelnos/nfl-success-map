@@ -2,6 +2,7 @@ import datetime
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -128,7 +129,24 @@ def _build_mock_roster():
 @pytest.fixture(autouse=True)
 def _isolate_caches_and_cwd(monkeypatch):
     monkeypatch.chdir(REPO_ROOT)
-    monkeypatch.setattr(st, "secrets", {})
+    monkeypatch.setattr(
+        st,
+        "secrets",
+        {
+            "yahoo": {
+                "consumer_key": "test-key",
+                "consumer_secret": "test-secret",
+                "access_token": "test-access",
+                "refresh_token": "test-refresh",
+            },
+            "FANTASY_ALLOWED_EMAILS": "owner@example.com",
+        },
+    )
+    monkeypatch.setattr(
+        st,
+        "user",
+        SimpleNamespace(is_logged_in=True, email="owner@example.com"),
+    )
     st.cache_data.clear()
     st.cache_resource.clear()
     yield
@@ -171,8 +189,8 @@ def remote_fetches(monkeypatch):
             return _FakeResponse({"articles": []})
         return _FakeResponse({})
 
-    def fake_fetch_fantasy(oauth_file="oauth2.json", allowed_league_ids=None):
-        fetches.append(("fantasy_pipeline", oauth_file))
+    def fake_fetch_fantasy(credentials, allowed_league_ids=None):
+        fetches.append(("fantasy_pipeline", credentials))
         return _build_mock_roster()
 
     monkeypatch.setattr(pd, "read_csv", fake_read_csv)
