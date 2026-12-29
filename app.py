@@ -1,4 +1,5 @@
 import os
+import hmac
 import math
 import json
 import time
@@ -37,28 +38,157 @@ from a11y_helpers import (
 )
 
 # =====================================================================
-# SECURE CLOUD AUTHENTICATION REBUILD
+# IN-MEMORY YAHOO OAUTH2 CREDENTIALS & PRIVATE LEAGUE AUTH HELPERS
 # =====================================================================
-def has_yahoo_credentials():
-    """Safely checks whether local oauth2.json or Streamlit Yahoo secrets exist."""
-    if os.path.exists("oauth2.json"):
-        return True
+def _safe_get_secret(key, default=None):
+    """Safely reads a key from Streamlit secrets, failing closed if unavailable."""
     try:
-        return "yahoo" in st.secrets or "YAHOO_KEYS" in st.secrets
+        if key in st.secrets:
+            return st.secrets[key]
+    except Exception:
+        return default
+    return default
+
+
+def get_yahoo_oauth_credentials():
+    """Loads Yahoo OAuth2 credentials in memory from Streamlit secrets without writing to disk."""
+    yahoo_section = _safe_get_secret("yahoo")
+    if yahoo_section is not None:
+        try:
+            creds = dict(yahoo_section)
+            if isinstance(creds, dict) and creds:
+                return creds
+        except Exception:
+            return None
+
+    raw_keys = _safe_get_secret("YAHOO_KEYS")
+    if isinstance(raw_keys, str) and raw_keys.strip():
+        try:
+            parsed = json.loads(raw_keys)
+            if isinstance(parsed, dict) and parsed:
+                return parsed
+        except Exception:
+            return None
+    elif raw_keys is not None:
+        try:
+            creds = dict(raw_keys)
+            if isinstance(creds, dict) and creds:
+                return creds
+        except Exception:
+            return None
+
+    return None
+
+
+def has_yahoo_credentials():
+    """Safely checks whether valid Yahoo OAuth2 credentials exist in Streamlit secrets."""
+    return get_yahoo_oauth_credentials() is not None
+
+
+def _parse_allowed_emails(raw_value):
+    """Normalizes an allowlist of owner emails from a string or iterable."""
+    if isinstance(raw_value, str):
+        candidates = raw_value.split(",")
+    elif isinstance(raw_value, (list, tuple, set)):
+        candidates = raw_value
+    else:
+        return []
+    return [item.strip().lower() for item in candidates if isinstance(item, str) and item.strip()]
+
+
+def get_fantasy_auth_config():
+    """Reads optional OIDC email allowlist and/or admin passcode from Streamlit secrets."""
+    fantasy_section = _safe_get_secret("fantasy")
+    section_dict = {}
+    if fantasy_section is not None:
+        try:
+            section_dict = dict(fantasy_section)
+        except Exception:
+            section_dict = {}
+
+    raw_passcode = _safe_get_secret("FANTASY_ADMIN_PASSCODE")
+    if raw_passcode is None:
+        raw_passcode = section_dict.get("admin_passcode")
+    passcode = raw_passcode if isinstance(raw_passcode, str) and raw_passcode.strip() else None
+
+    allowed_emails = []
+    for raw_source in (
+        _safe_get_secret("FANTASY_ALLOWED_EMAILS"),
+        _safe_get_secret("FANTASY_OWNER_EMAIL"),
+        section_dict.get("allowed_emails"),
+        section_dict.get("owner_email"),
+    ):
+        allowed_emails.extend(_parse_allowed_emails(raw_source))
+    allowed_emails = sorted(set(allowed_emails))
+
+    return {"passcode": passcode, "allowed_emails": allowed_emails}
+
+
+def _is_oidc_owner_authorized(allowed_emails):
+    """Checks Streamlit OIDC login state against the configured owner email allowlist."""
+    if not allowed_emails:
+        return False
+    try:
+        user = getattr(st, "user", None)
+        if user is None or not getattr(user, "is_logged_in", False):
+            return False
+        email = user.get("email") if hasattr(user, "get") else getattr(user, "email", None)
+        if not isinstance(email, str) or not email.strip():
+            return False
+        normalized_email = email.strip().lower()
+        return any(hmac.compare_digest(normalized_email, allowed) for allowed in allowed_emails)
     except Exception:
         return False
 
 
-if not os.path.exists("oauth2.json"):
-    try:
-        if "yahoo" in st.secrets:
-            with open("oauth2.json", "w") as f:
-                json.dump(dict(st.secrets["yahoo"]), f)
-        elif "YAHOO_KEYS" in st.secrets:
-            with open("oauth2.json", "w") as f:
-                f.write(st.secrets["YAHOO_KEYS"])
-    except Exception:
-        pass
+def is_fantasy_authorized():
+    """Returns True only when an owner has authenticated via OIDC allowlist or admin passcode."""
+    auth_config = get_fantasy_auth_config()
+    if _is_oidc_owner_authorized(auth_config["allowed_emails"]):
+        return True
+    if auth_config["passcode"] and st.session_state.get("fantasy_authenticated", False):
+        return True
+    return False
+
+
+def render_fantasy_auth_gate():
+    """Renders authentication controls for private Yahoo Fantasy league views and returns auth status."""
+    auth_config = get_fantasy_auth_config()
+    passcode = auth_config["passcode"]
+    allowed_emails = auth_config["allowed_emails"]
+
+    if _is_oidc_owner_authorized(allowed_emails):
+        return True
+
+    if passcode and st.session_state.get("fantasy_authenticated", False):
+        return True
+
+    if not passcode and not allowed_emails:
+        st.info(
+            "Private Yahoo Fantasy league views are locked. Configure owner authentication "
+            "(`FANTASY_ADMIN_PASSCODE` or `FANTASY_ALLOWED_EMAILS`) in Streamlit Secrets to enable access."
+        )
+        return False
+
+    if allowed_emails and not passcode:
+        st.info(
+            "Private Yahoo Fantasy league views require signing in with an authorized owner account."
+        )
+        return False
+
+    st.info("Private Yahoo Fantasy league views require league manager authentication.")
+    with st.form("fantasy_auth_form", clear_on_submit=True):
+        entered_passcode = st.text_input("League Manager Passcode", type="password")
+        submitted = st.form_submit_button("Unlock Private League Data")
+
+    if submitted:
+        if isinstance(entered_passcode, str) and hmac.compare_digest(entered_passcode, passcode):
+            st.session_state["fantasy_authenticated"] = True
+            return True
+        st.session_state["fantasy_authenticated"] = False
+        st.error("Invalid passcode. Private fantasy league access denied.")
+
+    return False
 
 # Keeps NFL season year accurate through January/February playoffs
 _now = datetime.datetime.now()
@@ -362,9 +492,12 @@ def calculate_travel_distance(lat1, lon1, lat2, lon2):
 
 @st.cache_data(ttl=600)
 def load_live_rosters_and_meta():
+    credentials = get_yahoo_oauth_credentials()
+    if not credentials:
+        return pd.DataFrame(), {}
     try:
         allowlist = get_allowed_league_ids()
-        return fetch_complete_fantasy_state("oauth2.json", allowed_league_ids=allowlist or None)
+        return fetch_complete_fantasy_state(credentials, allowed_league_ids=allowlist or None)
     except Exception:
         return pd.DataFrame(), {}
 
@@ -1287,11 +1420,24 @@ def get_algorithmic_projection(player, nfl_team, pos, status, ppg_dict, week, sc
 
 real_ppg_data = load_real_ppg_baselines(CURRENT_YEAR)
 player_catalog = load_nflverse_player_catalog(CURRENT_YEAR)
-live_roster_df, live_league_metadata = load_live_rosters_and_meta()
 yahoo_creds_present = has_yahoo_credentials()
+auth_config = get_fantasy_auth_config()
+yahoo_auth_configured = bool(auth_config["passcode"] or auth_config["allowed_emails"])
+fantasy_authorized = is_fantasy_authorized()
+
+if fantasy_authorized:
+    live_roster_df, live_league_metadata = load_live_rosters_and_meta()
+else:
+    live_roster_df, live_league_metadata = pd.DataFrame(), {}
 
 # Initialize fantasy mode & manual roster in session_state
-default_fantasy_mode = "yahoo" if not live_roster_df.empty else "demo"
+if fantasy_authorized and not live_roster_df.empty:
+    default_fantasy_mode = "yahoo"
+elif yahoo_creds_present or yahoo_auth_configured:
+    default_fantasy_mode = "yahoo"
+else:
+    default_fantasy_mode = "demo"
+
 if "fantasy_roster_mode" not in st.session_state:
     st.session_state.fantasy_roster_mode = default_fantasy_mode
 if "manual_roster_entries" not in st.session_state:
@@ -1309,6 +1455,8 @@ def _format_mode_label(mode_key):
         return "Demo Roster"
     if mode_key == "manual":
         return "Manual Roster Builder"
+    if not fantasy_authorized:
+        return "Live Yahoo Sync · Locked"
     return "Live Yahoo Sync" if not live_roster_df.empty else "Live Yahoo Sync · Setup"
 
 if hasattr(st, "segmented_control"):
@@ -1444,25 +1592,80 @@ elif active_mode == "manual":
     selected_league = MANUAL_LEAGUE_NAME
 
 elif active_mode == "yahoo":
-    if not live_roster_df.empty:
-        active_roster_df = live_roster_df
-        active_league_metadata = live_league_metadata
-        available_leagues = active_roster_df["League"].unique().tolist()
-        col_sel, _ = st.columns([1.4, 2])
-        with col_sel:
-            selected_league = st.selectbox("Select Active Fantasy League:", available_leagues)
-    else:
-        if yahoo_creds_present:
-            st.warning(
-                "Yahoo credentials were detected, but no active NFL fantasy leagues were returned. "
-                "Verify your OAuth token is valid or check `YAHOO_ALLOWED_LEAGUE_IDS`."
-            )
-        else:
-            st.info(
-                "Live Yahoo Sync requires `oauth2.json` or Streamlit Secrets. "
-                "You can explore the full lineup audit right now using Demo Roster or Manual Roster Builder."
-            )
+    if render_fantasy_auth_gate():
+        if not fantasy_authorized:
+            fantasy_authorized = True
+            live_roster_df, live_league_metadata = load_live_rosters_and_meta()
 
+        if not live_roster_df.empty:
+            active_roster_df = live_roster_df
+            active_league_metadata = live_league_metadata
+            available_leagues = active_roster_df["League"].unique().tolist()
+            col_sel, col_lock = st.columns([2.2, 1])
+            with col_sel:
+                selected_league = st.selectbox("Select Active Fantasy League:", available_leagues)
+            with col_lock:
+                if st.session_state.get("fantasy_authenticated", False):
+                    st.write("")
+                    if st.button("🔒 Lock Private League View", use_container_width=True):
+                        st.session_state["fantasy_authenticated"] = False
+                        st.rerun()
+        else:
+            if yahoo_creds_present:
+                st.warning(
+                    "Yahoo credentials were detected, but no active NFL fantasy leagues were returned. "
+                    "Verify your OAuth token is valid or check `YAHOO_ALLOWED_LEAGUE_IDS`."
+                )
+            else:
+                st.info(
+                    "Live Yahoo Sync requires Yahoo OAuth2 credentials in Streamlit Secrets. "
+                    "You can explore the full lineup audit right now using Demo Roster or Manual Roster Builder."
+                )
+            if st.session_state.get("fantasy_authenticated", False):
+                if st.button("🔒 Lock Private League View"):
+                    st.session_state["fantasy_authenticated"] = False
+                    st.rerun()
+
+            c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
+            with c_sw_demo:
+                st.button(
+                    "Switch to Demo Roster",
+                    type="primary",
+                    use_container_width=True,
+                    on_click=_set_fantasy_mode,
+                    args=("demo",),
+                )
+            with c_sw_manual:
+                st.button(
+                    "Open Manual Roster Builder",
+                    use_container_width=True,
+                    on_click=_set_fantasy_mode,
+                    args=("manual",),
+                )
+
+            with st.expander("Yahoo Fantasy OAuth Setup Guide", expanded=False):
+                st.markdown(
+                    """
+1. **Create a Yahoo Developer App** at [developer.yahoo.com/apps](https://developer.yahoo.com/apps/) with **Fantasy Sports (Read)** permission.
+2. **Add credentials in Streamlit Secrets (`.streamlit/secrets.toml`)** (loaded in memory — never commit `oauth2.json` or `secrets.toml` to Git):
+   ```toml
+   [yahoo]
+   consumer_key = "YOUR_CLIENT_ID"
+   consumer_secret = "YOUR_CLIENT_SECRET"
+   access_token = "YOUR_ACCESS_TOKEN"
+   refresh_token = "YOUR_REFRESH_TOKEN"
+   token_type = "bearer"
+   # Optional: restrict to specific league IDs (omit to sync all NFL leagues)
+   # allowed_league_ids = ["123456", "789012"]
+
+   # Configure owner authentication to unlock private league views:
+   FANTASY_ADMIN_PASSCODE = "YOUR_PRIVATE_PASSCODE"
+   # or FANTASY_ALLOWED_EMAILS = ["owner@example.com"]
+   ```
+3. **Optional Environment Variable Filter:** Set `YAHOO_ALLOWED_LEAGUE_IDS="123456,789012"` to filter synced leagues, or leave unset to dynamically sync every NFL league on your Yahoo account.
+                    """
+                )
+    else:
         c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
         with c_sw_demo:
             st.button(
@@ -1478,24 +1681,6 @@ elif active_mode == "yahoo":
                 use_container_width=True,
                 on_click=_set_fantasy_mode,
                 args=("manual",),
-            )
-
-        with st.expander("Yahoo Fantasy OAuth Setup Guide", expanded=False):
-            st.markdown(
-                """
-1. **Create a Yahoo Developer App** at [developer.yahoo.com/apps](https://developer.yahoo.com/apps/) with **Fantasy Sports (Read)** permission.
-2. **Add credentials locally or in Streamlit Cloud Secrets** (never commit `oauth2.json` to Git):
-   - **Local:** Place `oauth2.json` in the repository root with `consumer_key` and `consumer_secret`.
-   - **Streamlit Secrets (`.streamlit/secrets.toml`):**
-     ```toml
-     [yahoo]
-     consumer_key = "YOUR_CLIENT_ID"
-     consumer_secret = "YOUR_CLIENT_SECRET"
-     # Optional: restrict to specific league IDs (omit to sync all NFL leagues)
-     # allowed_league_ids = ["123456", "789012"]
-     ```
-3. **Optional Environment Variable Filter:** Set `YAHOO_ALLOWED_LEAGUE_IDS="123456,789012"` to filter synced leagues, or leave unset to dynamically sync every NFL league on your Yahoo account.
-                """
             )
 
 if not active_roster_df.empty and selected_league:
