@@ -1,8 +1,10 @@
 import os
 import math
 import json
+import time
 import inspect
 import datetime
+import threading
 import requests
 import folium
 import pandas as pd
@@ -700,11 +702,24 @@ st_folium(m, **folium_kwargs)
 st.markdown("---")
 st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
 
-col_head, col_sync = st.columns([3, 1])
-with col_sync:
-    if st.button("🔄 Force Real-Time Sync"):
-        st.cache_data.clear()
-        st.rerun()
+MANUAL_SYNC_COOLDOWN_SECONDS = 60
+
+@st.cache_resource
+def get_sync_cooldown_state():
+    return {"lock": threading.Lock(), "last_sync_ts": None}
+
+def try_acquire_sync_cooldown(cooldown_seconds=MANUAL_SYNC_COOLDOWN_SECONDS):
+    state = get_sync_cooldown_state()
+    now = time.monotonic()
+    with state["lock"]:
+        last_ts = state["last_sync_ts"]
+        if last_ts is not None:
+            elapsed = now - last_ts
+            if elapsed < cooldown_seconds:
+                remaining = max(1, math.ceil(cooldown_seconds - elapsed))
+                return False, remaining
+        state["last_sync_ts"] = now
+        return True, 0
 
 def clean_player_name(name):
     if not isinstance(name, str):
@@ -733,6 +748,24 @@ def get_locked_nfl_teams(year, week):
     except Exception:
         pass
     return locked
+
+sync_cooldown_remaining = None
+col_head, col_sync = st.columns([3, 1])
+with col_sync:
+    if st.button("🔄 Force Real-Time Sync"):
+        allowed, remaining = try_acquire_sync_cooldown()
+        if allowed:
+            get_live_game_data.clear()
+            get_locked_nfl_teams.clear()
+            load_live_rosters_and_meta.clear()
+            st.rerun()
+        else:
+            sync_cooldown_remaining = remaining
+
+if sync_cooldown_remaining is not None:
+    st.info(
+        f"Live data was recently refreshed. Please wait {sync_cooldown_remaining}s before syncing again."
+    )
 
 @st.cache_data(ttl=3600)
 def load_real_ppg_baselines(year):
