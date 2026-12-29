@@ -597,10 +597,53 @@ else:
 # =====================================================================
 # ALGORITHMIC PERFORMANCE (OUT-OF-TIME BACKTESTED)
 # =====================================================================
+def get_pipeline_freshness_label(manifest_file="data_manifest.json", metrics_df=None):
+    """Resolve true pipeline freshness from data_manifest.json, falling back to model_metrics.csv date."""
+    if os.path.exists(manifest_file):
+        try:
+            with open(manifest_file, "r", encoding="utf-8") as mf:
+                manifest = json.load(mf)
+            raw_ts = manifest.get("last_run_utc")
+            if raw_ts:
+                parsed_ts = datetime.datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                formatted_ts = parsed_ts.astimezone(datetime.timezone.utc).strftime("%b %d, %Y %H:%M UTC")
+                latest_week = manifest.get("latest_completed_week")
+                if latest_week is not None and int(latest_week) > 0:
+                    return f"Last Pipeline Run: {formatted_ts} (Through Week {int(latest_week)})"
+                return f"Last Pipeline Run: {formatted_ts}"
+        except Exception:
+            pass
+
+    if metrics_df is not None and not metrics_df.empty and "date" in metrics_df.columns:
+        valid_dates = metrics_df["date"].dropna()
+        if not valid_dates.empty:
+            raw_date = str(valid_dates.iloc[-1]).strip()
+            if raw_date:
+                try:
+                    parsed_date = datetime.date.fromisoformat(raw_date)
+                    return f"Last Pipeline Run: {parsed_date.strftime('%b %d, %Y')}"
+                except ValueError:
+                    return f"Last Pipeline Run: {raw_date}"
+
+    return "Baseline Mock"
+
+
+def get_max_completed_week(preds_df, season):
+    """Return the maximum week with a non-null result in weekly_predictions.csv for the given season."""
+    if preds_df is None or preds_df.empty:
+        return 0
+    if "season" not in preds_df.columns or "week" not in preds_df.columns or "result" not in preds_df.columns:
+        return 0
+    weeks = pd.to_numeric(preds_df["week"], errors="coerce")
+    completed = preds_df[(preds_df["season"] == season) & (weeks.notna()) & (preds_df["result"].notna())]
+    if completed.empty:
+        return 0
+    return int(pd.to_numeric(completed["week"], errors="coerce").max())
+
+
 st.markdown("---")
 metrics_file = "model_metrics.csv"
 acc, brier, ll = 65.4, 0.215, 0.612
-freshness_label = "Baseline Mock"
 m_df = pd.DataFrame()
 if os.path.exists(metrics_file):
     try:
@@ -610,10 +653,10 @@ if os.path.exists(metrics_file):
             acc = round(latest_m['accuracy'] * 100.0, 1)
             brier = round(latest_m['brier_score'], 3)
             ll = round(latest_m['log_loss'], 3)
-            mtime = datetime.datetime.fromtimestamp(os.path.getmtime(metrics_file))
-            freshness_label = f"Last Pipeline Run: {mtime.strftime('%b %d, %Y %H:%M UTC')}"
     except Exception:
         pass
+
+freshness_label = get_pipeline_freshness_label("data_manifest.json", m_df)
 
 st.subheader("📊 Algorithmic Performance (Out-of-Time Backtested)")
 st.caption(f"Pipeline Status: **{freshness_label}**")
@@ -973,6 +1016,11 @@ if os.path.exists(ml_file):
         audit_raw['away_team'] = audit_raw['away_team'].replace(NFL_ABBR_MAP)
         audit_raw['week'] = pd.to_numeric(audit_raw['week'], errors='coerce')
 
+        # Compute staleness from weekly_predictions.csv BEFORE live schedule backfill
+        max_completed_week = get_max_completed_week(audit_raw, CURRENT_YEAR)
+        curr_yr_preds = audit_raw[(audit_raw['season'] == CURRENT_YEAR) & (audit_raw['week'].notna())]
+        max_pred_week = int(curr_yr_preds['week'].max()) if not curr_yr_preds.empty else 0
+
         # Backfill live completed results from nflverse schedule up through current week
         if not official_schedule.empty and 'game_id' in official_schedule.columns and 'game_id' in audit_raw.columns:
             live_results = official_schedule[['game_id', 'result']].rename(columns={'result': 'live_result'})
@@ -983,10 +1031,21 @@ if os.path.exists(ml_file):
                 audit_raw['result'] = audit_raw['live_result']
             audit_raw.drop(columns=['live_result'], inplace=True)
 
-        # Alert if weekly_predictions.csv itself is missing recent weeks
-        curr_yr_preds = audit_raw[(audit_raw['season'] == CURRENT_YEAR) & (audit_raw['week'].notna())]
-        max_pred_week = int(curr_yr_preds['week'].max()) if not curr_yr_preds.empty else 0
-        if max_pred_week < DEFAULT_WEEK:
+        # Alert if weekly_predictions.csv completed results lag DEFAULT_WEEK - 1
+        if max_completed_week < DEFAULT_WEEK - 1:
+            missing_start = max_completed_week + 1
+            missing_end = DEFAULT_WEEK - 1
+            missing_range = (
+                f"Week {missing_start}"
+                if missing_start == missing_end
+                else f"Weeks {missing_start}–{missing_end}"
+            )
+            st.warning(
+                f"⚠️ `weekly_predictions.csv` only contains completed game results through **Week {max_completed_week}** "
+                f"(current NFL week: **Week {DEFAULT_WEEK}**; missing completed results for **{missing_range}**). "
+                f"Run or update `update_model.py` in GitHub Actions to refresh the pipeline."
+            )
+        elif max_pred_week < DEFAULT_WEEK:
             st.warning(
                 f"⚠️ `weekly_predictions.csv` only contains model predictions through **Week {max_pred_week}** "
                 f"(current NFL week: **Week {DEFAULT_WEEK}**). Run or update `update_model.py` in GitHub Actions "
