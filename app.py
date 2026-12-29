@@ -51,8 +51,8 @@ st.set_page_config(
 
 st.title(f"Official NFL Schedule, Distance Travel & Intelligence Hub ({CURRENT_YEAR})")
 st.markdown(
-    "**Tap any team's logo on the map** for instant stadium and ranking vitals without resetting your view, "
-    "or use the team dropdown to inspect full schedules, travel distances, live win probabilities, and model audits."
+    "**Click any team logo on the map** to select that franchise and inspect its matchup vitals, travel route, "
+    "and live playoff probability adjustments, or use the sidebar Team & Week selectors."
 )
 
 # =====================================================================
@@ -420,6 +420,90 @@ def get_algorithmic_projection(player, nfl_team, pos, status, ppg_dict, week, sc
 
     return max(0.0, round(val, 1))
 
+def get_pipeline_freshness_label(manifest_file="data_manifest.json", metrics_df=None):
+    """Resolve true pipeline freshness from data_manifest.json, falling back to model_metrics.csv date."""
+    if os.path.exists(manifest_file):
+        try:
+            with open(manifest_file, "r", encoding="utf-8") as mf:
+                manifest = json.load(mf)
+            raw_ts = manifest.get("last_run_utc")
+            if raw_ts:
+                parsed_ts = datetime.datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                formatted_ts = parsed_ts.astimezone(datetime.timezone.utc).strftime("%b %d, %Y %H:%M UTC")
+                latest_week = manifest.get("latest_completed_week")
+                if latest_week is not None and int(latest_week) > 0:
+                    return f"Last Pipeline Run: {formatted_ts} (Through Week {int(latest_week)})"
+                return f"Last Pipeline Run: {formatted_ts}"
+        except Exception:
+            pass
+
+    if metrics_df is not None and not metrics_df.empty and "date" in metrics_df.columns:
+        valid_dates = metrics_df["date"].dropna()
+        if not valid_dates.empty:
+            raw_date = str(valid_dates.iloc[-1]).strip()
+            if raw_date:
+                try:
+                    parsed_date = datetime.date.fromisoformat(raw_date)
+                    return f"Last Pipeline Run: {parsed_date.strftime('%b %d, %Y')}"
+                except ValueError:
+                    return f"Last Pipeline Run: {raw_date}"
+
+    return "Baseline Mock"
+
+
+def get_max_completed_week(preds_df, season):
+    """Return the maximum week with a non-null result in weekly_predictions.csv for the given season."""
+    if preds_df is None or preds_df.empty:
+        return 0
+    if "season" not in preds_df.columns or "week" not in preds_df.columns or "result" not in preds_df.columns:
+        return 0
+    weeks = pd.to_numeric(preds_df["week"], errors="coerce")
+    completed = preds_df[(preds_df["season"] == season) & (weeks.notna()) & (preds_df["result"].notna())]
+    if completed.empty:
+        return 0
+    return int(pd.to_numeric(completed["week"], errors="coerce").max())
+
+
+def build_travel_arc_points(lat1, lon1, lat2, lon2, num_points=25):
+    """Generates a smooth curved arc between origin and destination coordinates."""
+    d_lat = lat2 - lat1
+    d_lon = lon2 - lon1
+    dist = math.hypot(d_lat, d_lon)
+    if dist < 1e-6:
+        return [(lat1, lon1), (lat2, lon2)]
+    # Curve northward for visual clarity, bounded so international arcs stay clean
+    lift = min(8.0, dist * 0.18)
+    ctrl_lat = (lat1 + lat2) / 2.0 + lift
+    ctrl_lon = (lon1 + lon2) / 2.0
+    points = []
+    for i in range(num_points + 1):
+        t = i / num_points
+        one_m = 1.0 - t
+        lat = (one_m ** 2) * lat1 + 2 * one_m * t * ctrl_lat + (t ** 2) * lat2
+        lon = (one_m ** 2) * lon1 + 2 * one_m * t * ctrl_lon + (t ** 2) * lon2
+        points.append((round(lat, 5), round(lon, 5)))
+    return points
+
+
+def resolve_clicked_team(map_state, teams_df):
+    """Resolves a Folium map click payload to a valid NFL team name, or None."""
+    if not isinstance(map_state, dict):
+        return None
+    valid_names = set(teams_df["team"].tolist())
+    tooltip = map_state.get("last_object_clicked_tooltip")
+    if isinstance(tooltip, str) and tooltip in valid_names:
+        return tooltip
+    clicked = map_state.get("last_object_clicked")
+    if isinstance(clicked, dict):
+        c_lat = clicked.get("lat")
+        c_lng = clicked.get("lng")
+        if c_lat is not None and c_lng is not None:
+            for _, r in teams_df.iterrows():
+                if abs(float(r["lat"]) - float(c_lat)) < 0.01 and abs(float(r["lon"]) - float(c_lng)) < 0.01:
+                    return r["team"]
+    return None
+
+
 # =====================================================================
 # SLIM SIDEBAR: GLOBAL CONTROLS & TEAM VITALS
 # =====================================================================
@@ -429,42 +513,167 @@ if "selected_team" not in st.session_state:
     st.session_state.selected_team = "Kansas City Chiefs"
 if "sidebar_team_select" not in st.session_state:
     st.session_state.sidebar_team_select = st.session_state.selected_team
+elif st.session_state.sidebar_team_select != st.session_state.selected_team:
+    st.session_state.sidebar_team_select = st.session_state.selected_team
+
+if "selected_week" not in st.session_state:
+    st.session_state.selected_week = DEFAULT_WEEK
+if "inj_slider" not in st.session_state:
+    st.session_state.inj_slider = 0
+if "wea_slider" not in st.session_state:
+    st.session_state.wea_slider = 0
+if "trv_slider" not in st.session_state:
+    st.session_state.trv_slider = 0
+if "apply_live_weather" not in st.session_state:
+    st.session_state.apply_live_weather = False
 
 def on_sidebar_team_change():
     st.session_state.selected_team = st.session_state.sidebar_team_select
 
+def reset_forecast_controls():
+    st.session_state.inj_slider = 0
+    st.session_state.wea_slider = 0
+    st.session_state.trv_slider = 0
+    st.session_state.apply_live_weather = False
+
 st.sidebar.title("Matchup & Vitals Hub")
 st.sidebar.caption("Schedule, Travel & Odds")
-
-st.sidebar.selectbox(
-    "Select Team",
-    team_names,
-    key="sidebar_team_select",
-    on_change=on_sidebar_team_change,
-)
 
 team_df_row = df_teams[df_teams["team"] == st.session_state.selected_team].iloc[0]
 selected_abbr = team_df_row["abbr"]
 
+team_games = pd.DataFrame()
 if not official_schedule.empty:
     team_games = official_schedule[
         (official_schedule["home_team"] == selected_abbr) |
         (official_schedule["away_team"] == selected_abbr)
     ]
-    weeks = sorted(team_games["week"].dropna().astype(int).unique().tolist())
+    available_weeks = sorted(team_games["week"].dropna().astype(int).unique().tolist())
 else:
-    team_games = pd.DataFrame()
-    weeks = []
+    available_weeks = list(range(1, 19))
 
-if weeks:
-    if DEFAULT_WEEK in weeks:
-        default_idx = weeks.index(DEFAULT_WEEK)
-    else:
-        upcoming = [w for w in weeks if w >= DEFAULT_WEEK]
-        default_idx = weeks.index(upcoming[0]) if upcoming else len(weeks) - 1
-    selected_week = st.sidebar.selectbox("Select Week", weeks, index=default_idx)
-else:
-    selected_week = st.sidebar.selectbox("Select Week", list(range(1, 19)), index=0)
+if not available_weeks:
+    available_weeks = list(range(1, 19))
+
+if st.session_state.selected_week not in available_weeks:
+    upcoming = [w for w in available_weeks if w >= st.session_state.selected_week]
+    st.session_state.selected_week = upcoming[0] if upcoming else available_weeks[-1]
+
+col_team_sel, col_week_sel = st.sidebar.columns([11, 9])
+with col_team_sel:
+    st.selectbox(
+        "Select Team",
+        team_names,
+        key="sidebar_team_select",
+        on_change=on_sidebar_team_change,
+    )
+with col_week_sel:
+    selected_week = st.selectbox(
+        "Select Week",
+        available_weeks,
+        key="selected_week",
+        format_func=lambda w: f"Wk {w}",
+    )
+
+# Re-resolve active team row in case team changed via callback
+team_df_row = df_teams[df_teams["team"] == st.session_state.selected_team].iloc[0]
+selected_abbr = team_df_row["abbr"]
+
+# =====================================================================
+# PRE-COMPUTE MATCHUP, TRAVEL & LIVE WEATHER CONTEXT
+# =====================================================================
+INTERNATIONAL_GAMES = {
+    (1, "LAR", "SF"): {"stadium": "Melbourne Cricket Ground (Australia)", "lat": -37.8199, "lon": 144.9834, "surface": "Hybrid Grass", "roof": "Open / Outdoor"},
+    (3, "DAL", "BAL"): {"stadium": "Maracanã Stadium (Brazil)", "lat": -22.9121, "lon": -43.2301, "surface": "Bermuda Grass", "roof": "Open / Outdoor"},
+    (10, "DET", "NE"): {"stadium": "Allianz Arena (Germany)", "lat": 48.2188, "lon": 11.6247, "surface": "Natural Grass", "roof": "Open / Outdoor"},
+}
+
+has_matchup = False
+win_prob = 50.0
+is_home = True
+is_international = False
+loc = "Home"
+opp_abbr = None
+opp_info = {}
+opp_name = "Opponent"
+home_abbr = selected_abbr
+away_abbr = selected_abbr
+venue_name = team_df_row.get("stadium", "Stadium")
+dest_surface = team_df_row.get("surface", "Unknown")
+dest_roof = team_df_row.get("roof", "Unknown")
+target_lat_weather = float(team_df_row["lat"])
+target_lon_weather = float(team_df_row["lon"])
+travel_distance_miles = 0.0
+actual_away_flight = 0.0
+hfa_points = 45
+away_team_name = team_df_row["team"]
+away_usual_surface = team_df_row.get("surface", "Unknown")
+away_usual_roof = team_df_row.get("roof", "Unknown")
+
+if not team_games.empty:
+    week_match = team_games[team_games["week"] == selected_week]
+    if not week_match.empty:
+        has_matchup = True
+        game = week_match.iloc[0]
+        home_abbr = game["home_team"]
+        away_abbr = game["away_team"]
+        is_home = (home_abbr == selected_abbr)
+        opp_abbr = away_abbr if is_home else home_abbr
+        opp_info = team_dict.get(
+            opp_abbr,
+            {
+                "team": opp_abbr,
+                "lat": team_df_row["lat"],
+                "lon": team_df_row["lon"],
+                "surface": "Unknown",
+                "roof": "Unknown",
+                "Rating": 1500,
+            },
+        )
+        opp_name = opp_info.get("team", opp_abbr)
+
+        game_key = (selected_week, home_abbr, away_abbr)
+        is_international = game_key in INTERNATIONAL_GAMES
+
+        if is_international:
+            loc = "Neutral (International)"
+            venue_name = INTERNATIONAL_GAMES[game_key]["stadium"]
+            dest_surface = INTERNATIONAL_GAMES[game_key]["surface"]
+            dest_roof = INTERNATIONAL_GAMES[game_key]["roof"]
+            target_lat_weather = float(INTERNATIONAL_GAMES[game_key]["lat"])
+            target_lon_weather = float(INTERNATIONAL_GAMES[game_key]["lon"])
+            travel_distance_miles = calculate_travel_distance(
+                team_df_row["lat"], team_df_row["lon"], target_lat_weather, target_lon_weather
+            )
+            hfa_points = 0
+        else:
+            loc = "Home" if is_home else "Away"
+            venue_name = team_df_row.get("stadium", "Stadium") if is_home else opp_info.get("stadium", "Opponent Stadium")
+            dest_surface = team_df_row.get("surface", "Unknown") if is_home else opp_info.get("surface", "Unknown")
+            dest_roof = team_df_row.get("roof", "Unknown") if is_home else opp_info.get("roof", "Unknown")
+            hfa_points = 45
+            target_lat_weather = float(team_df_row["lat"] if is_home else opp_info.get("lat", team_df_row["lat"]))
+            target_lon_weather = float(team_df_row["lon"] if is_home else opp_info.get("lon", team_df_row["lon"]))
+            travel_distance_miles = (
+                calculate_travel_distance(team_df_row["lat"], team_df_row["lon"], target_lat_weather, target_lon_weather)
+                if loc == "Away"
+                else 0.0
+            )
+
+        away_team_name = team_df_row["team"] if not is_home else opp_name
+        away_usual_surface = team_df_row.get("surface", "Unknown") if not is_home else opp_info.get("surface", "Unknown")
+        away_usual_roof = team_df_row.get("roof", "Unknown") if not is_home else opp_info.get("roof", "Unknown")
+
+        away_lat = team_dict.get(away_abbr, {}).get("lat", target_lat_weather)
+        away_lon = team_dict.get(away_abbr, {}).get("lon", target_lon_weather)
+        actual_away_flight = (
+            travel_distance_miles
+            if is_international
+            else calculate_travel_distance(away_lat, away_lon, target_lat_weather, target_lon_weather)
+        )
+
+live_weather = get_live_stadium_weather(target_lat_weather, target_lon_weather, dest_roof)
+weather_affects_matchup = any(term in str(away_usual_roof) for term in ["Dome", "Retractable"]) and "Open" in str(dest_roof)
 
 to_display = f"{safe_int(team_df_row.get('TO', 0), 0):+d}"
 off_rank = f"#{safe_int(team_df_row.get('Off', 1), 1)}"
@@ -481,30 +690,58 @@ vit_col3, vit_col4 = st.sidebar.columns(2)
 vit_col3.metric("Turnover Margin", to_display)
 vit_col4.metric("Strength of Sched", sos_display)
 
-if "inj_val" not in st.session_state:
-    st.session_state.inj_val = 0
-if "wea_val" not in st.session_state:
-    st.session_state.wea_val = 0
-if "trv_val" not in st.session_state:
-    st.session_state.trv_val = 0
-if "apply_live_weather" not in st.session_state:
-    st.session_state.apply_live_weather = False
-
-def reset_forecast_controls():
-    st.session_state.inj_val = 0
-    st.session_state.wea_val = 0
-    st.session_state.trv_val = 0
-    st.session_state.apply_live_weather = False
-
 st.sidebar.markdown("---")
 ctrl_head_col, ctrl_reset_col = st.sidebar.columns([2, 1])
 ctrl_head_col.markdown("**Manual Forecast Controls**")
 ctrl_reset_col.button("Reset", on_click=reset_forecast_controls, use_container_width=True)
 
-inj_val = st.sidebar.slider("Injury Attrition", 0, 10, key="inj_val")
-wea_val = st.sidebar.slider("Weather Severity", 0, 10, key="wea_val")
-trv_val = st.sidebar.slider("Travel Fatigue Multiplier", 0, 10, key="trv_val")
-apply_live_weather = st.sidebar.checkbox("Inject live weather penalty into odds", key="apply_live_weather")
+inj_val = st.sidebar.slider(
+    "Injury Attrition (0-10 severity)",
+    min_value=0,
+    max_value=10,
+    key="inj_slider",
+    help="0 = healthy roster, 10 = severe starter attrition. Reduces adjusted playoff odds by 2.2% per point and shifts matchup win odds.",
+)
+
+live_weather_override = bool(st.session_state.get("apply_live_weather", False))
+wea_val = st.sidebar.slider(
+    "Weather Severity (0-10 scale)",
+    min_value=0,
+    max_value=10,
+    key="wea_slider",
+    disabled=live_weather_override,
+    help="0 = calm conditions, 10 = severe weather. Reduces adjusted playoff odds by 1.0% per point and impacts matchup win odds when an indoor/dome away team plays outdoors.",
+)
+if live_weather_override:
+    st.sidebar.caption(
+        f"🌤️ Overridden by live stadium weather ({live_weather['condition']}, penalty {live_weather['penalty']:.1f}/10)."
+    )
+elif has_matchup and not weather_affects_matchup:
+    st.sidebar.caption(
+        "ℹ️ Weather Severity does not affect matchup win odds for non-dome-to-outdoor games (still adjusts playoff odds)."
+    )
+
+trv_val = st.sidebar.slider(
+    "Travel Fatigue Multiplier (0-10 scale)",
+    min_value=0,
+    max_value=10,
+    key="trv_slider",
+    help="0 = baseline travel impact, 10 = maximum fatigue weight. Reduces adjusted playoff odds by 1.2% per point and scales flight-distance fatigue on matchup win odds.",
+)
+if has_matchup:
+    if travel_distance_miles > 0:
+        st.sidebar.caption(f"✈️ Applies to {travel_distance_miles:,.1f} mi flight.")
+    elif actual_away_flight > 0:
+        st.sidebar.caption(f"✈️ Applies to opponent's {actual_away_flight:,.1f} mi flight and playoff odds.")
+    else:
+        st.sidebar.caption("🏠 No travel distance for this matchup (still adjusts playoff odds).")
+
+active_wea_val = live_weather["penalty"] if live_weather_override else wea_val
+apply_live_weather = st.sidebar.checkbox(
+    "Inject live weather penalty into odds",
+    key="apply_live_weather",
+    help="Replaces manual Weather Severity with the live Open-Meteo stadium weather penalty.",
+)
 
 def calculate_adjusted_playoff(row, current_abbr, inj, wea, trv):
     try:
@@ -518,7 +755,7 @@ def calculate_adjusted_playoff(row, current_abbr, inj, wea, trv):
     return base
 
 df_teams["adjusted_playoff"] = df_teams.apply(
-    lambda row: calculate_adjusted_playoff(row, selected_abbr, inj_val, wea_val, trv_val), axis=1
+    lambda row: calculate_adjusted_playoff(row, selected_abbr, inj_val, active_wea_val, trv_val), axis=1
 )
 current_adjusted_score = df_teams.loc[df_teams["abbr"] == selected_abbr, "adjusted_playoff"].values[0]
 with st.sidebar.container(border=True):
@@ -527,69 +764,25 @@ with st.sidebar.container(border=True):
 # =====================================================================
 # MATCHUP CONTEXT & FORECAST CALCULATION
 # =====================================================================
-win_prob = 50.0
-is_home = True
-opp_name = "Opponent"
 matchup_ctx = {
     "has_game": False,
     "opp_name": opp_name,
-    "loc": "Home",
-    "venue_name": team_df_row.get("stadium", "Stadium"),
-    "dest_surface": team_df_row.get("surface", "Unknown"),
-    "dest_roof": team_df_row.get("roof", "Unknown"),
-    "travel_distance_miles": 0.0,
-    "live_weather": None,
-    "away_team_name": team_df_row["team"],
-    "away_usual_surface": team_df_row.get("surface", "Unknown"),
-    "away_usual_roof": team_df_row.get("roof", "Unknown"),
+    "loc": loc,
+    "venue_name": venue_name,
+    "dest_surface": dest_surface,
+    "dest_roof": dest_roof,
+    "travel_distance_miles": travel_distance_miles,
+    "live_weather": live_weather,
+    "weather_affects_matchup": weather_affects_matchup,
+    "away_team_name": away_team_name,
+    "away_usual_surface": away_usual_surface,
+    "away_usual_roof": away_usual_roof,
     "used_ml": False,
     "win_prob": win_prob,
     "spread_edge": None,
 }
 
-if not official_schedule.empty and weeks:
-    game = team_games[team_games["week"] == selected_week].iloc[0]
-
-    home_abbr = game["home_team"]
-    away_abbr = game["away_team"]
-    is_home = (home_abbr == selected_abbr)
-    opp_abbr = away_abbr if is_home else home_abbr
-    opp_info = team_dict.get(opp_abbr, {"team": opp_abbr, "lat": team_df_row["lat"], "lon": team_df_row["lon"], "surface": "Unknown", "roof": "Unknown", "Rating": 1500})
-    opp_name = opp_info.get("team", opp_abbr)
-
-    international_games = {
-        (1, "LAR", "SF"): {"stadium": "Melbourne Cricket Ground (Australia)", "lat": -37.8199, "lon": 144.9834, "surface": "Hybrid Grass", "roof": "Open / Outdoor"},
-        (3, "DAL", "BAL"): {"stadium": "Maracanã Stadium (Brazil)", "lat": -22.9121, "lon": -43.2301, "surface": "Bermuda Grass", "roof": "Open / Outdoor"},
-        (10, "DET", "NE"): {"stadium": "Allianz Arena (Germany)", "lat": 48.2188, "lon": 11.6247, "surface": "Natural Grass", "roof": "Open / Outdoor"}
-    }
-    game_key = (selected_week, home_abbr, away_abbr)
-    is_international = game_key in international_games
-
-    if is_international:
-        loc = "Neutral (International)"
-        venue_name = international_games[game_key]["stadium"]
-        dest_surface = international_games[game_key]["surface"]
-        dest_roof = international_games[game_key]["roof"]
-        target_lat_weather = international_games[game_key]["lat"]
-        target_lon_weather = international_games[game_key]["lon"]
-        travel_distance_miles = calculate_travel_distance(team_df_row["lat"], team_df_row["lon"], target_lat_weather, target_lon_weather)
-        hfa_points = 0
-    else:
-        loc = "Home" if is_home else "Away"
-        venue_name = team_df_row.get("stadium", "Stadium") if is_home else opp_info.get("stadium", "Opponent Stadium")
-        dest_surface = team_df_row.get("surface", "Unknown") if is_home else opp_info.get("surface", "Unknown")
-        dest_roof = team_df_row.get("roof", "Unknown") if is_home else opp_info.get("roof", "Unknown")
-        hfa_points = 45
-        target_lat_weather = team_df_row["lat"] if is_home else opp_info.get("lat", team_df_row["lat"])
-        target_lon_weather = team_df_row["lon"] if is_home else opp_info.get("lon", team_df_row["lon"])
-        travel_distance_miles = calculate_travel_distance(team_df_row["lat"], team_df_row["lon"], target_lat_weather, target_lon_weather) if loc == "Away" else 0
-
-    away_team_name = team_df_row['team'] if not is_home else opp_name
-    away_usual_surface = team_df_row.get('surface', 'Unknown') if not is_home else opp_info.get('surface', 'Unknown')
-    away_usual_roof = team_df_row.get('roof', 'Unknown') if not is_home else opp_info.get('roof', 'Unknown')
-
-    live_weather = get_live_stadium_weather(target_lat_weather, target_lon_weather, dest_roof)
-
+if has_matchup:
     ml_file = "weekly_predictions.csv"
     used_ml = False
     raw_home_prob = 0.50
@@ -617,13 +810,10 @@ if not official_schedule.empty and weeks:
     home_log_odds = math.log(raw_home_prob / (1.0 - raw_home_prob))
 
     active_wea_val = live_weather['penalty'] if apply_live_weather else wea_val
-    away_lat = team_dict.get(away_abbr, {}).get("lat", target_lat_weather)
-    away_lon = team_dict.get(away_abbr, {}).get("lon", target_lon_weather)
-    actual_away_flight = calculate_travel_distance(away_lat, away_lon, target_lat_weather, target_lon_weather) if not is_international else 0.0
 
     dist_penalty = (min(actual_away_flight, 3000) / 500.0) * 0.08 * (1.0 + trv_val * 0.15) if actual_away_flight > 0 else 0.0
     inj_shift = (inj_val * 0.08) if not is_home else -(inj_val * 0.08)
-    wea_shift = (active_wea_val * 0.03) if (any(term in away_usual_roof for term in ["Dome", "Retractable"]) and "Open" in dest_roof) else 0.0
+    wea_shift = (active_wea_val * 0.03) if weather_affects_matchup else 0.0
 
     net_home_advantage_shift = dist_penalty + inj_shift + wea_shift
     adj_home_log_odds = home_log_odds + net_home_advantage_shift
@@ -665,6 +855,7 @@ if not official_schedule.empty and weeks:
         "dest_roof": dest_roof,
         "travel_distance_miles": travel_distance_miles,
         "live_weather": live_weather,
+        "weather_affects_matchup": weather_affects_matchup,
         "away_team_name": away_team_name,
         "away_usual_surface": away_usual_surface,
         "away_usual_roof": away_usual_roof,
@@ -685,33 +876,158 @@ tab_map = top_tabs[0]
 tab_perf = top_tabs[1]
 tab_fantasy = top_tabs[2] if HAS_YAHOO_OAUTH else None
 
-@st.cache_resource
-def build_nfl_map(team_markers_tuple):
+def build_nfl_map(
+    team_markers_tuple,
+    active_team,
+    opponent_team=None,
+    matchup_loc="Home",
+    is_intl=False,
+    dest_lat=None,
+    dest_lon=None,
+    dest_venue=None,
+    travel_miles=0.0,
+    week_num=1,
+):
     carto_url = "https://basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}.png?key=cb1_4ew2_1_646e85d599c5a7794c05b4ea"
     m = folium.Map(location=[39.8283, -98.5795], zoom_start=4, tiles=carto_url, attr="CARTO")
-    for team, lat, lon, logo_url, off_r, def_r, to_m, sos, base_p, stadium in team_markers_tuple:
-        icon = folium.CustomIcon(logo_url, icon_size=(32, 32))
-        popup_html = (
-            f"<b>{team}</b><br>"
-            f"Off: #{off_r} | Def: #{def_r} | TO: {to_m}<br>"
-            f"SOS: {sos} | Base Playoff: {base_p}%<br>"
-            f"<small>{stadium}</small>"
-        )
+
+    active_coords = None
+    for team, lat, lon, logo_url, off_r, def_r, to_m, sos, base_p, adj_p, stadium in team_markers_tuple:
+        is_selected = (team == active_team)
+        is_opponent = (not is_intl and opponent_team is not None and team == opponent_team)
+
+        if is_selected:
+            active_coords = (lat, lon)
+            folium.CircleMarker(
+                location=[lat, lon],
+                radius=24,
+                color="#bb0027",
+                weight=3,
+                fill=True,
+                fill_color="#bb0027",
+                fill_opacity=0.22,
+                interactive=False,
+            ).add_to(m)
+        elif is_opponent:
+            folium.CircleMarker(
+                location=[lat, lon],
+                radius=22,
+                color="#0f294a",
+                weight=3,
+                fill=True,
+                fill_color="#0f294a",
+                fill_opacity=0.20,
+                interactive=False,
+            ).add_to(m)
+
+        icon_size = (38, 38) if is_selected else (32, 32)
+        icon = folium.CustomIcon(logo_url, icon_size=icon_size)
+        if is_selected:
+            badge_label = "INTL" if is_intl else matchup_loc.upper()
+            popup_html = (
+                f"<div style='font-family:Inter,sans-serif;min-width:200px;'>"
+                f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
+                f"<b>{team}</b>"
+                f"<span style='background:#ffdad8;color:#bb0027;font-size:10px;font-weight:700;padding:1px 6px;border-radius:4px;'>{badge_label}</span>"
+                f"</div>"
+                f"<small style='color:#44474e;'>{stadium}</small><hr style='margin:5px 0;border:none;border-top:1px solid #e0e3e6;'>"
+                f"Off: <b>#{off_r}</b> | Def: <b>#{def_r}</b> | TO: <b>{to_m}</b><br>"
+                f"SOS: <b>{sos}</b><br>"
+                f"Adjusted Playoff: <b style='color:#bb0027;'>{adj_p}%</b> <span style='color:#44474e;'>(Base {base_p}%)</span>"
+                f"</div>"
+            )
+        else:
+            popup_html = (
+                f"<b>{team}</b><br>"
+                f"Off: #{off_r} | Def: #{def_r} | TO: {to_m}<br>"
+                f"SOS: {sos} | Base Playoff: {base_p}%<br>"
+                f"<small>{stadium}</small>"
+            )
+
         folium.Marker(
             location=[lat, lon],
             icon=icon,
             tooltip=team,
-            popup=folium.Popup(popup_html, max_width=240),
+            popup=folium.Popup(popup_html, max_width=260),
         ).add_to(m)
+
+    if is_intl and dest_lat is not None and dest_lon is not None:
+        folium.CircleMarker(
+            location=[dest_lat, dest_lon],
+            radius=20,
+            color="#0f294a",
+            weight=3,
+            fill=True,
+            fill_color="#0f294a",
+            fill_opacity=0.24,
+            interactive=False,
+        ).add_to(m)
+        intl_label = dest_venue or "International Venue"
+        intl_popup = (
+            f"<b>{intl_label}</b><br>"
+            f"Week {week_num} International Matchup<br>"
+            f"{active_team} vs {opponent_team or 'Opponent'}<br>"
+            f"Flight: <b>{travel_miles:,.1f} mi</b>"
+        )
+        folium.Marker(
+            location=[dest_lat, dest_lon],
+            icon=folium.Icon(color="darkblue", icon="plane", prefix="fa"),
+            tooltip=f"{intl_label} (International Venue)",
+            popup=folium.Popup(intl_popup, max_width=260),
+        ).add_to(m)
+
+    if active_coords is not None and dest_lat is not None and dest_lon is not None and travel_miles > 0:
+        arc_points = build_travel_arc_points(active_coords[0], active_coords[1], dest_lat, dest_lon)
+        folium.PolyLine(
+            locations=arc_points,
+            color="#0f294a",
+            weight=3,
+            opacity=0.85,
+            dash_array="8, 6",
+            tooltip=f"Week {week_num} Travel: {travel_miles:,.1f} mi",
+        ).add_to(m)
+        mid_pt = arc_points[len(arc_points) // 2]
+        label_html = (
+            f"<div style='background:#ffffff;border:1px solid #c4c6cf;border-radius:4px;"
+            f"padding:2px 6px;font-size:11px;font-weight:600;color:#0f294a;"
+            f"white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,0.12);'>"
+            f"{travel_miles:,.0f} mi</div>"
+        )
+        folium.Marker(
+            location=mid_pt,
+            icon=folium.DivIcon(icon_size=(76, 22), icon_anchor=(38, 11), html=label_html),
+            interactive=False,
+        ).add_to(m)
+
     return m
 
 # =====================================================================
 # TAB 1: MATCHUP MAP (HERO MAP + WIDE-COLUMN MATCHUP BREAKDOWN)
 # =====================================================================
 with tab_map:
-    map_head_col, map_meta_col = st.columns([2, 1])
-    map_head_col.subheader("Interactive NFL Landscape")
-    map_meta_col.caption("CARTO Positron Light • 32 Franchises")
+    map_hdr_col, map_legend_col = st.columns([2, 3])
+    with map_hdr_col:
+        st.subheader("Interactive NFL Landscape")
+    with map_legend_col:
+        legend_parts = [
+            "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;'>"
+            "<span style='width:10px;height:10px;border-radius:50%;background:#bb0027;display:inline-block;'></span>"
+            "Selected Franchise</span>",
+            "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;'>"
+            "<span style='width:10px;height:10px;border-radius:50%;background:#0f294a;display:inline-block;'></span>"
+            "Opponent / Venue</span>",
+        ]
+        if has_matchup and travel_distance_miles > 0:
+            legend_parts.append(
+                f"<span style='display:inline-flex;align-items:center;gap:6px;'>"
+                f"<span style='width:18px;border-top:2px dashed #0f294a;display:inline-block;'></span>"
+                f"Week {selected_week} Travel Arc ({travel_distance_miles:,.0f} mi)</span>"
+            )
+        st.markdown(
+            f"<div style='display:flex;justify-content:flex-end;align-items:center;padding-top:10px;font-size:13px;color:#44474e;'>"
+            f"{''.join(legend_parts)}</div>",
+            unsafe_allow_html=True,
+        )
 
     marker_signature = tuple(
         (
@@ -724,24 +1040,50 @@ with tab_map:
             f"{safe_int(row.get('TO', 0), 0):+d}",
             "N/A" if pd.isna(row.get("SOS")) else str(row.get("SOS")),
             round(float(row["BasePlayoff"]), 1) if pd.notna(row.get("BasePlayoff")) else 50.0,
+            round(float(row["adjusted_playoff"]), 1) if pd.notna(row.get("adjusted_playoff")) else 50.0,
             str(row.get("stadium", "")),
         )
         for _, row in df_teams.iterrows()
     )
 
-    m = build_nfl_map(marker_signature)
+    m = build_nfl_map(
+        marker_signature,
+        active_team=st.session_state.selected_team,
+        opponent_team=opp_name if has_matchup else None,
+        matchup_loc=loc,
+        is_intl=is_international,
+        dest_lat=target_lat_weather if has_matchup else None,
+        dest_lon=target_lon_weather if has_matchup else None,
+        dest_venue=venue_name if has_matchup else None,
+        travel_miles=travel_distance_miles if has_matchup else 0.0,
+        week_num=selected_week,
+    )
 
     folium_kwargs = {
         "height": 420,
         "key": "fully_loaded_map",
-        "returned_objects": [],
+        "returned_objects": ["last_object_clicked_tooltip", "last_object_clicked"],
     }
     if "use_container_width" in inspect.signature(st_folium).parameters:
         folium_kwargs["use_container_width"] = True
     else:
         folium_kwargs["width"] = 700
 
-    st_folium(m, **folium_kwargs)
+    map_data = st_folium(m, **folium_kwargs)
+
+    if isinstance(map_data, dict):
+        clicked_tooltip = map_data.get("last_object_clicked_tooltip")
+        clicked_obj = map_data.get("last_object_clicked")
+        clicked_lat = round(float(clicked_obj["lat"]), 5) if isinstance(clicked_obj, dict) and clicked_obj.get("lat") is not None else None
+        clicked_lng = round(float(clicked_obj["lng"]), 5) if isinstance(clicked_obj, dict) and clicked_obj.get("lng") is not None else None
+        click_signature = (clicked_tooltip, clicked_lat, clicked_lng)
+
+        if click_signature != (None, None, None) and click_signature != st.session_state.get("last_map_click_signature"):
+            st.session_state["last_map_click_signature"] = click_signature
+            clicked_team = resolve_clicked_team(map_data, df_teams)
+            if clicked_team and clicked_team != st.session_state.selected_team:
+                st.session_state.selected_team = clicked_team
+                st.rerun()
 
     # Row 1: Schedule, Travel & Weather | Market Discrepancy & Spread Edge
     col_sched, col_edge = st.columns(2)
@@ -771,8 +1113,10 @@ with tab_map:
 
                 if matchup_ctx["away_usual_surface"] != matchup_ctx["dest_surface"] and "Unknown" not in [matchup_ctx["away_usual_surface"], matchup_ctx["dest_surface"]]:
                     st.caption(f"⚠️ **Surface Change:** The {matchup_ctx['away_team_name']} normally play on {matchup_ctx['away_usual_surface']}, but this game is on {matchup_ctx['dest_surface']}.")
-                if any(term in matchup_ctx["away_usual_roof"] for term in ["Dome", "Retractable"]) and "Open" in matchup_ctx["dest_roof"]:
+                if matchup_ctx["weather_affects_matchup"]:
                     st.caption(f"❄️ **Weather Exposure:** The {matchup_ctx['away_team_name']} are an indoor/dome team traveling outdoors.")
+                else:
+                    st.caption("ℹ️ **Weather Odds Scope:** Weather penalty has zero effect on matchup win odds unless an indoor/dome away team plays outdoors.")
 
                 if matchup_ctx["used_ml"]:
                     st.caption("🤖 *Baseline odds: Machine Learning Pipeline*")
@@ -783,7 +1127,7 @@ with tab_map:
                 st.metric(label="Adjusted Matchup Win Likelihood", value=f"{matchup_ctx['win_prob']}%")
                 st.progress(safe_progress_val(matchup_ctx["win_prob"]))
             else:
-                st.warning("Official schedule feed could not be reached. Using manual week selector.")
+                st.warning("Official schedule feed could not be reached. Use the top sidebar Week selector to inspect Game Tracker and Fantasy projections.")
 
     with col_edge:
         with st.container(border=True):
@@ -893,7 +1237,6 @@ with tab_map:
 with tab_perf:
     metrics_file = "model_metrics.csv"
     acc, brier, ll = 65.4, 0.215, 0.612
-    freshness_label = "Baseline Mock"
     m_df = pd.DataFrame()
     if os.path.exists(metrics_file):
         try:
@@ -903,10 +1246,10 @@ with tab_perf:
                 acc = round(latest_m['accuracy'] * 100.0, 1)
                 brier = round(latest_m['brier_score'], 3)
                 ll = round(latest_m['log_loss'], 3)
-                mtime = datetime.datetime.fromtimestamp(os.path.getmtime(metrics_file))
-                freshness_label = f"Last Pipeline Run: {mtime.strftime('%b %d, %Y %H:%M UTC')}"
         except Exception:
             pass
+
+    freshness_label = get_pipeline_freshness_label("data_manifest.json", m_df)
 
     st.subheader("📊 Algorithmic Performance (Out-of-Time Backtested)")
     st.caption(f"Pipeline Status: **{freshness_label}**")
@@ -936,6 +1279,11 @@ with tab_perf:
             audit_raw['away_team'] = audit_raw['away_team'].replace(NFL_ABBR_MAP)
             audit_raw['week'] = pd.to_numeric(audit_raw['week'], errors='coerce')
 
+            # Compute staleness from weekly_predictions.csv BEFORE live schedule backfill
+            max_completed_week = get_max_completed_week(audit_raw, CURRENT_YEAR)
+            curr_yr_preds = audit_raw[(audit_raw['season'] == CURRENT_YEAR) & (audit_raw['week'].notna())]
+            max_pred_week = int(curr_yr_preds['week'].max()) if not curr_yr_preds.empty else 0
+
             # Backfill live completed results from nflverse schedule up through current week
             if not official_schedule.empty and 'game_id' in official_schedule.columns and 'game_id' in audit_raw.columns:
                 live_results = official_schedule[['game_id', 'result']].rename(columns={'result': 'live_result'})
@@ -946,10 +1294,21 @@ with tab_perf:
                     audit_raw['result'] = audit_raw['live_result']
                 audit_raw.drop(columns=['live_result'], inplace=True)
 
-            # Alert if weekly_predictions.csv itself is missing recent weeks
-            curr_yr_preds = audit_raw[(audit_raw['season'] == CURRENT_YEAR) & (audit_raw['week'].notna())]
-            max_pred_week = int(curr_yr_preds['week'].max()) if not curr_yr_preds.empty else 0
-            if max_pred_week < DEFAULT_WEEK:
+            # Alert if weekly_predictions.csv completed results lag DEFAULT_WEEK - 1
+            if max_completed_week < DEFAULT_WEEK - 1:
+                missing_start = max_completed_week + 1
+                missing_end = DEFAULT_WEEK - 1
+                missing_range = (
+                    f"Week {missing_start}"
+                    if missing_start == missing_end
+                    else f"Weeks {missing_start}–{missing_end}"
+                )
+                st.warning(
+                    f"⚠️ `weekly_predictions.csv` only contains completed game results through **Week {max_completed_week}** "
+                    f"(current NFL week: **Week {DEFAULT_WEEK}**; missing completed results for **{missing_range}**). "
+                    f"Run or update `update_model.py` in GitHub Actions to refresh the pipeline."
+                )
+            elif max_pred_week < DEFAULT_WEEK:
                 st.warning(
                     f"⚠️ `weekly_predictions.csv` only contains model predictions through **Week {max_pred_week}** "
                     f"(current NFL week: **Week {DEFAULT_WEEK}**). Run or update `update_model.py` in GitHub Actions "
