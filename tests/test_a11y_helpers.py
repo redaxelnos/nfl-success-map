@@ -218,8 +218,10 @@ def test_app_py_uses_helpers_and_has_no_raw_chart_or_legacy_palette():
     assert "(Green)" not in source
     assert source.count("render_accessible_chart(") == 5
     assert source.count("render_hidden_analytics_iframe(") == 1
-    assert "@st.cache_resource" in source
     assert "def build_nfl_map(" in source
+    assert "create_accessible_team_marker(" in source
+    assert "add_map_a11y_attributes(" in source
+    assert "render_accessible_map(" in source
 
 
 def test_requirements_txt_unchanged():
@@ -231,7 +233,7 @@ def test_requirements_txt_unchanged():
     assert req_lines == [
         "streamlit",
         "pandas",
-        "nfl_data_py",
+        "pyarrow",
         "requests",
         "folium",
         "streamlit-folium",

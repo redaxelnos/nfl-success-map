@@ -188,6 +188,7 @@ def create_accessible_team_marker(
     base_playoff: float | str,
     icon_size: tuple[int, int] = (32, 32),
     popup_max_width: int = 240,
+    popup_html: str | None = None,
 ) -> folium.Marker:
     """Create a Folium team marker with unique Leaflet `alt` text and informative popup."""
     icon = folium.CustomIcon(logo_url, icon_size=icon_size)
@@ -198,13 +199,14 @@ def create_accessible_team_marker(
         def_rank=def_rank,
         base_playoff=base_playoff,
     )
-    popup_html = (
-        f"<b>{html.escape(str(team))}</b><br>"
-        f"Off: #{html.escape(str(off_rank))} | Def: #{html.escape(str(def_rank))} | "
-        f"TO: {html.escape(str(to_margin))}<br>"
-        f"SOS: {html.escape(str(sos))} | Base Playoff: {html.escape(str(base_playoff))}%<br>"
-        f"<small>{html.escape(str(stadium))}</small>"
-    )
+    if popup_html is None:
+        popup_html = (
+            f"<b>{html.escape(str(team))}</b><br>"
+            f"Off: #{html.escape(str(off_rank))} | Def: #{html.escape(str(def_rank))} | "
+            f"TO: {html.escape(str(to_margin))}<br>"
+            f"SOS: {html.escape(str(sos))} | Base Playoff: {html.escape(str(base_playoff))}%<br>"
+            f"<small>{html.escape(str(stadium))}</small>"
+        )
     return folium.Marker(
         location=list(location),
         icon=icon,
