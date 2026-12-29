@@ -165,46 +165,19 @@ def get_default_nfl_week(sched_df):
 DEFAULT_WEEK = get_default_nfl_week(official_schedule)
 
 @st.cache_data(ttl=3600)
-def load_team_news(team_abbr, year):
-    results = {'injuries': [], 'news': []}
+def load_league_injuries(year):
     try:
         inj_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
         injuries = pd.read_csv(inj_url, low_memory=False)
         if 'team' in injuries.columns:
             injuries['team'] = injuries['team'].replace(NFL_ABBR_MAP)
-        team_injuries = injuries[injuries['team'] == team_abbr]
-        if not team_injuries.empty:
-            latest_week = team_injuries['week'].max()
-            current_inj = team_injuries[team_injuries['week'] == latest_week].copy()
-            def status_rank(row):
-                stat = str(row.get('report_status', '')).upper()
-                prac = str(row.get('practice_status', '')).upper()
-                if 'OUT' in stat or 'IR' in stat: return 1
-                if 'DOUBTFUL' in stat: return 2
-                if 'QUESTIONABLE' in stat: return 3
-                if 'DNP' in prac or 'DID NOT PARTICIPATE' in prac: return 4
-                if 'LP' in prac or 'LIMITED' in prac: return 5
-                return 6
-            current_inj['rank'] = current_inj.apply(status_rank, axis=1)
-            current_inj = current_inj.sort_values('rank')
-            for _, row in current_inj.iterrows():
-                player = row.get('full_name', 'Unknown')
-                position = row.get('position', '')
-                r_stat = row.get('report_status')
-                p_stat = row.get('practice_status')
-                if pd.notna(r_stat) and str(r_stat).strip() != "": status = str(r_stat).title()
-                elif pd.notna(p_stat) and str(p_stat).strip() != "": status = f"Practice: {str(p_stat)}"
-                else: status = "Injured Reserve / Out"
-                injury = row.get('report_primary_injury')
-                if pd.isna(injury) or str(injury).strip() == "":
-                    injury = row.get('practice_primary_injury', 'Undisclosed')
-                if 'Full' not in status and 'FP' not in status:
-                    results['injuries'].append(f"**{position} {player}:** {status} ({injury})")
+        return injuries
     except Exception:
-        pass
-    if not results['injuries']:
-        results['injuries'].append("✅ No active impact injuries reported (or injury feed unavailable).")
+        return pd.DataFrame()
 
+@st.cache_data(ttl=3600)
+def load_team_headlines(team_abbr):
+    news = []
     try:
         espn_abbr = 'WSH' if team_abbr == 'WAS' else team_abbr
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{espn_abbr}/news"
@@ -214,11 +187,52 @@ def load_team_news(team_abbr, year):
         for art in articles[:6]:
             headline = art.get('headline', '')
             link = art.get('links', {}).get('web', {}).get('href', '#')
-            results['news'].append(f"📰 [{headline}]({link})")
+            news.append(f"📰 [{headline}]({link})")
     except Exception:
         pass
-    if not results['news']:
-        results['news'].append("No breaking team headlines right now.")
+    if not news:
+        news.append("No breaking team headlines right now.")
+    return news
+
+def load_team_news(team_abbr, year):
+    results = {'injuries': [], 'news': []}
+    try:
+        injuries = load_league_injuries(year)
+        if not injuries.empty and 'team' in injuries.columns:
+            team_injuries = injuries[injuries['team'] == team_abbr]
+            if not team_injuries.empty:
+                latest_week = team_injuries['week'].max()
+                current_inj = team_injuries[team_injuries['week'] == latest_week].copy()
+                def status_rank(row):
+                    stat = str(row.get('report_status', '')).upper()
+                    prac = str(row.get('practice_status', '')).upper()
+                    if 'OUT' in stat or 'IR' in stat: return 1
+                    if 'DOUBTFUL' in stat: return 2
+                    if 'QUESTIONABLE' in stat: return 3
+                    if 'DNP' in prac or 'DID NOT PARTICIPATE' in prac: return 4
+                    if 'LP' in prac or 'LIMITED' in prac: return 5
+                    return 6
+                current_inj['rank'] = current_inj.apply(status_rank, axis=1)
+                current_inj = current_inj.sort_values('rank')
+                for _, row in current_inj.iterrows():
+                    player = row.get('full_name', 'Unknown')
+                    position = row.get('position', '')
+                    r_stat = row.get('report_status')
+                    p_stat = row.get('practice_status')
+                    if pd.notna(r_stat) and str(r_stat).strip() != "": status = str(r_stat).title()
+                    elif pd.notna(p_stat) and str(p_stat).strip() != "": status = f"Practice: {str(p_stat)}"
+                    else: status = "Injured Reserve / Out"
+                    injury = row.get('report_primary_injury')
+                    if pd.isna(injury) or str(injury).strip() == "":
+                        injury = row.get('practice_primary_injury', 'Undisclosed')
+                    if 'Full' not in status and 'FP' not in status:
+                        results['injuries'].append(f"**{position} {player}:** {status} ({injury})")
+    except Exception:
+        pass
+    if not results['injuries']:
+        results['injuries'].append("✅ No active impact injuries reported (or injury feed unavailable).")
+
+    results['news'] = list(load_team_headlines(team_abbr))
     return results
 
 @st.cache_data(ttl=900)
@@ -247,12 +261,19 @@ def get_live_stadium_weather(lat, lon, roof_type):
         return {"temp": 70.0, "wind": 0.0, "precip": 0.0, "condition": "Data Unavailable", "penalty": 0.0}
 
 @st.cache_data(ttl=30)
+def fetch_espn_scoreboard(year, week_num):
+    try:
+        url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={year}&seasontype=2&week={week_num}"
+        resp = requests.get(url, timeout=5)
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
 def get_live_game_data(team_abbr, week_num):
     espn_abbr = 'WSH' if team_abbr == 'WAS' else team_abbr
     try:
-        url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={CURRENT_YEAR}&seasontype=2&week={week_num}"
-        resp = requests.get(url, timeout=5)
-        data = resp.json()
+        data = fetch_espn_scoreboard(CURRENT_YEAR, week_num)
         for event in data.get('events', []):
             competition = event['competitions'][0]
             competitors = competition['competitors']
@@ -713,14 +734,11 @@ def clean_player_name(name):
         name = name.replace(suffix, "")
     return name.strip()
 
-@st.cache_data(ttl=60)
 def get_locked_nfl_teams(year, week):
     """Pings ESPN live scoreboard to flag teams whose games have already started/finished."""
     locked = set()
     try:
-        url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={year}&seasontype=2&week={week}"
-        resp = requests.get(url, timeout=5)
-        data = resp.json()
+        data = fetch_espn_scoreboard(year, week)
         for event in data.get('events', []):
             state = event['status']['type']['state']
             if state in ['in', 'post']:
