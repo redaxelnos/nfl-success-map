@@ -10,6 +10,7 @@ import streamlit as st
 from streamlit_folium import st_folium
 from streamlit.components.v1 import html
 from fantasy_pipeline import fetch_complete_fantasy_state
+from nfl_utils import LOCKED_ABBR_ALIASES, clean_abbr, is_directional_win, to_espn_abbr
 
 # =====================================================================
 # SECURE CLOUD AUTHENTICATION REBUILD
@@ -58,8 +59,6 @@ speed_insights_script = """
 <script defer src="/_vercel/speed-insights/script.js"></script>
 """
 html(speed_insights_script, height=0)
-
-NFL_ABBR_MAP = {"LA": "LAR", "OAK": "LV", "SD": "LAC", "WSH": "WAS", "STL": "LAR"}
 
 def safe_int(val, default=0):
     try:
@@ -110,7 +109,7 @@ def load_team_data():
         try:
             rank_df = pd.read_csv(rank_file)
             if "abbr" in rank_df.columns:
-                rank_df["abbr"] = rank_df["abbr"].replace(NFL_ABBR_MAP)
+                rank_df = clean_abbr(rank_df, ["abbr"])
                 update_cols = [c for c in ["Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"] if c in rank_df.columns]
                 merged = pd.merge(df, rank_df[["abbr"] + update_cols], on="abbr", how="left", suffixes=("", "_new"))
                 for col in update_cols:
@@ -143,8 +142,7 @@ def load_official_schedules(year):
             sched_df = pd.read_csv(url, low_memory=False)
             reg_df = sched_df[(sched_df["season"] == year) & (sched_df["game_type"] == "REG")].copy()
             if not reg_df.empty:
-                reg_df["home_team"] = reg_df["home_team"].replace(NFL_ABBR_MAP)
-                reg_df["away_team"] = reg_df["away_team"].replace(NFL_ABBR_MAP)
+                reg_df = clean_abbr(reg_df, ["home_team", "away_team"])
                 return reg_df
         except Exception:
             continue
@@ -170,8 +168,7 @@ def load_team_news(team_abbr, year):
     try:
         inj_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
         injuries = pd.read_csv(inj_url, low_memory=False)
-        if 'team' in injuries.columns:
-            injuries['team'] = injuries['team'].replace(NFL_ABBR_MAP)
+        injuries = clean_abbr(injuries, ["team"])
         team_injuries = injuries[injuries['team'] == team_abbr]
         if not team_injuries.empty:
             latest_week = team_injuries['week'].max()
@@ -206,7 +203,7 @@ def load_team_news(team_abbr, year):
         results['injuries'].append("✅ No active impact injuries reported (or injury feed unavailable).")
 
     try:
-        espn_abbr = 'WSH' if team_abbr == 'WAS' else team_abbr
+        espn_abbr = to_espn_abbr(team_abbr)
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{espn_abbr}/news"
         resp = requests.get(url, timeout=5)
         data = resp.json()
@@ -246,13 +243,22 @@ def get_live_stadium_weather(lat, lon, roof_type):
     except Exception:
         return {"temp": 70.0, "wind": 0.0, "precip": 0.0, "condition": "Data Unavailable", "penalty": 0.0}
 
+@st.cache_data
+def load_weekly_predictions(path, mtime):
+    df = pd.read_csv(path)
+    return clean_abbr(df, ["home_team", "away_team"])
+
+@st.cache_data(ttl=30)
+def _fetch_espn_scoreboard(year, week):
+    url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={year}&seasontype=2&week={week}"
+    resp = requests.get(url, timeout=5)
+    return resp.json()
+
 @st.cache_data(ttl=30)
 def get_live_game_data(team_abbr, week_num):
-    espn_abbr = 'WSH' if team_abbr == 'WAS' else team_abbr
+    espn_abbr = to_espn_abbr(team_abbr)
     try:
-        url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={CURRENT_YEAR}&seasontype=2&week={week_num}"
-        resp = requests.get(url, timeout=5)
-        data = resp.json()
+        data = _fetch_espn_scoreboard(CURRENT_YEAR, week_num)
         for event in data.get('events', []):
             competition = event['competitions'][0]
             competitors = competition['competitors']
@@ -475,9 +481,7 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
 
             if os.path.exists(ml_file):
                 try:
-                    ml_df = pd.read_csv(ml_file)
-                    ml_df['home_team'] = ml_df['home_team'].replace(NFL_ABBR_MAP)
-                    ml_df['away_team'] = ml_df['away_team'].replace(NFL_ABBR_MAP)
+                    ml_df = load_weekly_predictions(ml_file, os.path.getmtime(ml_file))
                     game_match = ml_df[(ml_df["week"] == selected_week) & (ml_df["home_team"] == home_abbr) & (ml_df["away_team"] == away_abbr)]
                     if not game_match.empty:
                         raw_home_prob = float(game_match.iloc[0]["home_win_prob"])
@@ -718,18 +722,16 @@ def get_locked_nfl_teams(year, week):
     """Pings ESPN live scoreboard to flag teams whose games have already started/finished."""
     locked = set()
     try:
-        url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={year}&seasontype=2&week={week}"
-        resp = requests.get(url, timeout=5)
-        data = resp.json()
+        data = _fetch_espn_scoreboard(year, week)
         for event in data.get('events', []):
             state = event['status']['type']['state']
             if state in ['in', 'post']:
                 for comp in event['competitions'][0]['competitors']:
                     team_abbr = comp['team']['abbreviation'].upper()
                     locked.add(team_abbr)
-                    if team_abbr == 'WSH': locked.add('WAS')
-                    elif team_abbr == 'LAR': locked.add('LA')
-                    elif team_abbr == 'LV': locked.add('OAK')
+                    alias = LOCKED_ABBR_ALIASES.get(team_abbr)
+                    if alias:
+                        locked.add(alias)
     except Exception:
         pass
     return locked
@@ -968,9 +970,7 @@ ml_file = "weekly_predictions.csv"
 
 if os.path.exists(ml_file):
     try:
-        audit_raw = pd.read_csv(ml_file)
-        audit_raw['home_team'] = audit_raw['home_team'].replace(NFL_ABBR_MAP)
-        audit_raw['away_team'] = audit_raw['away_team'].replace(NFL_ABBR_MAP)
+        audit_raw = load_weekly_predictions(ml_file, os.path.getmtime(ml_file)).copy()
         audit_raw['week'] = pd.to_numeric(audit_raw['week'], errors='coerce')
 
         # Backfill live completed results from nflverse schedule up through current week
@@ -1021,10 +1021,7 @@ if os.path.exists(ml_file):
                     m_err = abs(actual_margin - model_proj)
                     model_errors.append(m_err)
 
-                    if (actual_margin > 0 and model_proj > 0) or (actual_margin < 0 and model_proj < 0) or (actual_margin == 0 and round(model_proj) == 0):
-                        directional_wins.append(1)
-                    else:
-                        directional_wins.append(0)
+                    directional_wins.append(1 if is_directional_win(actual_margin, model_proj) else 0)
 
                     vegas_proj = None
                     if not official_schedule.empty and 'game_id' in official_schedule.columns and 'game_id' in r:
@@ -1067,11 +1064,10 @@ if os.path.exists(ml_file):
             ].copy()
             if not macro_games.empty:
                 macro_games['abs_err'] = abs(macro_games['result'] - macro_games['model_margin'])
-                def check_win(row):
-                    if (row['result'] > 0 and row['model_margin'] > 0) or (row['result'] < 0 and row['model_margin'] < 0) or (row['result'] == 0 and round(row['model_margin']) == 0):
-                        return 1
-                    return 0
-                macro_games['correct'] = macro_games.apply(check_win, axis=1)
+                macro_games['correct'] = macro_games.apply(
+                    lambda row: int(is_directional_win(row['result'], row['model_margin'])),
+                    axis=1,
+                )
 
                 overall_mae = macro_games['abs_err'].mean()
                 overall_win = macro_games['correct'].mean() * 100.0
