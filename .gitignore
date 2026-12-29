@@ -1,0 +1,10 @@
+# Secrets & OAuth credentials
+oauth2.json
+.streamlit/secrets.toml
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/

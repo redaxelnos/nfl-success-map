@@ -1,4 +1,5 @@
 import os
+import hmac
 import math
 import json
 import inspect
@@ -12,15 +13,152 @@ from streamlit.components.v1 import html
 from fantasy_pipeline import fetch_complete_fantasy_state
 
 # =====================================================================
-# SECURE CLOUD AUTHENTICATION REBUILD
+# IN-MEMORY YAHOO OAUTH2 CREDENTIALS & PRIVATE LEAGUE AUTH HELPERS
 # =====================================================================
-if not os.path.exists("oauth2.json"):
-    if "yahoo" in st.secrets:
-        with open("oauth2.json", "w") as f:
-            json.dump(dict(st.secrets["yahoo"]), f)
-    elif "YAHOO_KEYS" in st.secrets:
-        with open("oauth2.json", "w") as f:
-            f.write(st.secrets["YAHOO_KEYS"])
+def _safe_get_secret(key, default=None):
+    """Safely reads a key from Streamlit secrets, failing closed if unavailable."""
+    try:
+        if key in st.secrets:
+            return st.secrets[key]
+    except Exception:
+        return default
+    return default
+
+
+def get_yahoo_oauth_credentials():
+    """Loads Yahoo OAuth2 credentials in memory from Streamlit secrets without writing to disk."""
+    yahoo_section = _safe_get_secret("yahoo")
+    if yahoo_section is not None:
+        try:
+            creds = dict(yahoo_section)
+            if isinstance(creds, dict) and creds:
+                return creds
+        except Exception:
+            return None
+
+    raw_keys = _safe_get_secret("YAHOO_KEYS")
+    if isinstance(raw_keys, str) and raw_keys.strip():
+        try:
+            parsed = json.loads(raw_keys)
+            if isinstance(parsed, dict) and parsed:
+                return parsed
+        except Exception:
+            return None
+    elif raw_keys is not None:
+        try:
+            creds = dict(raw_keys)
+            if isinstance(creds, dict) and creds:
+                return creds
+        except Exception:
+            return None
+
+    return None
+
+
+def _parse_allowed_emails(raw_value):
+    """Normalizes an allowlist of owner emails from a string or iterable."""
+    if isinstance(raw_value, str):
+        candidates = raw_value.split(",")
+    elif isinstance(raw_value, (list, tuple, set)):
+        candidates = raw_value
+    else:
+        return []
+    return [item.strip().lower() for item in candidates if isinstance(item, str) and item.strip()]
+
+
+def get_fantasy_auth_config():
+    """Reads optional OIDC email allowlist and/or admin passcode from Streamlit secrets."""
+    fantasy_section = _safe_get_secret("fantasy")
+    section_dict = {}
+    if fantasy_section is not None:
+        try:
+            section_dict = dict(fantasy_section)
+        except Exception:
+            section_dict = {}
+
+    raw_passcode = _safe_get_secret("FANTASY_ADMIN_PASSCODE")
+    if raw_passcode is None:
+        raw_passcode = section_dict.get("admin_passcode")
+    passcode = raw_passcode if isinstance(raw_passcode, str) and raw_passcode.strip() else None
+
+    allowed_emails = []
+    for raw_source in (
+        _safe_get_secret("FANTASY_ALLOWED_EMAILS"),
+        _safe_get_secret("FANTASY_OWNER_EMAIL"),
+        section_dict.get("allowed_emails"),
+        section_dict.get("owner_email"),
+    ):
+        allowed_emails.extend(_parse_allowed_emails(raw_source))
+    allowed_emails = sorted(set(allowed_emails))
+
+    return {"passcode": passcode, "allowed_emails": allowed_emails}
+
+
+def _is_oidc_owner_authorized(allowed_emails):
+    """Checks Streamlit OIDC login state against the configured owner email allowlist."""
+    if not allowed_emails:
+        return False
+    try:
+        user = getattr(st, "user", None)
+        if user is None or not getattr(user, "is_logged_in", False):
+            return False
+        email = user.get("email") if hasattr(user, "get") else getattr(user, "email", None)
+        if not isinstance(email, str) or not email.strip():
+            return False
+        normalized_email = email.strip().lower()
+        return any(hmac.compare_digest(normalized_email, allowed) for allowed in allowed_emails)
+    except Exception:
+        return False
+
+
+def is_fantasy_authorized():
+    """Returns True only when an owner has authenticated via OIDC allowlist or admin passcode."""
+    auth_config = get_fantasy_auth_config()
+    if _is_oidc_owner_authorized(auth_config["allowed_emails"]):
+        return True
+    if auth_config["passcode"] and st.session_state.get("fantasy_authenticated", False):
+        return True
+    return False
+
+
+def render_fantasy_auth_gate():
+    """Renders authentication controls for private Yahoo Fantasy league views and returns auth status."""
+    auth_config = get_fantasy_auth_config()
+    passcode = auth_config["passcode"]
+    allowed_emails = auth_config["allowed_emails"]
+
+    if _is_oidc_owner_authorized(allowed_emails):
+        return True
+
+    if passcode and st.session_state.get("fantasy_authenticated", False):
+        return True
+
+    if not passcode and not allowed_emails:
+        st.info(
+            "Private Yahoo Fantasy league views are locked. Configure owner authentication "
+            "(`FANTASY_ADMIN_PASSCODE` or `FANTASY_ALLOWED_EMAILS`) in Streamlit Secrets to enable access."
+        )
+        return False
+
+    if allowed_emails and not passcode:
+        st.info(
+            "Private Yahoo Fantasy league views require signing in with an authorized owner account."
+        )
+        return False
+
+    st.info("Private Yahoo Fantasy league views require league manager authentication.")
+    with st.form("fantasy_auth_form", clear_on_submit=True):
+        entered_passcode = st.text_input("League Manager Passcode", type="password")
+        submitted = st.form_submit_button("Unlock Private League Data")
+
+    if submitted:
+        if isinstance(entered_passcode, str) and hmac.compare_digest(entered_passcode, passcode):
+            st.session_state["fantasy_authenticated"] = True
+            return True
+        st.session_state["fantasy_authenticated"] = False
+        st.error("Invalid passcode. Private fantasy league access denied.")
+
+    return False
 
 # Keeps NFL season year accurate through January/February playoffs
 _now = datetime.datetime.now()
@@ -302,8 +440,11 @@ def calculate_travel_distance(lat1, lon1, lat2, lon2):
 
 @st.cache_data(ttl=600)
 def load_live_rosters_and_meta():
+    credentials = get_yahoo_oauth_credentials()
+    if not credentials:
+        return pd.DataFrame(), {}
     try:
-        return fetch_complete_fantasy_state("oauth2.json")
+        return fetch_complete_fantasy_state(credentials)
     except Exception:
         return pd.DataFrame(), {}
 
@@ -700,12 +841,6 @@ st_folium(m, **folium_kwargs)
 st.markdown("---")
 st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
 
-col_head, col_sync = st.columns([3, 1])
-with col_sync:
-    if st.button("🔄 Force Real-Time Sync"):
-        st.cache_data.clear()
-        st.rerun()
-
 def clean_player_name(name):
     if not isinstance(name, str):
         return name
@@ -799,164 +934,176 @@ def get_algorithmic_projection(player, nfl_team, pos, status, ppg_dict, week, sc
 
     return max(0.0, round(val, 1))
 
-real_ppg_data = load_real_ppg_baselines(CURRENT_YEAR)
-live_roster_df, league_metadata = load_live_rosters_and_meta()
+if render_fantasy_auth_gate():
+    col_head, col_sync, col_logout = st.columns([2, 1, 1])
+    with col_sync:
+        if st.button("🔄 Force Real-Time Sync"):
+            st.cache_data.clear()
+            st.rerun()
+    with col_logout:
+        if st.session_state.get("fantasy_authenticated", False):
+            if st.button("🔒 Lock Private League View"):
+                st.session_state["fantasy_authenticated"] = False
+                st.rerun()
 
-if not live_roster_df.empty:
-    available_leagues = live_roster_df["League"].unique().tolist()
+    real_ppg_data = load_real_ppg_baselines(CURRENT_YEAR)
+    live_roster_df, league_metadata = load_live_rosters_and_meta()
 
-    col_sel, _ = st.columns([1, 2])
-    with col_sel:
-        selected_league = st.selectbox("Select Active Fantasy League:", available_leagues)
+    if not live_roster_df.empty:
+        available_leagues = live_roster_df["League"].unique().tolist()
 
-    league_roster = live_roster_df[live_roster_df["League"] == selected_league].copy()
-    locked_nfl_teams = get_locked_nfl_teams(CURRENT_YEAR, selected_week)
+        col_sel, _ = st.columns([1, 2])
+        with col_sel:
+            selected_league = st.selectbox("Select Active Fantasy League:", available_leagues)
 
-    league_roster["Matchup_Proj"] = league_roster.apply(lambda r: get_algorithmic_projection(
-        r["Player"], r["NFL_Team"], r["Real_Pos"], r["Health_Status"],
-        real_ppg_data, selected_week, official_schedule, team_dict
-    ), axis=1)
+        league_roster = live_roster_df[live_roster_df["League"] == selected_league].copy()
+        locked_nfl_teams = get_locked_nfl_teams(CURRENT_YEAR, selected_week)
 
-    current_meta = league_metadata.get(selected_league, {})
-    league_limits = current_meta.get("settings", {"IR": 1, "BN": 6})
-    waiver_pool = current_meta.get("waivers", {})
+        league_roster["Matchup_Proj"] = league_roster.apply(lambda r: get_algorithmic_projection(
+            r["Player"], r["NFL_Team"], r["Real_Pos"], r["Health_Status"],
+            real_ppg_data, selected_week, official_schedule, team_dict
+        ), axis=1)
 
-    tab_starters, tab_bench, tab_manager_audit = st.tabs([
-        "🔥 Active Starters", "🛋️ Bench & Reserves", "⚖️ Prescriptive Action Directives"
-    ])
+        current_meta = league_metadata.get(selected_league, {})
+        league_limits = current_meta.get("settings", {"IR": 1, "BN": 6})
+        waiver_pool = current_meta.get("waivers", {})
 
-    display_cols = ["Fantasy_Slot", "Player", "Matchup_Proj", "Real_Pos", "NFL_Team", "Health_Status"]
+        tab_starters, tab_bench, tab_manager_audit = st.tabs([
+            "🔥 Active Starters", "🛋️ Bench & Reserves", "⚖️ Prescriptive Action Directives"
+        ])
 
-    with tab_starters:
-        starters = league_roster[~league_roster["Fantasy_Slot"].isin(["BN", "IR"])]
-        st.dataframe(starters[display_cols], use_container_width=True, hide_index=True)
+        display_cols = ["Fantasy_Slot", "Player", "Matchup_Proj", "Real_Pos", "NFL_Team", "Health_Status"]
 
-    with tab_bench:
-        bench = league_roster[league_roster["Fantasy_Slot"].isin(["BN", "IR"])]
-        st.dataframe(bench[display_cols], use_container_width=True, hide_index=True)
+        with tab_starters:
+            starters = league_roster[~league_roster["Fantasy_Slot"].isin(["BN", "IR"])]
+            st.dataframe(starters[display_cols], use_container_width=True, hide_index=True)
 
-    with tab_manager_audit:
-        st.subheader(f"Algorithmic Decision Matrix & Directives (Week {selected_week})")
-        directives_issued = False
+        with tab_bench:
+            bench = league_roster[league_roster["Fantasy_Slot"].isin(["BN", "IR"])]
+            st.dataframe(bench[display_cols], use_container_width=True, hide_index=True)
 
-        max_ir = league_limits.get("IR", 1)
-        ir_occupied_players = league_roster[league_roster["Fantasy_Slot"].isin(["IR", "IR-R"])]["Player"].tolist()
-        ir_occupied_count = len(ir_occupied_players)
-        ir_eligible_on_bench = bench[(bench["Health_Status"].isin(["IR", "IR-R", "O"])) & (bench["Fantasy_Slot"] == "BN")]
+        with tab_manager_audit:
+            st.subheader(f"Algorithmic Decision Matrix & Directives (Week {selected_week})")
+            directives_issued = False
 
-        if not ir_eligible_on_bench.empty:
-            directives_issued = True
-            for _, ir_p in ir_eligible_on_bench.iterrows():
-                if ir_occupied_count >= max_ir:
-                    st.error(
-                        f"⛔ **STRUCTURAL BOTTLENECK: IR Overflow**  \n"
-                        f"• **Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).  \n"
-                        f"• **Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).  \n"
-                        f"• **Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition."
-                    )
-                else:
-                    st.info(
-                        f"💡 **OPTIMIZATION: Open IR Slot Available**  \n"
-                        f"• **Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.  \n"
-                        f"• **Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff."
-                    )
+            max_ir = league_limits.get("IR", 1)
+            ir_occupied_players = league_roster[league_roster["Fantasy_Slot"].isin(["IR", "IR-R"])]["Player"].tolist()
+            ir_occupied_count = len(ir_occupied_players)
+            ir_eligible_on_bench = bench[(bench["Health_Status"].isin(["IR", "IR-R", "O"])) & (bench["Fantasy_Slot"] == "BN")]
 
-        benched_skill = bench[(bench["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])) & (bench["Matchup_Proj"] > 0)]
-        starters_skill = starters[starters["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])]
+            if not ir_eligible_on_bench.empty:
+                directives_issued = True
+                for _, ir_p in ir_eligible_on_bench.iterrows():
+                    if ir_occupied_count >= max_ir:
+                        st.error(
+                            f"⛔ **STRUCTURAL BOTTLENECK: IR Overflow**  \n"
+                            f"• **Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).  \n"
+                            f"• **Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).  \n"
+                            f"• **Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition."
+                        )
+                    else:
+                        st.info(
+                            f"💡 **OPTIMIZATION: Open IR Slot Available**  \n"
+                            f"• **Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.  \n"
+                            f"• **Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff."
+                        )
 
-        start_sit_moves = []
-        for _, bench_p in benched_skill.iterrows():
-            if bench_p["NFL_Team"] in locked_nfl_teams:
-                continue
+            benched_skill = bench[(bench["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])) & (bench["Matchup_Proj"] > 0)]
+            starters_skill = starters[starters["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])]
 
-            b_val = bench_p["Matchup_Proj"]
-
-            if bench_p["Real_Pos"] == "QB": valid_slots = ["QB", "S-FLEX"]
-            elif bench_p["Real_Pos"] == "RB": valid_slots = ["RB", "W/R/T", "W/R", "FLEX"]
-            elif bench_p["Real_Pos"] == "WR": valid_slots = ["WR", "W/R/T", "W/R", "FLEX"]
-            elif bench_p["Real_Pos"] == "TE": valid_slots = ["TE", "W/R/T", "FLEX"]
-            elif bench_p["Real_Pos"] == "K": valid_slots = ["K"]
-            elif bench_p["Real_Pos"] == "DEF": valid_slots = ["DEF"]
-            else: valid_slots = []
-
-            eligible_starters = starters_skill[
-                (starters_skill["Fantasy_Slot"].isin(valid_slots)) &
-                (~starters_skill["NFL_Team"].isin(locked_nfl_teams))
-            ]
-
-            if not eligible_starters.empty:
-                weakest_starter = eligible_starters.loc[eligible_starters["Matchup_Proj"].idxmin()]
-                if b_val > weakest_starter["Matchup_Proj"] + 1.5:
-                    start_sit_moves.append({
-                        "Bench_Player": bench_p["Player"],
-                        "Bench_Val": b_val,
-                        "Starter_Player": weakest_starter["Player"],
-                        "Starter_Val": weakest_starter["Matchup_Proj"],
-                        "Slot": weakest_starter["Fantasy_Slot"]
-                    })
-
-        if start_sit_moves:
-            directives_issued = True
-            start_sit_moves = sorted(start_sit_moves, key=lambda x: x["Bench_Val"] - x["Starter_Val"], reverse=True)
-            seen_starters = set()
-
-            for move in start_sit_moves:
-                if move["Starter_Player"] not in seen_starters:
-                    st.error(
-                        f"🚨 **SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected**  \n"
-                        f"• **Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.  \n"
-                        f"• **Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.  \n"
-                        f"• **Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points."
-                    )
-                    seen_starters.add(move["Starter_Player"])
-
-        injured_starters = starters[starters["Health_Status"].isin(["Q", "D", "O"])]
-        if not injured_starters.empty:
-            directives_issued = True
-            for _, s in injured_starters.iterrows():
-                if s["NFL_Team"] in locked_nfl_teams:
+            start_sit_moves = []
+            for _, bench_p in benched_skill.iterrows():
+                if bench_p["NFL_Team"] in locked_nfl_teams:
                     continue
 
-                pos = s["Real_Pos"]
-                pos_bench = bench[bench["Real_Pos"] == pos]
+                b_val = bench_p["Matchup_Proj"]
 
-                pool = waiver_pool.get(pos, [])
-                waiver_recommendations = [f"**{p['Player']}** ({p['NFL_Team']})" for p in pool[:2]] if pool else ["Top Projected Waiver Option"]
+                if bench_p["Real_Pos"] == "QB": valid_slots = ["QB", "S-FLEX"]
+                elif bench_p["Real_Pos"] == "RB": valid_slots = ["RB", "W/R/T", "W/R", "FLEX"]
+                elif bench_p["Real_Pos"] == "WR": valid_slots = ["WR", "W/R/T", "W/R", "FLEX"]
+                elif bench_p["Real_Pos"] == "TE": valid_slots = ["TE", "W/R/T", "FLEX"]
+                elif bench_p["Real_Pos"] == "K": valid_slots = ["K"]
+                elif bench_p["Real_Pos"] == "DEF": valid_slots = ["DEF"]
+                else: valid_slots = []
 
-                if pos_bench.empty:
-                    st.warning(
-                        f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**  \n"
-                        f"• **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.  \n"
-                        f"• **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
-                    )
-                else:
-                    healthy_backup = pos_bench[pos_bench["Health_Status"] == "Healthy"]
-                    backup_name = healthy_backup.iloc[0]["Player"] if not healthy_backup.empty else pos_bench.iloc[0]["Player"]
-                    st.info(
-                        f"⚠️ **LINEUP ALERT: Pre-Game Contingency Swap**  \n"
-                        f"• **Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.  \n"
-                        f"• **In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs."
-                    )
+                eligible_starters = starters_skill[
+                    (starters_skill["Fantasy_Slot"].isin(valid_slots)) &
+                    (~starters_skill["NFL_Team"].isin(locked_nfl_teams))
+                ]
 
-        kickers_on_bench = bench[bench["Real_Pos"] == "K"]
-        defs_on_bench = bench[bench["Real_Pos"] == "DEF"]
+                if not eligible_starters.empty:
+                    weakest_starter = eligible_starters.loc[eligible_starters["Matchup_Proj"].idxmin()]
+                    if b_val > weakest_starter["Matchup_Proj"] + 1.5:
+                        start_sit_moves.append({
+                            "Bench_Player": bench_p["Player"],
+                            "Bench_Val": b_val,
+                            "Starter_Player": weakest_starter["Player"],
+                            "Starter_Val": weakest_starter["Matchup_Proj"],
+                            "Slot": weakest_starter["Fantasy_Slot"]
+                        })
 
-        if not kickers_on_bench.empty:
-            directives_issued = True
-            for _, k in kickers_on_bench.iterrows():
-                st.warning(f"📉 **PURGE DIRECTIVE:** Drop backup kicker **{k['Player']} ({k['NFL_Team']})**. Zero marginal variance; backup kickers hold negative opportunity cost.")
+            if start_sit_moves:
+                directives_issued = True
+                start_sit_moves = sorted(start_sit_moves, key=lambda x: x["Bench_Val"] - x["Starter_Val"], reverse=True)
+                seen_starters = set()
 
-        if not defs_on_bench.empty:
-            directives_issued = True
-            for _, d in defs_on_bench.iterrows():
-                st.warning(f"📉 **PURGE DIRECTIVE:** Drop backup defense **{d['Player']} ({d['NFL_Team']})**. Defensive streaming assets are redundant roster holds.")
+                for move in start_sit_moves:
+                    if move["Starter_Player"] not in seen_starters:
+                        st.error(
+                            f"🚨 **SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected**  \n"
+                            f"• **Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.  \n"
+                            f"• **Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.  \n"
+                            f"• **Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points."
+                        )
+                        seen_starters.add(move["Starter_Player"])
 
-        if not directives_issued:
-            st.success("✅ **Zero-Sum Validation:** Roster is mathematically calibrated. Zero structural inefficiencies, unhedged starting liabilities, or Start/Sit errors detected.")
+            injured_starters = starters[starters["Health_Status"].isin(["Q", "D", "O"])]
+            if not injured_starters.empty:
+                directives_issued = True
+                for _, s in injured_starters.iterrows():
+                    if s["NFL_Team"] in locked_nfl_teams:
+                        continue
 
-    st.markdown("<br><small>[Fantasy data provided by Yahoo Fantasy](https://football.fantasysports.yahoo.com/)</small>", unsafe_allow_html=True)
-else:
-    st.info("Live Yahoo Fantasy Data currently unavailable. Ensure `oauth2.json` or Streamlit Secrets are active.")
+                    pos = s["Real_Pos"]
+                    pos_bench = bench[bench["Real_Pos"] == pos]
+
+                    pool = waiver_pool.get(pos, [])
+                    waiver_recommendations = [f"**{p['Player']}** ({p['NFL_Team']})" for p in pool[:2]] if pool else ["Top Projected Waiver Option"]
+
+                    if pos_bench.empty:
+                        st.warning(
+                            f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**  \n"
+                            f"• **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.  \n"
+                            f"• **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
+                        )
+                    else:
+                        healthy_backup = pos_bench[pos_bench["Health_Status"] == "Healthy"]
+                        backup_name = healthy_backup.iloc[0]["Player"] if not healthy_backup.empty else pos_bench.iloc[0]["Player"]
+                        st.info(
+                            f"⚠️ **LINEUP ALERT: Pre-Game Contingency Swap**  \n"
+                            f"• **Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.  \n"
+                            f"• **In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs."
+                        )
+
+            kickers_on_bench = bench[bench["Real_Pos"] == "K"]
+            defs_on_bench = bench[bench["Real_Pos"] == "DEF"]
+
+            if not kickers_on_bench.empty:
+                directives_issued = True
+                for _, k in kickers_on_bench.iterrows():
+                    st.warning(f"📉 **PURGE DIRECTIVE:** Drop backup kicker **{k['Player']} ({k['NFL_Team']})**. Zero marginal variance; backup kickers hold negative opportunity cost.")
+
+            if not defs_on_bench.empty:
+                directives_issued = True
+                for _, d in defs_on_bench.iterrows():
+                    st.warning(f"📉 **PURGE DIRECTIVE:** Drop backup defense **{d['Player']} ({d['NFL_Team']})**. Defensive streaming assets are redundant roster holds.")
+
+            if not directives_issued:
+                st.success("✅ **Zero-Sum Validation:** Roster is mathematically calibrated. Zero structural inefficiencies, unhedged starting liabilities, or Start/Sit errors detected.")
+
+        st.markdown("<br><small>[Fantasy data provided by Yahoo Fantasy](https://football.fantasysports.yahoo.com/)</small>", unsafe_allow_html=True)
+    else:
+        st.info("Live Yahoo Fantasy Data currently unavailable. Ensure Yahoo OAuth2 credentials are configured in Streamlit Secrets.")
 
 # =====================================================================
 # TRUE MODEL AUDIT: EXPECTATION VS. REALITY & LEAGUE OVERVIEW
