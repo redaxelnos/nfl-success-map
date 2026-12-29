@@ -10,6 +10,12 @@ import folium
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from a11y_helpers import (
+    DEFAULT_MAP_ACCESSIBLE_TITLE,
+    add_map_a11y_attributes,
+    create_accessible_team_marker,
+)
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 APP_PATH = REPO_ROOT / "app.py"
 
@@ -74,6 +80,9 @@ def _load_map_helpers(fake_secrets=None):
         "urllib": urllib,
         "folium": folium,
         "st": fake_st,
+        "DEFAULT_MAP_ACCESSIBLE_TITLE": DEFAULT_MAP_ACCESSIBLE_TITLE,
+        "add_map_a11y_attributes": add_map_a11y_attributes,
+        "create_accessible_team_marker": create_accessible_team_marker,
     }
     exec(compile(module, str(APP_PATH), "exec"), ns)  # noqa: S102
     return ns
@@ -192,6 +201,7 @@ def test_apptest_offline_rendered_map_has_no_credential_query_params(monkeypatch
         patch.dict(sys.modules, {"fantasy_pipeline": fake_fantasy_module}),
         patch("streamlit.secrets", {}),
         patch("streamlit_folium.st_folium", side_effect=fake_st_folium),
+        patch("a11y_helpers.st_folium", side_effect=fake_st_folium),
         patch("requests.get", return_value=mock_response),
     ):
         at = AppTest.from_file(str(APP_PATH), default_timeout=30)
