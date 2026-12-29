@@ -171,7 +171,7 @@ def remote_fetches(monkeypatch):
             return _FakeResponse({"articles": []})
         return _FakeResponse({})
 
-    def fake_fetch_fantasy(oauth_file="oauth2.json"):
+    def fake_fetch_fantasy(oauth_file="oauth2.json", allowed_league_ids=None):
         fetches.append(("fantasy_pipeline", oauth_file))
         return _build_mock_roster()
 
@@ -219,7 +219,7 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     assert len(csv_fetches_after_click_1) == 0
     assert len(weather_fetches_after_click_1) == 0
     assert len(news_fetches_after_click_1) == 0
-    assert len(scoreboard_fetches_after_click_1) >= 2  # get_live_game_data + get_locked_nfl_teams
+    assert len(scoreboard_fetches_after_click_1) == 1  # shared fetch_espn_scoreboard
     assert len(fantasy_fetches_after_click_1) == 1  # load_live_rosters_and_meta
 
     # Immediate Click 2 on session 1 (within cooldown): zero remote fetches and shows cooldown notice.
@@ -248,5 +248,5 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     scoreboard_fetches_after_expiry = [u for m, u in remote_fetches if m == "requests.get" and "scoreboard" in u]
     fantasy_fetches_after_expiry = [u for m, u in remote_fetches if m == "fantasy_pipeline"]
     assert len(csv_fetches_after_expiry) == 0
-    assert len(scoreboard_fetches_after_expiry) >= 2
+    assert len(scoreboard_fetches_after_expiry) == 1
     assert len(fantasy_fetches_after_expiry) == 1
