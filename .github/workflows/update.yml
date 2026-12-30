@@ -13,17 +13,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas numpy scikit-learn pyarrow
+          pip install pandas numpy scikit-learn pyarrow pytest
       - name: Run Update Script
         run: python update_model.py
+      - name: Run Model & Sanity Tests
+        run: python -m pytest -v tests/test_update_model.py tests/test_pipeline_freshness.py
       - name: Commit and Push Updated Data
         run: |
           git config --local user.email "action@github.com"
