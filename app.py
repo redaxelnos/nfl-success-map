@@ -13,7 +13,11 @@ import folium
 import pandas as pd
 import streamlit as st
 from streamlit_folium import st_folium
-from fantasy_pipeline import fetch_complete_fantasy_state, get_allowed_league_ids
+try:
+    from fantasy_pipeline import fetch_complete_fantasy_state, get_allowed_league_ids
+except ImportError:
+    fetch_complete_fantasy_state = None
+    get_allowed_league_ids = lambda: []
 from fantasy_roster import (
     DEMO_LEAGUE_NAME,
     MANUAL_LEAGUE_NAME,
@@ -166,7 +170,6 @@ def _is_oidc_owner_authorized(allowed_emails):
     except Exception:
         return False
 
-
 def is_fantasy_authorized():
     """Returns True only when an owner has authenticated via OIDC allowlist or admin passcode."""
     auth_config = get_fantasy_auth_config()
@@ -215,6 +218,12 @@ def render_fantasy_auth_gate():
         st.error("Invalid passcode. Private fantasy league access denied.")
 
     return False
+
+
+_initial_fantasy_auth_config = get_fantasy_auth_config()
+HAS_YAHOO_OAUTH = has_yahoo_credentials() or bool(
+    _initial_fantasy_auth_config["passcode"] or _initial_fantasy_auth_config["allowed_emails"]
+)
 
 # Keeps NFL season year accurate through January/February playoffs
 _now = datetime.datetime.now()
@@ -668,6 +677,8 @@ def calculate_travel_distance(lat1, lon1, lat2, lon2):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def load_live_rosters_and_meta():
+    if fetch_complete_fantasy_state is None:
+        return pd.DataFrame(), {}
     credentials = get_yahoo_oauth_credentials()
     if not credentials:
         return pd.DataFrame(), {}
@@ -677,8 +688,199 @@ def load_live_rosters_and_meta():
     except Exception:
         return pd.DataFrame(), {}
 
+def clean_player_name(name):
+    if not isinstance(name, str):
+        return name
+    for suffix in [" Sr.", " Jr.", " III", " II"]:
+        name = name.replace(suffix, "")
+    return name.strip()
+
+def get_locked_nfl_teams(year, week):
+    """Pings ESPN live scoreboard to flag teams whose games have already started/finished."""
+    locked = set()
+    try:
+        data = fetch_espn_scoreboard(year, week)
+        for event in data.get('events', []):
+            state = event['status']['type']['state']
+            if state in ['in', 'post']:
+                for comp in event['competitions'][0]['competitors']:
+                    team_abbr = comp['team']['abbreviation'].upper()
+                    locked.add(team_abbr)
+                    if team_abbr == 'WSH': locked.add('WAS')
+                    elif team_abbr == 'LAR': locked.add('LA')
+                    elif team_abbr == 'LV': locked.add('OAK')
+    except Exception:
+        pass
+    return locked
+
+@st.cache_data(ttl=3600)
+def _load_nflverse_weekly_stats(year):
+    """Loads public nflverse weekly player stats CSV for the active or previous season."""
+    for yr in [year, year - 1]:
+        try:
+            url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
+            weekly_df = pd.read_csv(url, low_memory=False)
+            if not weekly_df.empty:
+                return weekly_df
+        except Exception:
+            continue
+    return pd.DataFrame()
+
+@st.cache_data(ttl=3600)
+def load_real_ppg_baselines(year):
+    """Extracts live Fantasy PPG directly from nflverse's active stats_player release."""
+    weekly_df = _load_nflverse_weekly_stats(year)
+    if weekly_df.empty:
+        return {}
+    df = weekly_df.copy()
+    if "season_type" in df.columns:
+        df = df[df["season_type"] == "REG"]
+    name_col = "player_display_name" if "player_display_name" in df.columns else "player_name"
+    pts_col = "fantasy_points_ppr" if "fantasy_points_ppr" in df.columns else "fantasy_points"
+    if name_col in df.columns and pts_col in df.columns:
+        df["clean_name"] = df[name_col].apply(clean_player_name)
+        counts = df.groupby("clean_name").size()
+        min_games = 3 if (counts >= 3).any() else 1
+        valid = counts[counts >= min_games].index
+        filtered = df[df["clean_name"].isin(valid)]
+        ppg_dict = filtered.groupby("clean_name")[pts_col].mean().to_dict()
+        if ppg_dict:
+            return ppg_dict
+    return {}
+
+@st.cache_data(ttl=3600)
+def load_nflverse_player_catalog(year):
+    """Builds a searchable player catalog (plus 32 NFL team defenses) from nflverse weekly stats."""
+    weekly_df = _load_nflverse_weekly_stats(year)
+    if weekly_df.empty:
+        return get_fallback_player_catalog(df_teams)
+    return build_player_catalog_from_weekly(weekly_df, clean_player_name, df_teams=df_teams)
+
+def get_opponent_def_rank(team_abbr, week, sched_df, team_data_dict):
+    """Determines how elite the opposing defense is this specific week."""
+    try:
+        if sched_df.empty:
+            return 16.0
+        game = sched_df[((sched_df['home_team'] == team_abbr) | (sched_df['away_team'] == team_abbr)) & (sched_df['week'] == week)]
+        if game.empty:
+            return 16.0
+        row = game.iloc[0]
+        opp = row['away_team'] if row['home_team'] == team_abbr else row['home_team']
+        return float(team_data_dict.get(opp, {}).get("Def", 16))
+    except Exception:
+        return 16.0
+
+def get_algorithmic_projection(player, nfl_team, pos, status, ppg_dict, week, sched_df, team_data_dict):
+    cleaned_player = clean_player_name(player)
+
+    if cleaned_player in ppg_dict:
+        val = ppg_dict[cleaned_player]
+    else:
+        pos_base = {"QB": 14.0, "RB": 7.0, "WR": 7.0, "TE": 5.0, "K": 7.0, "DEF": 6.0}
+        val = pos_base.get(pos, 6.0)
+        elites = [
+            "Joe Burrow", "Christian McCaffrey", "Breece Hall", "Derrick Henry",
+            "Amon-Ra St. Brown", "CeeDee Lamb", "Justin Jefferson", "Aaron Jones",
+            "DeVonta Smith", "Tee Higgins", "Trevor Lawrence", "Garrett Wilson"
+        ]
+        if cleaned_player in elites:
+            val += 7.0
+
+    opp_def_rank = get_opponent_def_rank(nfl_team.upper(), week, sched_df, team_data_dict)
+    matchup_shift = (opp_def_rank - 16) * 0.15
+    val += matchup_shift
+
+    if status in ["O", "IR", "D", "IR-R", "PUP", "SUSP"]:
+        val = 0.0
+
+    return max(0.0, round(val, 1))
+
+def get_pipeline_freshness_label(manifest_file="data_manifest.json", metrics_df=None):
+    """Resolve true pipeline freshness from data_manifest.json, falling back to model_metrics.csv date."""
+    if os.path.exists(manifest_file):
+        try:
+            with open(manifest_file, "r", encoding="utf-8") as mf:
+                manifest = json.load(mf)
+            raw_ts = manifest.get("last_run_utc")
+            if raw_ts:
+                parsed_ts = datetime.datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                formatted_ts = parsed_ts.astimezone(datetime.timezone.utc).strftime("%b %d, %Y %H:%M UTC")
+                latest_week = manifest.get("latest_completed_week")
+                if latest_week is not None and int(latest_week) > 0:
+                    return f"Last Pipeline Run: {formatted_ts} (Through Week {int(latest_week)})"
+                return f"Last Pipeline Run: {formatted_ts}"
+        except Exception:
+            pass
+
+    if metrics_df is not None and not metrics_df.empty and "date" in metrics_df.columns:
+        valid_dates = metrics_df["date"].dropna()
+        if not valid_dates.empty:
+            raw_date = str(valid_dates.iloc[-1]).strip()
+            if raw_date:
+                try:
+                    parsed_date = datetime.date.fromisoformat(raw_date)
+                    return f"Last Pipeline Run: {parsed_date.strftime('%b %d, %Y')}"
+                except ValueError:
+                    return f"Last Pipeline Run: {raw_date}"
+
+    return "Baseline Mock"
+
+
+def get_max_completed_week(preds_df, season):
+    """Return the maximum week with a non-null result in weekly_predictions.csv for the given season."""
+    if preds_df is None or preds_df.empty:
+        return 0
+    if "season" not in preds_df.columns or "week" not in preds_df.columns or "result" not in preds_df.columns:
+        return 0
+    weeks = pd.to_numeric(preds_df["week"], errors="coerce")
+    completed = preds_df[(preds_df["season"] == season) & (weeks.notna()) & (preds_df["result"].notna())]
+    if completed.empty:
+        return 0
+    return int(pd.to_numeric(completed["week"], errors="coerce").max())
+
+
+def build_travel_arc_points(lat1, lon1, lat2, lon2, num_points=25):
+    """Generates a smooth curved arc between origin and destination coordinates."""
+    d_lat = lat2 - lat1
+    d_lon = lon2 - lon1
+    dist = math.hypot(d_lat, d_lon)
+    if dist < 1e-6:
+        return [(lat1, lon1), (lat2, lon2)]
+    # Curve northward for visual clarity, bounded so international arcs stay clean
+    lift = min(8.0, dist * 0.18)
+    ctrl_lat = (lat1 + lat2) / 2.0 + lift
+    ctrl_lon = (lon1 + lon2) / 2.0
+    points = []
+    for i in range(num_points + 1):
+        t = i / num_points
+        one_m = 1.0 - t
+        lat = (one_m ** 2) * lat1 + 2 * one_m * t * ctrl_lat + (t ** 2) * lat2
+        lon = (one_m ** 2) * lon1 + 2 * one_m * t * ctrl_lon + (t ** 2) * lon2
+        points.append((round(lat, 5), round(lon, 5)))
+    return points
+
+
+def resolve_clicked_team(map_state, teams_df):
+    """Resolves a Folium map click payload to a valid NFL team name, or None."""
+    if not isinstance(map_state, dict):
+        return None
+    valid_names = set(teams_df["team"].tolist())
+    tooltip = map_state.get("last_object_clicked_tooltip")
+    if isinstance(tooltip, str) and tooltip in valid_names:
+        return tooltip
+    clicked = map_state.get("last_object_clicked")
+    if isinstance(clicked, dict):
+        c_lat = clicked.get("lat")
+        c_lng = clicked.get("lng")
+        if c_lat is not None and c_lng is not None:
+            for _, r in teams_df.iterrows():
+                if abs(float(r["lat"]) - float(c_lat)) < 0.01 and abs(float(r["lon"]) - float(c_lng)) < 0.01:
+                    return r["team"]
+    return None
+
+
 # =====================================================================
-# SIDEBAR TEAM & WEEK SELECTOR SYNC
+# SLIM SIDEBAR: GLOBAL CONTROLS & TEAM VITALS
 # =====================================================================
 team_names = df_teams["team"].tolist()
 abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"]))
@@ -720,7 +922,10 @@ def reset_forecast_controls():
     st.session_state.inj_slider = 0
     st.session_state.wea_slider = 0
     st.session_state.trv_slider = 0
+    st.session_state.apply_live_weather = False
 
+st.sidebar.title("Matchup & Vitals Hub")
+st.sidebar.caption("Schedule, Travel & Odds")
 st.sidebar.header("Matchup & Vitals Hub")
 
 team_df_row = df_teams[df_teams["team"] == st.session_state.selected_team].iloc[0]
@@ -871,6 +1076,13 @@ def_rank = f"#{safe_int(team_df_row.get('Def', 1), 1)}"
 sos_val = team_df_row.get("SOS", ".500")
 sos_display = "N/A" if pd.isna(sos_val) or str(sos_val).lower() == "nan" else str(sos_val)
 
+st.sidebar.caption("TEAM VITALS")
+vit_col1, vit_col2 = st.sidebar.columns(2)
+vit_col1.metric("Offensive Rank", off_rank)
+vit_col2.metric("Defensive Rank", def_rank)
+vit_col3, vit_col4 = st.sidebar.columns(2)
+vit_col3.metric("Turnover Margin", to_display)
+vit_col4.metric("Strength of Sched", sos_display)
 st.sidebar.markdown(f"### {st.session_state.selected_team} Profile")
 st.sidebar.metric("Offensive Rank", off_rank)
 st.sidebar.metric("Defensive Rank", def_rank)
@@ -925,8 +1137,9 @@ with st.sidebar.expander("📰 Live Team Vitals & News", expanded=False):
         st.caption("Click **Load Team News & Injuries** to fetch live injury reports and headlines on demand.")
 
 st.sidebar.markdown("---")
-st.sidebar.subheader("Manual Forecast Controls")
-st.sidebar.button("Reset Controls", on_click=reset_forecast_controls, use_container_width=True)
+ctrl_head_col, ctrl_reset_col = st.sidebar.columns([2, 1])
+ctrl_head_col.markdown("**Manual Forecast Controls**")
+ctrl_reset_col.button("Reset", on_click=reset_forecast_controls, use_container_width=True)
 
 inj_val = st.sidebar.slider(
     "Injury Attrition (0-10 severity)",
@@ -969,6 +1182,12 @@ if has_matchup:
     else:
         st.sidebar.caption("🏠 No travel distance for this matchup (still adjusts playoff odds).")
 
+active_wea_val = live_weather["penalty"] if live_weather_override else wea_val
+apply_live_weather = st.sidebar.checkbox(
+    "Inject live weather penalty into odds",
+    key="apply_live_weather",
+    help="Replaces manual Weather Severity with the live Open-Meteo stadium weather penalty.",
+)
 active_wea_val = live_weather["penalty"] if (live_weather_override and live_weather is not None) else wea_val
 
 def calculate_adjusted_playoff(row, current_abbr, inj, wea, trv):
@@ -986,6 +1205,8 @@ df_teams["adjusted_playoff"] = df_teams.apply(
     lambda row: calculate_adjusted_playoff(row, selected_abbr, inj_val, active_wea_val, trv_val), axis=1
 )
 current_adjusted_score = df_teams.loc[df_teams["abbr"] == selected_abbr, "adjusted_playoff"].values[0]
+with st.sidebar.container(border=True):
+    st.metric("🎯 Adjusted Playoff Odds", f"{current_adjusted_score}%")
 st.sidebar.markdown(f"### 🎯 Adjusted Playoff Odds: {current_adjusted_score}%")
 apply_live_weather = st.sidebar.checkbox(
     "Inject live weather penalty into odds",
@@ -1166,6 +1387,7 @@ else:
     )
 
 # =====================================================================
+# MATCHUP CONTEXT & FORECAST CALCULATION
 # WEEKLY SLATE & SPREAD EDGE BOARD
 # =====================================================================
 st.markdown("---")
@@ -1316,23 +1538,105 @@ else:
 # =====================================================================
 # ALGORITHMIC PERFORMANCE (OUT-OF-TIME BACKTESTED)
 # =====================================================================
-def get_pipeline_freshness_label(manifest_file="data_manifest.json", metrics_df=None):
-    """Resolve true pipeline freshness from data_manifest.json, falling back to model_metrics.csv date."""
-    if os.path.exists(manifest_file):
+matchup_ctx = {
+    "has_game": False,
+    "opp_name": opp_name,
+    "loc": loc,
+    "venue_name": venue_name,
+    "dest_surface": dest_surface,
+    "dest_roof": dest_roof,
+    "travel_distance_miles": travel_distance_miles,
+    "live_weather": live_weather,
+    "weather_affects_matchup": weather_affects_matchup,
+    "away_team_name": away_team_name,
+    "away_usual_surface": away_usual_surface,
+    "away_usual_roof": away_usual_roof,
+    "used_ml": False,
+    "win_prob": win_prob,
+    "spread_edge": None,
+}
+
+if has_matchup:
+    ml_file = "weekly_predictions.csv"
+    used_ml = False
+    raw_home_prob = 0.50
+    game_match = pd.DataFrame()
+
+    if os.path.exists(ml_file):
         try:
-            with open(manifest_file, "r", encoding="utf-8") as mf:
-                manifest = json.load(mf)
-            raw_ts = manifest.get("last_run_utc")
-            if raw_ts:
-                parsed_ts = datetime.datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
-                formatted_ts = parsed_ts.astimezone(datetime.timezone.utc).strftime("%b %d, %Y %H:%M UTC")
-                latest_week = manifest.get("latest_completed_week")
-                if latest_week is not None and int(latest_week) > 0:
-                    return f"Last Pipeline Run: {formatted_ts} (Through Week {int(latest_week)})"
-                return f"Last Pipeline Run: {formatted_ts}"
+            ml_df = pd.read_csv(ml_file)
+            ml_df['home_team'] = ml_df['home_team'].replace(NFL_ABBR_MAP)
+            ml_df['away_team'] = ml_df['away_team'].replace(NFL_ABBR_MAP)
+            game_match = ml_df[(ml_df["week"] == selected_week) & (ml_df["home_team"] == home_abbr) & (ml_df["away_team"] == away_abbr)]
+            if not game_match.empty:
+                raw_home_prob = float(game_match.iloc[0]["home_win_prob"])
+                used_ml = True
         except Exception:
             pass
 
+    if not used_ml:
+        home_power = float(team_dict.get(home_abbr, {}).get("Rating", 1500))
+        away_power = float(team_dict.get(away_abbr, {}).get("Rating", 1500))
+        diff = (home_power + hfa_points) - away_power
+        raw_home_prob = 1.0 / (10.0 ** (-diff / 400.0) + 1.0)
+
+    raw_home_prob = max(0.01, min(0.99, raw_home_prob))
+    home_log_odds = math.log(raw_home_prob / (1.0 - raw_home_prob))
+
+    active_wea_val = live_weather['penalty'] if apply_live_weather else wea_val
+
+    dist_penalty = (min(actual_away_flight, 3000) / 500.0) * 0.08 * (1.0 + trv_val * 0.15) if actual_away_flight > 0 else 0.0
+    inj_shift = (inj_val * 0.08) if not is_home else -(inj_val * 0.08)
+    wea_shift = (active_wea_val * 0.03) if weather_affects_matchup else 0.0
+
+    net_home_advantage_shift = dist_penalty + inj_shift + wea_shift
+    adj_home_log_odds = home_log_odds + net_home_advantage_shift
+    adj_home_prob = round((1.0 / (1.0 + math.exp(-adj_home_log_odds))) * 100.0, 1)
+    adj_away_prob = round(100.0 - adj_home_prob, 1)
+
+    win_prob = adj_home_prob if is_home else adj_away_prob
+
+    spread_edge = None
+    if used_ml and not game_match.empty and 'model_margin' in game_match.columns:
+        m_row = game_match.iloc[0]
+        model_margin = m_row.get('model_margin', None)
+        match_sched = official_schedule[official_schedule['game_id'] == m_row['game_id']]
+        market_margin = None
+        if not match_sched.empty:
+            raw_spread = match_sched.iloc[0]['spread_line']
+            if pd.notna(raw_spread):
+                market_margin = float(raw_spread if m_row['home_team'] == selected_abbr else -raw_spread)
+
+        if pd.notna(model_margin):
+            team_model_margin = float(model_margin if is_home else -model_margin)
+            team_market_margin = market_margin if pd.notna(market_margin) else 0.0
+            team_edge = team_model_margin - team_market_margin
+            spread_edge = {
+                "market_margin": market_margin,
+                "team_market_spread": -team_market_margin,
+                "team_model_spread": -team_model_margin,
+                "team_edge": team_edge,
+                "edge_val": abs(team_edge),
+                "favored_team": st.session_state.selected_team if team_edge > 0 else opp_name,
+            }
+
+    matchup_ctx.update({
+        "has_game": True,
+        "opp_name": opp_name,
+        "loc": loc,
+        "venue_name": venue_name,
+        "dest_surface": dest_surface,
+        "dest_roof": dest_roof,
+        "travel_distance_miles": travel_distance_miles,
+        "live_weather": live_weather,
+        "weather_affects_matchup": weather_affects_matchup,
+        "away_team_name": away_team_name,
+        "away_usual_surface": away_usual_surface,
+        "away_usual_roof": away_usual_roof,
+        "used_ml": used_ml,
+        "win_prob": win_prob,
+        "spread_edge": spread_edge,
+    })
     if metrics_df is not None and not metrics_df.empty and "date" in metrics_df.columns:
         valid_dates = metrics_df["date"].dropna()
         if not valid_dates.empty:
@@ -1440,8 +1744,11 @@ if not m_df.empty and 'date' in m_df.columns and len(m_df) > 1:
         )
 
 # =====================================================================
-# INTERACTIVE CARTO MAP (CLICK-TO-SELECT, HIGHLIGHTS & TRAVEL ARC)
+# TOP-LEVEL TABBED NAVIGATION
 # =====================================================================
+tab_labels = ["Matchup Map", "Model Performance"]
+if HAS_YAHOO_OAUTH:
+    tab_labels.append("Fantasy Manager")
 st.markdown("---")
 map_hdr_col, map_legend_col = st.columns([2, 3])
 with map_hdr_col:
@@ -1487,23 +1794,10 @@ def build_travel_arc_points(lat1, lon1, lat2, lon2, num_points=25):
         points.append((round(lat, 5), round(lon, 5)))
     return points
 
-def resolve_clicked_team(map_state, teams_df):
-    """Resolves a Folium map click payload to a valid NFL team name, or None."""
-    if not isinstance(map_state, dict):
-        return None
-    valid_names = set(teams_df["team"].tolist())
-    tooltip = map_state.get("last_object_clicked_tooltip")
-    if isinstance(tooltip, str) and tooltip in valid_names:
-        return tooltip
-    clicked = map_state.get("last_object_clicked")
-    if isinstance(clicked, dict):
-        c_lat = clicked.get("lat")
-        c_lng = clicked.get("lng")
-        if c_lat is not None and c_lng is not None:
-            for _, r in teams_df.iterrows():
-                if abs(float(r["lat"]) - float(c_lat)) < 0.01 and abs(float(r["lon"]) - float(c_lng)) < 0.01:
-                    return r["team"]
-    return None
+top_tabs = st.tabs(tab_labels)
+tab_map = top_tabs[0]
+tab_perf = top_tabs[1]
+tab_fantasy = top_tabs[2] if HAS_YAHOO_OAUTH else None
 
 def build_nfl_map(
     team_markers_tuple,
@@ -1659,62 +1953,127 @@ def build_nfl_map(
 
     return add_map_a11y_attributes(m, title=DEFAULT_MAP_ACCESSIBLE_TITLE)
 
-marker_signature = tuple(
-    (
-        row["team"],
-        float(row["lat"]),
-        float(row["lon"]),
-        row["logo_url"],
-        safe_int(row.get("Off", 16), 16),
-        safe_int(row.get("Def", 16), 16),
-        f"{safe_int(row.get('TO', 0), 0):+d}",
-        "N/A" if pd.isna(row.get("SOS")) else str(row.get("SOS")),
-        round(float(row["BasePlayoff"]), 1) if pd.notna(row.get("BasePlayoff")) else 50.0,
-        round(float(row["adjusted_playoff"]), 1) if pd.notna(row.get("adjusted_playoff")) else 50.0,
-        str(row.get("stadium", "")),
+# =====================================================================
+# TAB 1: MATCHUP MAP (HERO MAP + WIDE-COLUMN MATCHUP BREAKDOWN)
+# =====================================================================
+with tab_map:
+    map_hdr_col, map_legend_col = st.columns([2, 3])
+    with map_hdr_col:
+        st.subheader("Interactive NFL Landscape")
+    with map_legend_col:
+        legend_parts = [
+            "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;'>"
+            "<span style='width:10px;height:10px;border-radius:50%;background:#bb0027;display:inline-block;'></span>"
+            "Selected Franchise</span>",
+            "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;'>"
+            "<span style='width:10px;height:10px;border-radius:50%;background:#0f294a;display:inline-block;'></span>"
+            "Opponent / Venue</span>",
+        ]
+        if has_matchup and travel_distance_miles > 0:
+            legend_parts.append(
+                f"<span style='display:inline-flex;align-items:center;gap:6px;'>"
+                f"<span style='width:18px;border-top:2px dashed #0f294a;display:inline-block;'></span>"
+                f"Week {selected_week} Travel Arc ({travel_distance_miles:,.0f} mi)</span>"
+            )
+        st.markdown(
+            f"<div style='display:flex;justify-content:flex-end;align-items:center;padding-top:10px;font-size:13px;color:#44474e;'>"
+            f"{''.join(legend_parts)}</div>",
+            unsafe_allow_html=True,
+        )
+
+    marker_signature = tuple(
+        (
+            row["team"],
+            float(row["lat"]),
+            float(row["lon"]),
+            row["logo_url"],
+            safe_int(row.get("Off", 16), 16),
+            safe_int(row.get("Def", 16), 16),
+            f"{safe_int(row.get('TO', 0), 0):+d}",
+            "N/A" if pd.isna(row.get("SOS")) else str(row.get("SOS")),
+            round(float(row["BasePlayoff"]), 1) if pd.notna(row.get("BasePlayoff")) else 50.0,
+            round(float(row["adjusted_playoff"]), 1) if pd.notna(row.get("adjusted_playoff")) else 50.0,
+            str(row.get("stadium", "")),
+        )
+        for _, row in df_teams.iterrows()
     )
-    for _, row in df_teams.iterrows()
-)
 
-m = build_nfl_map(
-    marker_signature,
-    active_team=st.session_state.selected_team,
-    opponent_team=opp_name if has_matchup else None,
-    matchup_loc=loc,
-    is_intl=is_international,
-    dest_lat=target_lat_weather if has_matchup else None,
-    dest_lon=target_lon_weather if has_matchup else None,
-    dest_venue=venue_name if has_matchup else None,
-    travel_miles=travel_distance_miles if has_matchup else 0.0,
-    week_num=selected_week,
-)
+    m = build_nfl_map(
+        marker_signature,
+        active_team=st.session_state.selected_team,
+        opponent_team=opp_name if has_matchup else None,
+        matchup_loc=loc,
+        is_intl=is_international,
+        dest_lat=target_lat_weather if has_matchup else None,
+        dest_lon=target_lon_weather if has_matchup else None,
+        dest_venue=venue_name if has_matchup else None,
+        travel_miles=travel_distance_miles if has_matchup else 0.0,
+        week_num=selected_week,
+    )
 
-folium_kwargs = {
-    "height": 500,
-    "key": "fully_loaded_map",
-    "returned_objects": ["last_object_clicked_tooltip", "last_object_clicked"],
-}
-if "use_container_width" in inspect.signature(st_folium).parameters:
-    folium_kwargs["use_container_width"] = True
-else:
-    folium_kwargs["width"] = 700
+    folium_kwargs = {
+        "height": 420,
+        "key": "fully_loaded_map",
+        "returned_objects": ["last_object_clicked_tooltip", "last_object_clicked"],
+    }
+    if "use_container_width" in inspect.signature(st_folium).parameters:
+        folium_kwargs["use_container_width"] = True
+    else:
+        folium_kwargs["width"] = 700
 
-map_data = render_accessible_map(m, folium_kwargs, title=DEFAULT_MAP_ACCESSIBLE_TITLE)
+    map_data = render_accessible_map(m, folium_kwargs, title=DEFAULT_MAP_ACCESSIBLE_TITLE)
 
-if isinstance(map_data, dict):
-    clicked_tooltip = map_data.get("last_object_clicked_tooltip")
-    clicked_obj = map_data.get("last_object_clicked")
-    clicked_lat = round(float(clicked_obj["lat"]), 5) if isinstance(clicked_obj, dict) and clicked_obj.get("lat") is not None else None
-    clicked_lng = round(float(clicked_obj["lng"]), 5) if isinstance(clicked_obj, dict) and clicked_obj.get("lng") is not None else None
-    click_signature = (clicked_tooltip, clicked_lat, clicked_lng)
+    if isinstance(map_data, dict):
+        clicked_tooltip = map_data.get("last_object_clicked_tooltip")
+        clicked_obj = map_data.get("last_object_clicked")
+        clicked_lat = round(float(clicked_obj["lat"]), 5) if isinstance(clicked_obj, dict) and clicked_obj.get("lat") is not None else None
+        clicked_lng = round(float(clicked_obj["lng"]), 5) if isinstance(clicked_obj, dict) and clicked_obj.get("lng") is not None else None
+        click_signature = (clicked_tooltip, clicked_lat, clicked_lng)
 
-    if click_signature != (None, None, None) and click_signature != st.session_state.get("last_map_click_signature"):
-        st.session_state["last_map_click_signature"] = click_signature
-        clicked_team = resolve_clicked_team(map_data, df_teams)
-        if clicked_team and clicked_team != st.session_state.selected_team:
-            st.session_state.selected_team = clicked_team
-            st.rerun()
+        if click_signature != (None, None, None) and click_signature != st.session_state.get("last_map_click_signature"):
+            st.session_state["last_map_click_signature"] = click_signature
+            clicked_team = resolve_clicked_team(map_data, df_teams)
+            if clicked_team and clicked_team != st.session_state.selected_team:
+                st.session_state.selected_team = clicked_team
+                st.rerun()
 
+    # Row 1: Schedule, Travel & Weather | Market Discrepancy & Spread Edge
+    col_sched, col_edge = st.columns(2)
+
+    with col_sched:
+        with st.container(border=True):
+            sched_h1, sched_h2 = st.columns([3, 1])
+            sched_h1.markdown("### 🏈 Schedule, Travel & Weather")
+            sched_h2.caption(f"Week {selected_week}")
+
+            if matchup_ctx["has_game"]:
+                sc1, sc2 = st.columns(2)
+                sc1.markdown(f"**Opponent**  \n{matchup_ctx['opp_name']} ({matchup_ctx['loc']})")
+                sc2.markdown(f"**Venue**  \n{matchup_ctx['venue_name']}")
+
+                sc3, sc4 = st.columns(2)
+                sc3.markdown(f"**Field Surface**  \n{matchup_ctx['dest_surface']}")
+                travel_display = (
+                    f"{matchup_ctx['travel_distance_miles']:,.1f} miles"
+                    if matchup_ctx["travel_distance_miles"] > 0
+                    else "🏠 No Travel Required"
+                )
+                sc4.markdown(f"**Flight Distance**  \n{travel_display}")
+
+                lw = matchup_ctx["live_weather"]
+                st.markdown(f"**🌤️ Live Stadium Weather:** `{lw['temp']}°F | {lw['wind']} mph wind | {lw['condition']}`")
+
+                if matchup_ctx["away_usual_surface"] != matchup_ctx["dest_surface"] and "Unknown" not in [matchup_ctx["away_usual_surface"], matchup_ctx["dest_surface"]]:
+                    st.caption(f"⚠️ **Surface Change:** The {matchup_ctx['away_team_name']} normally play on {matchup_ctx['away_usual_surface']}, but this game is on {matchup_ctx['dest_surface']}.")
+                if matchup_ctx["weather_affects_matchup"]:
+                    st.caption(f"❄️ **Weather Exposure:** The {matchup_ctx['away_team_name']} are an indoor/dome team traveling outdoors.")
+                else:
+                    st.caption("ℹ️ **Weather Odds Scope:** Weather penalty has zero effect on matchup win odds unless an indoor/dome away team plays outdoors.")
+
+                if matchup_ctx["used_ml"]:
+                    st.caption("🤖 *Baseline odds: Machine Learning Pipeline*")
+                else:
+                    st.caption("🧮 *Baseline odds: Elo Zero-Sum Engine*")
 # =====================================================================
 # ZERO-SUM FANTASY COMMAND CENTER & MANAGERIAL AUDIT
 # =====================================================================
@@ -1766,31 +2125,150 @@ if sync_cooldown_remaining is not None:
         f"Live data was recently refreshed. Please wait {sync_cooldown_remaining}s before syncing again."
     )
 
-def clean_player_name(name):
-    if not isinstance(name, str):
-        return name
-    for suffix in [" Sr.", " Jr.", " III", " II"]:
-        name = name.replace(suffix, "")
-    return name.strip()
+                st.markdown("---")
+                st.metric(label="Adjusted Matchup Win Likelihood", value=f"{matchup_ctx['win_prob']}%")
+                st.progress(safe_progress_val(matchup_ctx["win_prob"]))
+            else:
+                st.warning("Official schedule feed could not be reached. Use the top sidebar Week selector to inspect Game Tracker and Fantasy projections.")
 
-def get_locked_nfl_teams(year, week):
-    """Pings ESPN live scoreboard to flag teams whose games have already started/finished."""
-    locked = set()
-    try:
-        data = fetch_espn_scoreboard(year, week)
-        for event in data.get('events', []):
-            state = event['status']['type']['state']
-            if state in ['in', 'post']:
-                for comp in event['competitions'][0]['competitors']:
-                    team_abbr = comp['team']['abbreviation'].upper()
-                    locked.add(team_abbr)
-                    if team_abbr == 'WSH': locked.add('WAS')
-                    elif team_abbr == 'LAR': locked.add('LA')
-                    elif team_abbr == 'LV': locked.add('OAK')
-    except Exception:
-        pass
-    return locked
+    with col_edge:
+        with st.container(border=True):
+            st.markdown("### 💰 Market Discrepancy & Spread Edge")
+            edge = matchup_ctx["spread_edge"]
+            if edge is not None:
+                market_margin = edge["market_margin"]
+                team_market_spread = edge["team_market_spread"]
+                team_model_spread = edge["team_model_spread"]
+                team_edge = edge["team_edge"]
+                edge_val = edge["edge_val"]
+                favored_team = edge["favored_team"]
 
+                def format_spread(val):
+                    return "PK" if round(val, 1) == 0.0 else f"{val:+.1f}"
+
+                c1, c2, c3 = st.columns([1, 1, 1.35])
+                c1.metric("Market Spread", format_spread(team_market_spread) if pd.notna(market_margin) else "N/A", help="Consensus Vegas spread.")
+                c2.metric("Model Spread", format_spread(team_model_spread), help="Where the model thinks the spread should be.")
+                c3.metric("Hidden Value", f"{edge_val:.1f} pts" if pd.notna(market_margin) else "N/A", delta=f"{team_edge:+.1f} for {selected_abbr}" if pd.notna(market_margin) else None)
+
+                st.markdown("**Spread Comparison Indicator**")
+                comp_df = pd.DataFrame({"Points": [team_market_spread, team_model_spread]}, index=["Vegas Spread", "Model Spread"])
+                spread_summary = (
+                    f"Spread comparison for {st.session_state.selected_team}: "
+                    f"Vegas Spread is {format_spread(team_market_spread)} points and "
+                    f"Model Spread is {format_spread(team_model_spread)} points."
+                )
+                render_accessible_chart(
+                    "bar",
+                    comp_df,
+                    title=f"{st.session_state.selected_team} Spread Comparison",
+                    summary=spread_summary,
+                    index_label="Spread Source",
+                    max_decimals=1,
+                    height=180,
+                    color="#1f77b4",
+                )
+
+                st.markdown("---")
+                if pd.notna(market_margin):
+                    if round(edge_val, 1) == 0.0:
+                        st.caption("⚖️ **Perfect Agreement:** The model and the sportsbooks project the exact same margin.")
+                    else:
+                        logic_text = ""
+                        if team_edge > 0:
+                            if team_market_spread > 0 and team_model_spread <= 0:
+                                logic_text = f"Vegas expects the {st.session_state.selected_team} to be underdogs (+{team_market_spread:.1f}), but the model expects an outright **UPSET victory** (winning by {abs(team_model_spread):.1f})."
+                            elif team_market_spread > 0 and team_model_spread > 0:
+                                logic_text = f"Vegas expects the {st.session_state.selected_team} to lose by {team_market_spread:.1f}, but the model thinks it will be a much closer game (losing by only {team_model_spread:.1f})."
+                            elif team_market_spread <= 0 and team_model_spread < 0:
+                                logic_text = f"Vegas expects the {st.session_state.selected_team} to win by {abs(team_market_spread):.1f}, but the model expects them to win by an even larger blowout ({abs(team_model_spread):.1f})."
+                        else:
+                            if team_market_spread <= 0 and team_model_spread > 0:
+                                logic_text = f"Vegas expects the {st.session_state.selected_team} to be favorites (-{abs(team_market_spread):.1f}), but the model expects an outright **UPSET loss** (losing by {team_model_spread:.1f})."
+                            elif team_market_spread <= 0 and team_model_spread <= 0:
+                                logic_text = f"Vegas expects the {st.session_state.selected_team} to win by {abs(team_market_spread):.1f}, but the model thinks it will be a much closer game (winning by only {abs(team_model_spread):.1f})."
+                            elif team_market_spread > 0 and team_model_spread > 0:
+                                logic_text = f"Vegas expects the {st.session_state.selected_team} to lose by {team_market_spread:.1f}, but the model expects them to get beat even worse (losing by {team_model_spread:.1f})."
+                        icon = "🔥" if edge_val >= 2.0 else "💡"
+                        bold_alert = "**Actionable Edge:** " if edge_val >= 2.0 else "**How to read this:** "
+                        st.caption(f"{icon} {bold_alert}{logic_text} Therefore, the model identifies **{edge_val:.1f} points of betting value** on the **{favored_team}**.")
+            else:
+                st.info(f"Market spread discrepancy data is unavailable for {st.session_state.selected_team} in Week {selected_week}.")
+
+    # Row 2: Live Week Game Tracker | Stadium & Facility Profile
+    col_tracker, col_stadium = st.columns(2)
+
+    with col_tracker:
+        with st.container(border=True):
+            st.markdown(f"### 📡 Week {selected_week} Game Tracker")
+            live_data = get_live_game_data(selected_abbr, selected_week)
+            if live_data and live_data['status'] == 'in':
+                st.markdown(f"**{live_data['away_abbr']} @ {live_data['home_abbr']}**")
+                st.markdown(f"Live Score: `{live_data['away_score']} - {live_data['home_score']}`")
+                st.caption(f"Clock: {live_data['clock']}")
+                current_wp = live_data['wp'] if live_data['wp'] is not None else win_prob
+                st.metric(label="In-Game Live Win Probability", value=f"{current_wp}%")
+                st.progress(safe_progress_val(current_wp))
+                if live_data.get('possession'):
+                    st.caption(f"Last Play: {live_data['possession']}")
+            elif live_data and live_data['status'] == 'post':
+                st.markdown(f"**{live_data['away_abbr']} @ {live_data['home_abbr']}**")
+                st.markdown(f"Final Score: `{live_data['away_score']} - {live_data['home_score']}`")
+                st.success("Game Final.")
+            else:
+                st.info(f"⏳ **Upcoming Matchup:** vs. {opp_name}")
+                st.metric(label="Projected Pre-Game Win Likelihood", value=f"{win_prob}%")
+                st.progress(safe_progress_val(win_prob))
+
+    with col_stadium:
+        with st.container(border=True):
+            st.markdown(f"### 🏟️ {st.session_state.selected_team} Stadium Profile")
+            st_c1, st_c2 = st.columns(2)
+            st_c1.markdown(f"**Venue**  \n`{team_df_row.get('stadium', 'N/A')}`")
+            st_c2.markdown(f"**Field Surface**  \n`{team_df_row.get('surface', 'N/A')}`")
+            st_c3, st_c4 = st.columns(2)
+            st_c3.markdown(f"**Roof Type**  \n`{team_df_row.get('roof', 'N/A')}`")
+            st_c4.markdown(f"**Capacity**  \n`{safe_int(team_df_row.get('capacity', 0), 0):,} seats`")
+            st.link_button("🎟️ Get Tickets", team_df_row["ticket_link"])
+
+    # Row 3: Live Team Vitals & News
+    with st.container(border=True):
+        st.markdown(f"### 📰 {st.session_state.selected_team} Live Team Vitals & News")
+        news_dict = load_team_news(selected_abbr, CURRENT_YEAR)
+        col_inj, col_news = st.columns(2)
+        with col_inj:
+            st.markdown("**🏥 Injuries**")
+            with st.container(height=220):
+                for item in news_dict['injuries']:
+                    st.markdown(f"- {item}")
+        with col_news:
+            st.markdown("**📰 Headlines**")
+            with st.container(height=220):
+                for item in news_dict['news']:
+                    st.markdown(f"- {item}")
+
+# =====================================================================
+# TAB 2: MODEL PERFORMANCE (ALGORITHMIC PERFORMANCE + CALIBRATION AUDIT)
+# =====================================================================
+with tab_perf:
+    metrics_file = "model_metrics.csv"
+    acc, brier, ll = 65.4, 0.215, 0.612
+    m_df = pd.DataFrame()
+    if os.path.exists(metrics_file):
+        try:
+            m_df = pd.read_csv(metrics_file)
+            if not m_df.empty:
+                latest_m = m_df.iloc[-1]
+                acc = round(latest_m['accuracy'] * 100.0, 1)
+                brier = round(latest_m['brier_score'], 3)
+                ll = round(latest_m['log_loss'], 3)
+        except Exception:
+            pass
+
+    freshness_label = get_pipeline_freshness_label("data_manifest.json", m_df)
+
+    st.subheader("📊 Algorithmic Performance (Out-of-Time Backtested)")
+    st.caption(f"Pipeline Status: **{freshness_label}**")
 @st.cache_data(ttl=3600, show_spinner=False)
 def _load_nflverse_weekly_stats_status(year):
     """Loads public nflverse weekly player stats CSV with explicit timeout and structured status."""
@@ -1850,45 +2328,177 @@ def load_nflverse_player_catalog(year):
         return get_fallback_player_catalog(df_teams)
     return build_player_catalog_from_weekly(weekly_df, clean_player_name, df_teams=df_teams)
 
-def get_opponent_def_rank(team_abbr, week, sched_df, team_data_dict):
-    """Determines how elite the opposing defense is this specific week."""
-    try:
-        if sched_df.empty:
-            return 16.0
-        game = sched_df[((sched_df['home_team'] == team_abbr) | (sched_df['away_team'] == team_abbr)) & (sched_df['week'] == week)]
-        if game.empty:
-            return 16.0
-        row = game.iloc[0]
-        opp = row['away_team'] if row['home_team'] == team_abbr else row['home_team']
-        return float(team_data_dict.get(opp, {}).get("Def", 16))
-    except Exception:
-        return 16.0
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Historical Win/Loss Accuracy", f"{acc}%", help="Walk-forward accuracy on strictly unseen historical games.")
+    col2.metric("Brier Score", f"{brier}", help="Measures probabilistic accuracy (0.0 is perfect, 0.250 is coin flip).")
+    col3.metric("Log Loss", f"{ll}", help="Penalizes extreme misconfidence.")
 
-def get_algorithmic_projection(player, nfl_team, pos, status, ppg_dict, week, sched_df, team_data_dict):
-    cleaned_player = clean_player_name(player)
+    if not m_df.empty and 'date' in m_df.columns and len(m_df) > 1:
+        tab1, tab2 = st.tabs(["📉 Calibration Over Time (Log Loss & Brier)", "🎯 Accuracy Over Time"])
+        with tab1:
+            cal_df = m_df.set_index('date')[['log_loss', 'brier_score']].rename(
+                columns={'log_loss': 'Log Loss', 'brier_score': 'Brier Score'}
+            )
+            render_accessible_chart(
+                "line",
+                cal_df,
+                title="Calibration Over Time (Log Loss and Brier Score)",
+                index_label="Date",
+                max_decimals=3,
+            )
+        with tab2:
+            m_df['Accuracy %'] = m_df['accuracy'] * 100.0
+            acc_df = m_df.set_index('date')[['Accuracy %']]
+            render_accessible_chart(
+                "line",
+                acc_df,
+                title="Historical Win/Loss Accuracy Over Time (%)",
+                index_label="Date",
+                max_decimals=1,
+            )
 
-    if cleaned_player in ppg_dict:
-        val = ppg_dict[cleaned_player]
-    else:
-        pos_base = {"QB": 14.0, "RB": 7.0, "WR": 7.0, "TE": 5.0, "K": 7.0, "DEF": 6.0}
-        val = pos_base.get(pos, 6.0)
-        elites = [
-            "Joe Burrow", "Christian McCaffrey", "Breece Hall", "Derrick Henry",
-            "Amon-Ra St. Brown", "CeeDee Lamb", "Justin Jefferson", "Aaron Jones",
-            "DeVonta Smith", "Tee Higgins", "Trevor Lawrence", "Garrett Wilson"
-        ]
-        if cleaned_player in elites:
-            val += 7.0
+    st.markdown("---")
+    st.subheader("🎯 Model Calibration & Accuracy Audit")
 
-    opp_def_rank = get_opponent_def_rank(nfl_team.upper(), week, sched_df, team_data_dict)
-    matchup_shift = (opp_def_rank - 16) * 0.15
-    val += matchup_shift
+    ml_file = "weekly_predictions.csv"
 
-    if status in ["O", "IR", "D", "IR-R", "PUP", "SUSP"]:
-        val = 0.0
+    if os.path.exists(ml_file):
+        try:
+            audit_raw = pd.read_csv(ml_file)
+            audit_raw['home_team'] = audit_raw['home_team'].replace(NFL_ABBR_MAP)
+            audit_raw['away_team'] = audit_raw['away_team'].replace(NFL_ABBR_MAP)
+            audit_raw['week'] = pd.to_numeric(audit_raw['week'], errors='coerce')
 
-    return max(0.0, round(val, 1))
+            # Compute staleness from weekly_predictions.csv BEFORE live schedule backfill
+            max_completed_week = get_max_completed_week(audit_raw, CURRENT_YEAR)
+            curr_yr_preds = audit_raw[(audit_raw['season'] == CURRENT_YEAR) & (audit_raw['week'].notna())]
+            max_pred_week = int(curr_yr_preds['week'].max()) if not curr_yr_preds.empty else 0
 
+            # Backfill live completed results from nflverse schedule up through current week
+            if not official_schedule.empty and 'game_id' in official_schedule.columns and 'game_id' in audit_raw.columns:
+                live_results = official_schedule[['game_id', 'result']].rename(columns={'result': 'live_result'})
+                audit_raw = audit_raw.merge(live_results, on='game_id', how='left')
+                if 'result' in audit_raw.columns:
+                    audit_raw['result'] = audit_raw['result'].combine_first(audit_raw['live_result'])
+                else:
+                    audit_raw['result'] = audit_raw['live_result']
+                audit_raw.drop(columns=['live_result'], inplace=True)
+
+            # Alert if weekly_predictions.csv completed results lag DEFAULT_WEEK - 1
+            if max_completed_week < DEFAULT_WEEK - 1:
+                missing_start = max_completed_week + 1
+                missing_end = DEFAULT_WEEK - 1
+                missing_range = (
+                    f"Week {missing_start}"
+                    if missing_start == missing_end
+                    else f"Weeks {missing_start}–{missing_end}"
+                )
+                st.warning(
+                    f"⚠️ `weekly_predictions.csv` only contains completed game results through **Week {max_completed_week}** "
+                    f"(current NFL week: **Week {DEFAULT_WEEK}**; missing completed results for **{missing_range}**). "
+                    f"Run or update `update_model.py` in GitHub Actions to refresh the pipeline."
+                )
+            elif max_pred_week < DEFAULT_WEEK:
+                st.warning(
+                    f"⚠️ `weekly_predictions.csv` only contains model predictions through **Week {max_pred_week}** "
+                    f"(current NFL week: **Week {DEFAULT_WEEK}**). Run or update `update_model.py` in GitHub Actions "
+                    f"to generate Weeks {max_pred_week + 1}–{DEFAULT_WEEK}."
+                )
+
+            tab_team, tab_league, tab_brain = st.tabs([
+                f"🔎 {st.session_state.selected_team} Audit",
+                "🌎 League-Wide Macro Audit",
+                "🧠 Inside the Algorithm (Live Weights)"
+            ])
+
+            # --- TAB 1: TEAM SPECIFIC AUDIT ---
+            with tab_team:
+                t_games = audit_raw[
+                    ((audit_raw['home_team'] == selected_abbr) | (audit_raw['away_team'] == selected_abbr)) &
+                    (audit_raw['result'].notna()) &
+                    (audit_raw['week'].notna()) &
+                    (audit_raw['season'] == CURRENT_YEAR)
+                ].sort_values('week')
+
+                if not t_games.empty:
+                    audit_records = []
+                    model_errors = []
+                    directional_wins = []
+
+                    for _, r in t_games.iterrows():
+                        is_h = r['home_team'] == selected_abbr
+                        actual_margin = float(r['result'] if is_h else -r['result'])
+                        model_proj = float(r['model_margin'] if is_h else -r['model_margin'])
+
+                        m_err = abs(actual_margin - model_proj)
+                        model_errors.append(m_err)
+
+                        if (actual_margin > 0 and model_proj > 0) or (actual_margin < 0 and model_proj < 0) or (actual_margin == 0 and round(model_proj) == 0):
+                            directional_wins.append(1)
+                        else:
+                            directional_wins.append(0)
+
+                        vegas_proj = None
+                        if not official_schedule.empty and 'game_id' in official_schedule.columns and 'game_id' in r:
+                            match_sched = official_schedule[official_schedule['game_id'] == r['game_id']]
+                            if not match_sched.empty and 'spread_line' in match_sched.columns:
+                                raw_spread = match_sched.iloc[0]['spread_line']
+                                if pd.notna(raw_spread):
+                                    vegas_proj = float(raw_spread if is_h else -raw_spread)
+
+                        audit_records.append({
+                            "Week": f"Wk {int(r['week']):02d}",
+                            "Model Expectation": round(model_proj, 1),
+                            "Actual Outcome": round(actual_margin, 1),
+                            "Vegas Line (Reference)": round(vegas_proj, 1) if vegas_proj is not None else "N/A"
+                        })
+
+                    audit_df = pd.DataFrame(audit_records).set_index("Week")
+                    mean_model_err = sum(model_errors) / len(model_errors) if model_errors else 0
+                    win_rate = (sum(directional_wins) / len(directional_wins)) * 100 if directional_wins else 0
+
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Games Audited", f"{len(model_errors)} Game(s)")
+                    c2.metric("Mean Point Error", f"±{mean_model_err:.1f} pts", help="Average difference between your model's projected margin and actual reality.")
+                    c3.metric("Straight-Up Win/Loss Accuracy", f"{win_rate:.0f}%", help="Percentage of games where the model picked the correct outright winner.")
+
+                    st.markdown("**Model Expectation vs. Actual Reality**")
+                    render_accessible_chart(
+                        "bar",
+                        audit_df[["Model Expectation", "Actual Outcome"]],
+                        title=f"{st.session_state.selected_team}: Model Expectation vs. Actual Outcome",
+                        summary=(
+                            f"{st.session_state.selected_team} across {len(model_errors)} completed game(s): "
+                            f"mean point error ±{mean_model_err:.1f} pts, straight-up win/loss accuracy {win_rate:.0f}%."
+                        ),
+                        index_label="Week",
+                        caption=build_audit_chart_caption(),
+                        max_decimals=1,
+                        color=get_audit_bar_palette(),
+                        stack=False,
+                    )
+                    st.markdown("**Raw Margin Ledger**")
+                    st.dataframe(audit_df, use_container_width=True)
+                else:
+                    st.info(f"Model audit data for the {st.session_state.selected_team} will populate here once completed game results are processed by the pipeline.")
+
+            # --- TAB 2: LEAGUE-WIDE MACRO AUDIT ---
+            with tab_league:
+                macro_games = audit_raw[
+                    (audit_raw['result'].notna()) &
+                    (audit_raw['week'].notna()) &
+                    (audit_raw['season'] == CURRENT_YEAR)
+                ].copy()
+                if not macro_games.empty:
+                    macro_games['abs_err'] = abs(macro_games['result'] - macro_games['model_margin'])
+                    def check_win(row):
+                        if (row['result'] > 0 and row['model_margin'] > 0) or (row['result'] < 0 and row['model_margin'] < 0) or (row['result'] == 0 and round(row['model_margin']) == 0):
+                            return 1
+                        return 0
+                    macro_games['correct'] = macro_games.apply(check_win, axis=1)
+
+                    overall_mae = macro_games['abs_err'].mean()
+                    overall_win = macro_games['correct'].mean() * 100.0
 yahoo_creds_present = has_yahoo_credentials()
 auth_config = get_fantasy_auth_config()
 yahoo_auth_configured = bool(auth_config["passcode"] or auth_config["allowed_emails"])
@@ -1923,206 +2533,303 @@ if "manual_roster_entries" not in st.session_state:
         player_catalog=player_catalog,
     )
 
-def _set_fantasy_mode(target_mode):
-    st.session_state.fantasy_roster_mode = target_mode
-    st.session_state.fantasy_mode_switcher = target_mode
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("League Games Audited", f"{len(macro_games)} Game(s)")
+                    c2.metric("League-Wide Mean Error", f"±{overall_mae:.1f} pts")
+                    c3.metric("League-Wide Win/Loss Accuracy", f"{overall_win:.1f}%")
 
-def _format_mode_label(mode_key):
-    if mode_key == "demo":
-        return "Demo Roster"
-    if mode_key == "manual":
-        return "Manual Roster Builder"
-    if not fantasy_authorized:
-        return "Live Yahoo Sync · Locked"
-    return "Live Yahoo Sync" if not live_roster_df.empty else "Live Yahoo Sync · Setup"
+                    st.markdown("---")
+                    colA, colB = st.columns(2)
+                    macro_games['Matchup'] = macro_games['away_team'] + " @ " + macro_games['home_team'] + " (Wk " + macro_games['week'].astype(int).astype(str) + ")"
 
-if hasattr(st, "segmented_control"):
-    if "fantasy_mode_switcher" not in st.session_state:
-        st.session_state.fantasy_mode_switcher = st.session_state.fantasy_roster_mode
-    picked_mode = st.segmented_control(
-        "Roster Source Mode",
-        options=["demo", "manual", "yahoo"],
-        format_func=_format_mode_label,
-        label_visibility="collapsed",
-        key="fantasy_mode_switcher",
-    )
-    if picked_mode is not None:
-        st.session_state.fantasy_roster_mode = picked_mode
-else:
-    st.session_state.fantasy_roster_mode = st.radio(
-        "Roster Source Mode",
-        options=["demo", "manual", "yahoo"],
-        index=["demo", "manual", "yahoo"].index(st.session_state.fantasy_roster_mode),
-        format_func=_format_mode_label,
-        horizontal=True,
-        label_visibility="collapsed",
-    )
+                    with colA:
+                        st.success("**🎯 Top 3 Best Predictions (Closest Hits)**")
+                        best = macro_games.nsmallest(3, 'abs_err')
+                        for _, row in best.iterrows():
+                            st.markdown(f"- **{row['Matchup']}**: Off by just **{row['abs_err']:.1f} pts**")
+                    with colB:
+                        st.error("**⚠️ Top 3 Worst Whiffs (Biggest Misses)**")
+                        worst = macro_games.nlargest(3, 'abs_err')
+                        for _, row in worst.iterrows():
+                            st.markdown(f"- **{row['Matchup']}**: Off by **{row['abs_err']:.1f} pts**")
+                else:
+                    st.info("League-wide metrics will populate here once completed game results are processed.")
 
-active_mode = st.session_state.fantasy_roster_mode
+            # --- TAB 3: INSIDE THE ALGORITHM (LIVE BRAIN WEIGHTS) ---
+            with tab_brain:
+                st.markdown("**What is the Machine Learning model currently prioritizing?**")
+                st.caption("Every week, the algorithm retrains itself on the newest data. This chart extracts the actual mathematical weights (coefficients) from the AI's Ridge regression brain. As the season progresses, you will literally watch it dynamically shift priority between these variables based on what is actually winning football games.")
 
-active_roster_df = pd.DataFrame()
-active_league_metadata = {}
-selected_league = None
-
-if active_mode == "demo":
-    active_roster_df, active_league_metadata = build_demo_roster(
-        ppg_dict=real_ppg_data,
-        player_catalog=player_catalog,
-    )
-    selected_league = DEMO_LEAGUE_NAME
-    col_demo_info, col_demo_cta = st.columns([3.5, 1])
-    with col_demo_info:
-        st.caption(
-            "Instant zero-auth preview powered by live public **nflverse** PPR PPG baselines and matchup defensive rankings."
-        )
-    with col_demo_cta:
-        st.button(
-            "Customize in Manual Builder",
-            use_container_width=True,
-            on_click=_set_fantasy_mode,
-            args=("manual",),
-        )
-
-elif active_mode == "manual":
-    catalog_labels = [
-        f"{p['Player']} - {p['Real_Pos']}, {p['NFL_Team']}" for p in player_catalog
-    ]
-    catalog_by_label = dict(zip(catalog_labels, player_catalog))
-
-    with st.container(border=True):
-        st.markdown("**Add Player to Roster**")
-        c_player, c_slot, c_health, c_add, c_reset = st.columns([2.6, 0.9, 1.0, 1.0, 1.2], vertical_alignment="bottom")
-        with c_player:
-            chosen_label = st.selectbox(
-                "Player",
-                options=catalog_labels,
-                key="manual_player_select",
-            )
-        with c_slot:
-            chosen_slot = st.selectbox(
-                "Slot",
-                options=VALID_SLOTS,
-                index=VALID_SLOTS.index("BN"),
-                key="manual_slot_select",
-            )
-        with c_health:
-            chosen_health = st.selectbox(
-                "Health Status",
-                options=VALID_HEALTH_STATUSES,
-                index=0,
-                key="manual_health_select",
-            )
-        with c_add:
-            if st.button("Add Player", type="primary", use_container_width=True):
-                selected_p = catalog_by_label[chosen_label]
-                st.session_state.manual_roster_entries = add_manual_player(
-                    st.session_state.manual_roster_entries,
-                    player=selected_p["Player"],
-                    nfl_team=selected_p["NFL_Team"],
-                    real_pos=selected_p["Real_Pos"],
-                    fantasy_slot=chosen_slot,
-                    health_status=chosen_health,
-                )
-                st.rerun()
-        with c_reset:
-            if st.button("Reset to Demo Roster", use_container_width=True):
-                st.session_state.manual_roster_entries = get_demo_roster_entries(
-                    ppg_dict=real_ppg_data,
-                    player_catalog=player_catalog,
-                )
-                st.rerun()
-
-        if st.session_state.manual_roster_entries:
-            rostered_names = [
-                f"{e['Player']} ({e['Fantasy_Slot']} · {e['Health_Status']})"
-                for e in st.session_state.manual_roster_entries
-            ]
-            name_map = dict(
-                zip(
-                    rostered_names,
-                    [e["Player"] for e in st.session_state.manual_roster_entries],
-                )
-            )
-            c_rm_sel, c_rm_btn, c_clear_btn = st.columns([3.5, 1.1, 1.1], vertical_alignment="bottom")
-            with c_rm_sel:
-                remove_label = st.selectbox(
-                    "Remove Player from Roster",
-                    options=rostered_names,
-                    key="manual_remove_select",
-                )
-            with c_rm_btn:
-                if st.button("Remove Player", use_container_width=True):
-                    st.session_state.manual_roster_entries = remove_manual_player(
-                        st.session_state.manual_roster_entries,
-                        name_map[remove_label],
+                if os.path.exists("feature_weights.csv"):
+                    weights_df = pd.read_csv("feature_weights.csv").set_index("Feature")
+                    top_feature = weights_df.iloc[:, 0].idxmax() if not weights_df.empty else "N/A"
+                    top_weight = weights_df.iloc[:, 0].max() if not weights_df.empty else 0.0
+                    render_accessible_chart(
+                        "bar",
+                        weights_df,
+                        title="Ridge Regression Feature Weights",
+                        summary=(
+                            f"Ridge regression importance across {len(weights_df)} features; "
+                            f"highest weight is {top_feature} ({top_weight:.2f})."
+                        ),
+                        index_label="Feature",
+                        max_decimals=3,
+                        color="#9467bd",
                     )
-                    st.rerun()
-            with c_clear_btn:
-                if st.button("Clear Roster", use_container_width=True):
-                    st.session_state.manual_roster_entries = []
-                    st.rerun()
+                else:
+                    st.info("Live feature weights will be extracted and displayed after your next automated pipeline run.")
 
-    active_roster_df, active_league_metadata = build_manual_roster_df(
-        st.session_state.manual_roster_entries,
-        player_catalog=player_catalog,
-    )
-    selected_league = MANUAL_LEAGUE_NAME
+        except Exception as e:
+            st.warning(f"Model Audit rendering error: {e}")
+    else:
+        st.info("`weekly_predictions.csv` was not found in the repository root. Run your GitHub Actions workflow to populate model predictions and audit metrics.")
 
-elif active_mode == "yahoo":
-    if render_fantasy_auth_gate():
-        if not fantasy_authorized:
-            fantasy_authorized = True
+# =====================================================================
+# TAB 3 (GATED): ZERO-SUM FANTASY COMMAND CENTER & MANAGERIAL AUDIT
+# =====================================================================
+if HAS_YAHOO_OAUTH and tab_fantasy is not None:
+    with tab_fantasy:
+        col_head, col_sync = st.columns([3.5, 1])
+        with col_head:
+            st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
+        with col_sync:
+            st.write("")
+            if st.button("🔄 Force Real-Time Sync", use_container_width=True):
+                load_live_rosters_and_meta.clear()
+                _load_nflverse_weekly_stats.clear()
+                load_real_ppg_baselines.clear()
+                load_nflverse_player_catalog.clear()
+                fetch_espn_scoreboard.clear()
+                st.rerun()
+
+        real_ppg_data = load_real_ppg_baselines(CURRENT_YEAR)
+        player_catalog = load_nflverse_player_catalog(CURRENT_YEAR)
+        yahoo_creds_present = has_yahoo_credentials()
+        auth_config = get_fantasy_auth_config()
+        yahoo_auth_configured = bool(auth_config["passcode"] or auth_config["allowed_emails"])
+        fantasy_authorized = is_fantasy_authorized()
+
+        if fantasy_authorized:
             live_roster_df, live_league_metadata = load_live_rosters_and_meta()
-
-        if not live_roster_df.empty:
-            active_roster_df = live_roster_df
-            active_league_metadata = live_league_metadata
-            available_leagues = active_roster_df["League"].unique().tolist()
-            col_sel, col_lock = st.columns([2.2, 1])
-            with col_sel:
-                selected_league = st.selectbox("Select Active Fantasy League:", available_leagues)
-            with col_lock:
-                if st.session_state.get("fantasy_authenticated", False):
-                    st.write("")
-                    if st.button("🔒 Lock Private League View", use_container_width=True):
-                        st.session_state["fantasy_authenticated"] = False
-                        st.rerun()
         else:
-            if yahoo_creds_present:
-                st.warning(
-                    "Yahoo credentials were detected, but no active NFL fantasy leagues were returned. "
-                    "Verify your OAuth token is valid or check `YAHOO_ALLOWED_LEAGUE_IDS`."
-                )
-            else:
-                st.info(
-                    "Live Yahoo Sync requires Yahoo OAuth2 credentials in Streamlit Secrets. "
-                    "You can explore the full lineup audit right now using Demo Roster or Manual Roster Builder."
-                )
-            if st.session_state.get("fantasy_authenticated", False):
-                if st.button("🔒 Lock Private League View"):
-                    st.session_state["fantasy_authenticated"] = False
-                    st.rerun()
+            live_roster_df, live_league_metadata = pd.DataFrame(), {}
 
-            c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
-            with c_sw_demo:
-                st.button(
-                    "Switch to Demo Roster",
-                    type="primary",
-                    use_container_width=True,
-                    on_click=_set_fantasy_mode,
-                    args=("demo",),
+        # Initialize fantasy mode & manual roster in session_state
+        if fantasy_authorized and not live_roster_df.empty:
+            default_fantasy_mode = "yahoo"
+        elif yahoo_creds_present or yahoo_auth_configured:
+            default_fantasy_mode = "yahoo"
+        else:
+            default_fantasy_mode = "demo"
+
+        if "fantasy_roster_mode" not in st.session_state:
+            st.session_state.fantasy_roster_mode = default_fantasy_mode
+        if "manual_roster_entries" not in st.session_state:
+            st.session_state.manual_roster_entries = get_demo_roster_entries(
+                ppg_dict=real_ppg_data,
+                player_catalog=player_catalog,
+            )
+
+        def _set_fantasy_mode(target_mode):
+            st.session_state.fantasy_roster_mode = target_mode
+            st.session_state.fantasy_mode_switcher = target_mode
+
+        def _format_mode_label(mode_key):
+            if mode_key == "demo":
+                return "Demo Roster"
+            if mode_key == "manual":
+                return "Manual Roster Builder"
+            if not fantasy_authorized:
+                return "Live Yahoo Sync · Locked"
+            return "Live Yahoo Sync" if not live_roster_df.empty else "Live Yahoo Sync · Setup"
+
+        if hasattr(st, "segmented_control"):
+            if "fantasy_mode_switcher" not in st.session_state:
+                st.session_state.fantasy_mode_switcher = st.session_state.fantasy_roster_mode
+            picked_mode = st.segmented_control(
+                "Roster Source Mode",
+                options=["demo", "manual", "yahoo"],
+                format_func=_format_mode_label,
+                label_visibility="collapsed",
+                key="fantasy_mode_switcher",
+            )
+            if picked_mode is not None:
+                st.session_state.fantasy_roster_mode = picked_mode
+        else:
+            st.session_state.fantasy_roster_mode = st.radio(
+                "Roster Source Mode",
+                options=["demo", "manual", "yahoo"],
+                index=["demo", "manual", "yahoo"].index(st.session_state.fantasy_roster_mode),
+                format_func=_format_mode_label,
+                horizontal=True,
+                label_visibility="collapsed",
+            )
+
+        active_mode = st.session_state.fantasy_roster_mode
+
+        active_roster_df = pd.DataFrame()
+        active_league_metadata = {}
+        selected_league = None
+
+        if active_mode == "demo":
+            active_roster_df, active_league_metadata = build_demo_roster(
+                ppg_dict=real_ppg_data,
+                player_catalog=player_catalog,
+            )
+            selected_league = DEMO_LEAGUE_NAME
+            col_demo_info, col_demo_cta = st.columns([3.5, 1])
+            with col_demo_info:
+                st.caption(
+                    "Instant zero-auth preview powered by live public **nflverse** PPR PPG baselines and matchup defensive rankings."
                 )
-            with c_sw_manual:
+            with col_demo_cta:
                 st.button(
-                    "Open Manual Roster Builder",
+                    "Customize in Manual Builder",
                     use_container_width=True,
                     on_click=_set_fantasy_mode,
                     args=("manual",),
                 )
 
-            with st.expander("Yahoo Fantasy OAuth Setup Guide", expanded=False):
-                st.markdown(
-                    """
+        elif active_mode == "manual":
+            catalog_labels = [
+                f"{p['Player']} - {p['Real_Pos']}, {p['NFL_Team']}" for p in player_catalog
+            ]
+            catalog_by_label = dict(zip(catalog_labels, player_catalog))
+
+            with st.container(border=True):
+                st.markdown("**Add Player to Roster**")
+                c_player, c_slot, c_health, c_add, c_reset = st.columns([2.6, 0.9, 1.0, 1.0, 1.2], vertical_alignment="bottom")
+                with c_player:
+                    chosen_label = st.selectbox(
+                        "Player",
+                        options=catalog_labels,
+                        key="manual_player_select",
+                    )
+                with c_slot:
+                    chosen_slot = st.selectbox(
+                        "Slot",
+                        options=VALID_SLOTS,
+                        index=VALID_SLOTS.index("BN"),
+                        key="manual_slot_select",
+                    )
+                with c_health:
+                    chosen_health = st.selectbox(
+                        "Health Status",
+                        options=VALID_HEALTH_STATUSES,
+                        index=0,
+                        key="manual_health_select",
+                    )
+                with c_add:
+                    if st.button("Add Player", type="primary", use_container_width=True):
+                        selected_p = catalog_by_label[chosen_label]
+                        st.session_state.manual_roster_entries = add_manual_player(
+                            st.session_state.manual_roster_entries,
+                            player=selected_p["Player"],
+                            nfl_team=selected_p["NFL_Team"],
+                            real_pos=selected_p["Real_Pos"],
+                            fantasy_slot=chosen_slot,
+                            health_status=chosen_health,
+                        )
+                        st.rerun()
+                with c_reset:
+                    if st.button("Reset to Demo Roster", use_container_width=True):
+                        st.session_state.manual_roster_entries = get_demo_roster_entries(
+                            ppg_dict=real_ppg_data,
+                            player_catalog=player_catalog,
+                        )
+                        st.rerun()
+
+                if st.session_state.manual_roster_entries:
+                    rostered_names = [
+                        f"{e['Player']} ({e['Fantasy_Slot']} · {e['Health_Status']})"
+                        for e in st.session_state.manual_roster_entries
+                    ]
+                    name_map = dict(
+                        zip(
+                            rostered_names,
+                            [e["Player"] for e in st.session_state.manual_roster_entries],
+                        )
+                    )
+                    c_rm_sel, c_rm_btn, c_clear_btn = st.columns([3.5, 1.1, 1.1], vertical_alignment="bottom")
+                    with c_rm_sel:
+                        remove_label = st.selectbox(
+                            "Remove Player from Roster",
+                            options=rostered_names,
+                            key="manual_remove_select",
+                        )
+                    with c_rm_btn:
+                        if st.button("Remove Player", use_container_width=True):
+                            st.session_state.manual_roster_entries = remove_manual_player(
+                                st.session_state.manual_roster_entries,
+                                name_map[remove_label],
+                            )
+                            st.rerun()
+                    with c_clear_btn:
+                        if st.button("Clear Roster", use_container_width=True):
+                            st.session_state.manual_roster_entries = []
+                            st.rerun()
+
+            active_roster_df, active_league_metadata = build_manual_roster_df(
+                st.session_state.manual_roster_entries,
+                player_catalog=player_catalog,
+            )
+            selected_league = MANUAL_LEAGUE_NAME
+
+        elif active_mode == "yahoo":
+            if render_fantasy_auth_gate():
+                if not fantasy_authorized:
+                    fantasy_authorized = True
+                    live_roster_df, live_league_metadata = load_live_rosters_and_meta()
+
+                if not live_roster_df.empty:
+                    active_roster_df = live_roster_df
+                    active_league_metadata = live_league_metadata
+                    available_leagues = active_roster_df["League"].unique().tolist()
+                    col_sel, col_lock = st.columns([2.2, 1])
+                    with col_sel:
+                        selected_league = st.selectbox("Select Active Fantasy League:", available_leagues)
+                    with col_lock:
+                        if st.session_state.get("fantasy_authenticated", False):
+                            st.write("")
+                            if st.button("🔒 Lock Private League View", use_container_width=True):
+                                st.session_state["fantasy_authenticated"] = False
+                                st.rerun()
+                else:
+                    if yahoo_creds_present:
+                        st.warning(
+                            "Yahoo credentials were detected, but no active NFL fantasy leagues were returned. "
+                            "Verify your OAuth token is valid or check `YAHOO_ALLOWED_LEAGUE_IDS`."
+                        )
+                    else:
+                        st.info(
+                            "Live Yahoo Sync requires Yahoo OAuth2 credentials in Streamlit Secrets. "
+                            "You can explore the full lineup audit right now using Demo Roster or Manual Roster Builder."
+                        )
+                    if st.session_state.get("fantasy_authenticated", False):
+                        if st.button("🔒 Lock Private League View"):
+                            st.session_state["fantasy_authenticated"] = False
+                            st.rerun()
+
+                    c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
+                    with c_sw_demo:
+                        st.button(
+                            "Switch to Demo Roster",
+                            type="primary",
+                            use_container_width=True,
+                            on_click=_set_fantasy_mode,
+                            args=("demo",),
+                        )
+                    with c_sw_manual:
+                        st.button(
+                            "Open Manual Roster Builder",
+                            use_container_width=True,
+                            on_click=_set_fantasy_mode,
+                            args=("manual",),
+                        )
+
+                    with st.expander("Yahoo Fantasy OAuth Setup Guide", expanded=False):
+                        st.markdown(
+                            """
 1. **Create a Yahoo Developer App** at [developer.yahoo.com/apps](https://developer.yahoo.com/apps/) with **Fantasy Sports (Read)** permission.
 2. **Add credentials in Streamlit Secrets (`.streamlit/secrets.toml`)** (loaded in memory — never commit `oauth2.json` or `secrets.toml` to Git):
    ```toml
@@ -2140,6 +2847,8 @@ elif active_mode == "yahoo":
    # or FANTASY_ALLOWED_EMAILS = ["owner@example.com"]
    ```
 3. **Optional Environment Variable Filter:** Set `YAHOO_ALLOWED_LEAGUE_IDS="123456,789012"` to filter synced leagues, or leave unset to dynamically sync every NFL league on your Yahoo account.
+                            """
+                        )
                     """
                 )
     else:
@@ -2368,171 +3077,203 @@ if os.path.exists(ml_file):
             if 'result' in audit_raw.columns:
                 audit_raw['result'] = audit_raw['result'].combine_first(audit_raw['live_result'])
             else:
-                audit_raw['result'] = audit_raw['live_result']
-            audit_raw.drop(columns=['live_result'], inplace=True)
+                c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
+                with c_sw_demo:
+                    st.button(
+                        "Switch to Demo Roster",
+                        type="primary",
+                        use_container_width=True,
+                        on_click=_set_fantasy_mode,
+                        args=("demo",),
+                    )
+                with c_sw_manual:
+                    st.button(
+                        "Open Manual Roster Builder",
+                        use_container_width=True,
+                        on_click=_set_fantasy_mode,
+                        args=("manual",),
+                    )
 
-        # Alert if weekly_predictions.csv completed results lag DEFAULT_WEEK - 1
-        if max_completed_week < DEFAULT_WEEK - 1:
-            missing_start = max_completed_week + 1
-            missing_end = DEFAULT_WEEK - 1
-            missing_range = (
-                f"Week {missing_start}"
-                if missing_start == missing_end
-                else f"Weeks {missing_start}–{missing_end}"
-            )
-            st.warning(
-                f"⚠️ `weekly_predictions.csv` only contains completed game results through **Week {max_completed_week}** "
-                f"(current NFL week: **Week {DEFAULT_WEEK}**; missing completed results for **{missing_range}**). "
-                f"Run or update `update_model.py` in GitHub Actions to refresh the pipeline."
-            )
-        elif max_pred_week < DEFAULT_WEEK:
-            st.warning(
-                f"⚠️ `weekly_predictions.csv` only contains model predictions through **Week {max_pred_week}** "
-                f"(current NFL week: **Week {DEFAULT_WEEK}**). Run or update `update_model.py` in GitHub Actions "
-                f"to generate Weeks {max_pred_week + 1}–{DEFAULT_WEEK}."
-            )
+        if not active_roster_df.empty and selected_league:
+            league_roster = active_roster_df[active_roster_df["League"] == selected_league].copy()
+            locked_nfl_teams = get_locked_nfl_teams(CURRENT_YEAR, selected_week)
+            effective_locked_teams = locked_nfl_teams if active_mode == "yahoo" else set()
 
-        tab_team, tab_league, tab_brain = st.tabs([
-            f"🔎 {st.session_state.selected_team} Audit",
-            "🌎 League-Wide Macro Audit",
-            "🧠 Inside the Algorithm (Live Weights)"
-        ])
+            league_roster["Matchup_Proj"] = league_roster.apply(lambda r: get_algorithmic_projection(
+                r["Player"], r["NFL_Team"], r["Real_Pos"], r["Health_Status"],
+                real_ppg_data, selected_week, official_schedule, team_dict
+            ), axis=1)
 
-        # --- TAB 1: TEAM SPECIFIC AUDIT ---
-        with tab_team:
-            t_games = audit_raw[
-                ((audit_raw['home_team'] == selected_abbr) | (audit_raw['away_team'] == selected_abbr)) &
-                (audit_raw['result'].notna()) &
-                (audit_raw['week'].notna()) &
-                (audit_raw['season'] == CURRENT_YEAR)
-            ].sort_values('week')
+            current_meta = active_league_metadata.get(selected_league, {})
+            league_limits = current_meta.get("settings", {"IR": 1, "BN": 6})
+            waiver_pool = current_meta.get("waivers", {})
 
-            if not t_games.empty:
-                audit_records = []
-                model_errors = []
-                directional_wins = []
+            tab_starters, tab_bench, tab_manager_audit = st.tabs([
+                "🔥 Active Starters", "🛋️ Bench & Reserves", "⚖️ Prescriptive Action Directives"
+            ])
 
-                for _, r in t_games.iterrows():
-                    is_h = r['home_team'] == selected_abbr
-                    actual_margin = float(r['result'] if is_h else -r['result'])
-                    model_proj = float(r['model_margin'] if is_h else -r['model_margin'])
+            display_cols = ["Fantasy_Slot", "Player", "Matchup_Proj", "Real_Pos", "NFL_Team", "Health_Status"]
+            display_rename = {
+                "Fantasy_Slot": "Slot",
+                "Player": "Player",
+                "Matchup_Proj": "Matchup Proj",
+                "Real_Pos": "Pos",
+                "NFL_Team": "Team",
+                "Health_Status": "Health",
+            }
 
-                    m_err = abs(actual_margin - model_proj)
-                    model_errors.append(m_err)
+            starters = league_roster[~league_roster["Fantasy_Slot"].isin(["BN", "IR"])]
+            bench = league_roster[league_roster["Fantasy_Slot"].isin(["BN", "IR"])]
 
-                    if (actual_margin > 0 and model_proj > 0) or (actual_margin < 0 and model_proj < 0) or (actual_margin == 0 and round(model_proj) == 0):
-                        directional_wins.append(1)
-                    else:
-                        directional_wins.append(0)
-
-                    vegas_proj = None
-                    if not official_schedule.empty and 'game_id' in official_schedule.columns and 'game_id' in r:
-                        match_sched = official_schedule[official_schedule['game_id'] == r['game_id']]
-                        if not match_sched.empty and 'spread_line' in match_sched.columns:
-                            raw_spread = match_sched.iloc[0]['spread_line']
-                            if pd.notna(raw_spread):
-                                vegas_proj = float(raw_spread if is_h else -raw_spread)
-
-                    audit_records.append({
-                        "Week": f"Wk {int(r['week']):02d}",
-                        "Model Expectation": round(model_proj, 1),
-                        "Actual Outcome": round(actual_margin, 1),
-                        "Vegas Line (Reference)": round(vegas_proj, 1) if vegas_proj is not None else "N/A"
-                    })
-
-                audit_df = pd.DataFrame(audit_records).set_index("Week")
-                mean_model_err = sum(model_errors) / len(model_errors) if model_errors else 0
-                win_rate = (sum(directional_wins) / len(directional_wins)) * 100 if directional_wins else 0
-
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Games Audited", f"{len(model_errors)} Game(s)")
-                c2.metric("Mean Point Error", f"±{mean_model_err:.1f} pts", help="Average difference between your model's projected margin and actual reality.")
-                c3.metric("Straight-Up Win/Loss Accuracy", f"{win_rate:.0f}%", help="Percentage of games where the model picked the correct outright winner.")
-
-                st.markdown("**Model Expectation vs. Actual Reality**")
-                render_accessible_chart(
-                    "bar",
-                    audit_df[["Model Expectation", "Actual Outcome"]],
-                    title=f"{st.session_state.selected_team}: Model Expectation vs. Actual Outcome",
-                    summary=(
-                        f"{st.session_state.selected_team} across {len(model_errors)} completed game(s): "
-                        f"mean point error ±{mean_model_err:.1f} pts, straight-up win/loss accuracy {win_rate:.0f}%."
-                    ),
-                    index_label="Week",
-                    caption=build_audit_chart_caption(),
-                    max_decimals=1,
-                    color=get_audit_bar_palette(),
-                    stack=False,
+            with tab_starters:
+                st.dataframe(
+                    starters[display_cols].rename(columns=display_rename),
+                    use_container_width=True,
+                    hide_index=True,
                 )
-                st.markdown("**Raw Margin Ledger**")
-                st.dataframe(audit_df, use_container_width=True)
-            else:
-                st.info(f"Model audit data for the {st.session_state.selected_team} will populate here once completed game results are processed by the pipeline.")
 
-        # --- TAB 2: LEAGUE-WIDE MACRO AUDIT ---
-        with tab_league:
-            macro_games = audit_raw[
-                (audit_raw['result'].notna()) &
-                (audit_raw['week'].notna()) &
-                (audit_raw['season'] == CURRENT_YEAR)
-            ].copy()
-            if not macro_games.empty:
-                macro_games['abs_err'] = abs(macro_games['result'] - macro_games['model_margin'])
-                def check_win(row):
-                    if (row['result'] > 0 and row['model_margin'] > 0) or (row['result'] < 0 and row['model_margin'] < 0) or (row['result'] == 0 and round(row['model_margin']) == 0):
-                        return 1
-                    return 0
-                macro_games['correct'] = macro_games.apply(check_win, axis=1)
-
-                overall_mae = macro_games['abs_err'].mean()
-                overall_win = macro_games['correct'].mean() * 100.0
-
-                c1, c2, c3 = st.columns(3)
-                c1.metric("League Games Audited", f"{len(macro_games)} Game(s)")
-                c2.metric("League-Wide Mean Error", f"±{overall_mae:.1f} pts")
-                c3.metric("League-Wide Win/Loss Accuracy", f"{overall_win:.1f}%")
-
-                st.markdown("---")
-                colA, colB = st.columns(2)
-                macro_games['Matchup'] = macro_games['away_team'] + " @ " + macro_games['home_team'] + " (Wk " + macro_games['week'].astype(int).astype(str) + ")"
-
-                with colA:
-                    st.success("**🎯 Top 3 Best Predictions (Closest Hits)**")
-                    best = macro_games.nsmallest(3, 'abs_err')
-                    for _, row in best.iterrows():
-                        st.markdown(f"- **{row['Matchup']}**: Off by just **{row['abs_err']:.1f} pts**")
-                with colB:
-                    st.error("**⚠️ Top 3 Worst Whiffs (Biggest Misses)**")
-                    worst = macro_games.nlargest(3, 'abs_err')
-                    for _, row in worst.iterrows():
-                        st.markdown(f"- **{row['Matchup']}**: Off by **{row['abs_err']:.1f} pts**")
-            else:
-                st.info("League-wide metrics will populate here once completed game results are processed.")
-
-        # --- TAB 3: INSIDE THE ALGORITHM (LIVE BRAIN WEIGHTS) ---
-        with tab_brain:
-            st.markdown("**What is the Machine Learning model currently prioritizing?**")
-            st.caption("Every week, the algorithm retrains itself on the newest data. This chart extracts the actual mathematical weights (coefficients) from the AI's Ridge regression brain. As the season progresses, you will literally watch it dynamically shift priority between these variables based on what is actually winning football games.")
-
-            if os.path.exists("feature_weights.csv"):
-                weights_df = pd.read_csv("feature_weights.csv").set_index("Feature")
-                top_feature = weights_df.iloc[:, 0].idxmax() if not weights_df.empty else "N/A"
-                top_weight = weights_df.iloc[:, 0].max() if not weights_df.empty else 0.0
-                render_accessible_chart(
-                    "bar",
-                    weights_df,
-                    title="Ridge Regression Feature Weights",
-                    summary=(
-                        f"Ridge regression importance across {len(weights_df)} features; "
-                        f"highest weight is {top_feature} ({top_weight:.2f})."
-                    ),
-                    index_label="Feature",
-                    max_decimals=3,
-                    color="#9467bd",
+            with tab_bench:
+                st.dataframe(
+                    bench[display_cols].rename(columns=display_rename),
+                    use_container_width=True,
+                    hide_index=True,
                 )
-            else:
-                st.info("Live feature weights will be extracted and displayed after your next automated pipeline run.")
 
+            with tab_manager_audit:
+                col_roster_view, col_directives = st.columns([1.2, 1])
+
+                with col_roster_view:
+                    st.dataframe(
+                        league_roster[display_cols].rename(columns=display_rename),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+                with col_directives:
+                    st.subheader(f"Algorithmic Decision Matrix & Directives (Week {selected_week})")
+                    directives_issued = False
+
+                    max_ir = league_limits.get("IR", 1)
+                    ir_occupied_players = league_roster[league_roster["Fantasy_Slot"].isin(["IR", "IR-R"])]["Player"].tolist()
+                    ir_occupied_count = len(ir_occupied_players)
+                    ir_eligible_on_bench = bench[(bench["Health_Status"].isin(["IR", "IR-R", "O"])) & (bench["Fantasy_Slot"] == "BN")]
+
+                    if not ir_eligible_on_bench.empty:
+                        directives_issued = True
+                        for _, ir_p in ir_eligible_on_bench.iterrows():
+                            if ir_occupied_count >= max_ir:
+                                st.error(
+                                    f"⛔ **STRUCTURAL BOTTLENECK: IR Overflow**  \n"
+                                    f"• **Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).  \n"
+                                    f"• **Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).  \n"
+                                    f"• **Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition."
+                                )
+                            else:
+                                st.info(
+                                    f"💡 **OPTIMIZATION: Open IR Slot Available**  \n"
+                                    f"• **Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.  \n"
+                                    f"• **Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff."
+                                )
+
+                    benched_skill = bench[(bench["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])) & (bench["Matchup_Proj"] > 0)]
+                    starters_skill = starters[starters["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])]
+
+                    start_sit_moves = []
+                    for _, bench_p in benched_skill.iterrows():
+                        if bench_p["NFL_Team"] in effective_locked_teams:
+                            continue
+
+                        b_val = bench_p["Matchup_Proj"]
+
+                        if bench_p["Real_Pos"] == "QB": valid_slots = ["QB", "S-FLEX"]
+                        elif bench_p["Real_Pos"] == "RB": valid_slots = ["RB", "W/R/T", "W/R", "FLEX"]
+                        elif bench_p["Real_Pos"] == "WR": valid_slots = ["WR", "W/R/T", "W/R", "FLEX"]
+                        elif bench_p["Real_Pos"] == "TE": valid_slots = ["TE", "W/R/T", "FLEX"]
+                        elif bench_p["Real_Pos"] == "K": valid_slots = ["K"]
+                        elif bench_p["Real_Pos"] == "DEF": valid_slots = ["DEF"]
+                        else: valid_slots = []
+
+                        eligible_starters = starters_skill[
+                            (starters_skill["Fantasy_Slot"].isin(valid_slots)) &
+                            (~starters_skill["NFL_Team"].isin(effective_locked_teams))
+                        ]
+
+                        if not eligible_starters.empty:
+                            weakest_starter = eligible_starters.loc[eligible_starters["Matchup_Proj"].idxmin()]
+                            if b_val > weakest_starter["Matchup_Proj"] + 1.5:
+                                start_sit_moves.append({
+                                    "Bench_Player": bench_p["Player"],
+                                    "Bench_Val": b_val,
+                                    "Starter_Player": weakest_starter["Player"],
+                                    "Starter_Val": weakest_starter["Matchup_Proj"],
+                                    "Slot": weakest_starter["Fantasy_Slot"]
+                                })
+
+                    if start_sit_moves:
+                        directives_issued = True
+                        start_sit_moves = sorted(start_sit_moves, key=lambda x: x["Bench_Val"] - x["Starter_Val"], reverse=True)
+                        seen_starters = set()
+
+                        for move in start_sit_moves:
+                            if move["Starter_Player"] not in seen_starters:
+                                st.error(
+                                    f"🚨 **SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected**  \n"
+                                    f"• **Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.  \n"
+                                    f"• **Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.  \n"
+                                    f"• **Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points."
+                                )
+                                seen_starters.add(move["Starter_Player"])
+
+                    injured_starters = starters[starters["Health_Status"].isin(["Q", "D", "O"])]
+                    if not injured_starters.empty:
+                        directives_issued = True
+                        for _, s in injured_starters.iterrows():
+                            if s["NFL_Team"] in effective_locked_teams:
+                                continue
+
+                            pos = s["Real_Pos"]
+                            pos_bench = bench[bench["Real_Pos"] == pos]
+
+                            pool = waiver_pool.get(pos, [])
+                            waiver_recommendations = [f"**{p['Player']}** ({p['NFL_Team']})" for p in pool[:2]] if pool else ["Top Projected Waiver Option"]
+
+                            if pos_bench.empty:
+                                st.warning(
+                                    f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**  \n"
+                                    f"• **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.  \n"
+                                    f"• **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
+                                )
+                            else:
+                                healthy_backup = pos_bench[pos_bench["Health_Status"] == "Healthy"]
+                                backup_name = healthy_backup.iloc[0]["Player"] if not healthy_backup.empty else pos_bench.iloc[0]["Player"]
+                                st.info(
+                                    f"⚠️ **LINEUP ALERT: Pre-Game Contingency Swap**  \n"
+                                    f"• **Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.  \n"
+                                    f"• **In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs."
+                                )
+
+                    kickers_on_bench = bench[bench["Real_Pos"] == "K"]
+                    defs_on_bench = bench[bench["Real_Pos"] == "DEF"]
+
+                    if not kickers_on_bench.empty:
+                        directives_issued = True
+                        for _, k in kickers_on_bench.iterrows():
+                            st.warning(f"📉 **PURGE DIRECTIVE:** Drop backup kicker **{k['Player']} ({k['NFL_Team']})**. Zero marginal variance; backup kickers hold negative opportunity cost.")
+
+                    if not defs_on_bench.empty:
+                        directives_issued = True
+                        for _, d in defs_on_bench.iterrows():
+                            st.warning(f"📉 **PURGE DIRECTIVE:** Drop backup defense **{d['Player']} ({d['NFL_Team']})**. Defensive streaming assets are redundant roster holds.")
+
+                    if not directives_issued:
+                        st.success("✅ **Zero-Sum Validation:** Roster is mathematically calibrated. Zero structural inefficiencies, unhedged starting liabilities, or Start/Sit errors detected.")
+
+            if active_mode == "yahoo":
+                st.markdown("<br><small>[Fantasy data provided by Yahoo Fantasy](https://football.fantasysports.yahoo.com/)</small>", unsafe_allow_html=True)
+            else:
+                st.markdown("<br><small>Player baselines provided by [nflverse](https://github.com/nflverse/nflverse-data) public NFL stats.</small>", unsafe_allow_html=True)
+        elif active_mode == "manual":
+            st.info("Your manual roster is currently empty. Add players above or click **Reset to Demo Roster** to run the lineup audit.")
     except Exception:
         st.warning("Unable to render model audit data. Please verify `weekly_predictions.csv`.")
 else:
