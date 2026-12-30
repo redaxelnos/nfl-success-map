@@ -1,0 +1,17 @@
+[project]
+name = "nfl-success-map"
+version = "0.1.0"
+description = "NFL Matchup, Travel & Intelligence Hub Streamlit application"
+requires-python = ">=3.11"
+dependencies = [
+    "folium",
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "requests",
+    "scikit-learn",
+    "streamlit",
+    "streamlit-folium",
+    "yahoo_oauth",
+    "yfpy",
+]

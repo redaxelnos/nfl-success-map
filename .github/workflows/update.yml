@@ -17,10 +17,14 @@ jobs:
       - name: Set up Python 3.11
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
+          # Install pinned runtime dependencies (including pandas, numpy, scikit-learn, and pyarrow)
+          pip install -r requirements.txt
           pip install pandas numpy scikit-learn pyarrow pytest
       - name: Run Update Script
         run: python update_model.py
