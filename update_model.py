@@ -13,6 +13,8 @@ from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from nfl_utils import clean_abbr
+
 DEFAULT_NFLVERSE_SCHEDULE_URL = (
     "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv"
 )
@@ -84,7 +86,34 @@ NFC_TEAMS = {
 TEAM_CONF = dict.fromkeys(AFC_TEAMS, "AFC")
 TEAM_CONF.update(dict.fromkeys(NFC_TEAMS, "NFC"))
 
+AFC_TEAMS = {'BAL', 'BUF', 'CIN', 'CLE', 'DEN', 'HOU', 'IND', 'JAX', 'KC', 'LAC', 'LV', 'MIA', 'NE', 'NYJ', 'PIT', 'TEN'}
+NFC_TEAMS = {'ARI', 'ATL', 'CAR', 'CHI', 'DAL', 'DET', 'GB', 'LAR', 'MIN', 'NO', 'NYG', 'PHI', 'SEA', 'SF', 'TB', 'WAS'}
+TEAM_CONF = {t: 'AFC' for t in AFC_TEAMS}
+TEAM_CONF.update({t: 'NFC' for t in NFC_TEAMS})
 
+TEAM_MODEL_FEATURES = (
+    'off_early_pass_epa',
+    'off_rush_epa',
+    'off_success',
+    'off_explosive',
+    'def_early_pass_epa',
+    'def_rush_epa',
+    'def_success',
+    'def_explosive',
+    'exp_to_margin',
+)
+
+
+def _aggregate_team_side(pbp_df, team_col, prefix):
+    return pbp_df.groupby(['game_id', 'season', 'week', team_col]).agg(**{
+        f'{prefix}_early_pass_epa': ('early_pass_epa', 'mean'),
+        f'{prefix}_rush_epa': ('rush_epa', 'mean'),
+        f'{prefix}_success': ('success', 'mean'),
+        f'{prefix}_explosive': ('is_explosive', 'mean'),
+        f'{prefix}_ints': ('interception', 'sum'),
+        f'{prefix}_fumbles': ('fumble', 'sum'),
+        f'{prefix}_fumbles_lost': ('fumble_lost', 'sum'),
+    }).reset_index().rename(columns={team_col: 'team'})
 DEFAULT_TOTAL_LINE = 45.0
 
 MARKET_FEATURES = ['spread_line', 'total_line']
@@ -418,6 +447,26 @@ def main(backfill=False):
         "exp_to_margin",
         "actual_to_margin",
     ]
+    pbp['is_garbage'] = ((pbp['qtr'] == 4) & ((pbp['wp'] > 0.98) | (pbp['wp'] < 0.02)))
+    pbp = pbp[~pbp['is_garbage']].copy()
+    
+    pbp['is_early_pass'] = ((pbp['pass'] == 1) & (pbp['down'].isin([1.0, 2.0]))).astype(int)
+    pbp['is_rush'] = (pbp['rush'] == 1).astype(int)
+    pbp['success'] = (pbp['epa'] > 0).astype(int)
+    pbp['is_explosive'] = (((pbp['pass'] == 1) & (pbp['yards_gained'] >= 20)) | ((pbp['rush'] == 1) & (pbp['yards_gained'] >= 12))).astype(int)
+    
+    pbp['early_pass_epa'] = np.where(pbp['is_early_pass'] == 1, pbp['epa'], np.nan)
+    pbp['rush_epa'] = np.where(pbp['is_rush'] == 1, pbp['epa'], np.nan)
+
+    game_off = _aggregate_team_side(pbp, 'posteam', 'off')
+    game_def = _aggregate_team_side(pbp, 'defteam', 'def')
+    
+    team_games = pd.merge(game_off, game_def, on=['game_id', 'season', 'week', 'team'], how='outer').fillna(0)
+    
+    team_games['exp_giveaways'] = team_games['off_ints'] + 0.5 * team_games['off_fumbles']
+    team_games['exp_takeaways'] = team_games['def_ints'] + 0.5 * team_games['def_fumbles']
+    team_games['exp_to_margin'] = team_games['exp_takeaways'] - team_games['exp_giveaways']
+    team_games['actual_to_margin'] = (team_games['def_ints'] + team_games['def_fumbles_lost']) - (team_games['off_ints'] + team_games['off_fumbles_lost'])
 
     for c in cols_to_expand:
         team_games[f"cum_{c}"] = team_games.groupby(["season", "team"])[c].transform(
@@ -499,6 +548,13 @@ def main(backfill=False):
     completed = completed.dropna(subset=['home_off_success', 'away_off_success'])
     completed['home_win'] = (completed['result'] > 0).astype(int)
     
+    features = (
+        ['spread_line', 'total_line']
+        + [f'home_{feat}' for feat in TEAM_MODEL_FEATURES]
+        + [f'away_{feat}' for feat in TEAM_MODEL_FEATURES]
+    )
+    
+    X = completed[features].fillna(0)
     features = MODEL_FEATURES
     team_features = TEAM_EFFICIENCY_FEATURES
 
@@ -595,6 +651,8 @@ def main(backfill=False):
             latest_metrics[t] = {
                 c: prev[f"cum_{c}"].iloc[-1] if not prev.empty else 0.0 for c in cols_to_expand
             }
+            prev = team_games[(team_games['season'] == ranking_year - 1) & (team_games['team'] == t)]
+            latest_metrics[t] = {c: prev[f'cum_{c}'].iloc[-1] if not prev.empty else 0.0 for c in cols_to_expand}
 
     avg_features = X.mean().to_dict()
     ratings = {}
@@ -612,6 +670,11 @@ def main(backfill=False):
         mock_game["home_def_explosive"] = latest_metrics[t]["def_explosive"]
         mock_game["home_exp_to_margin"] = latest_metrics[t]["exp_to_margin"]
 
+        mock_game['spread_line'] = 0.0 
+        mock_game['total_line'] = 45.0 
+        for feat in TEAM_MODEL_FEATURES:
+            mock_game[f'home_{feat}'] = latest_metrics[t][feat]
+        
         mock_df = pd.DataFrame([mock_game])[features]
         expected_pt_diff = margin_pipe.predict(mock_df)[0]
         ratings[t] = 1500.0 + (expected_pt_diff * (400.0 / 14.0))
@@ -683,6 +746,11 @@ def main(backfill=False):
             "home_edge",
             "result",
         ]
+            season_games[f'home_{t}'] = season_games['home_team'] == t
+            for prefix, col in [('home', 'home_team'), ('away', 'away_team')]:
+                for feat in TEAM_MODEL_FEATURES:
+                    season_games.loc[season_games[col] == t, f'{prefix}_{feat}'] = latest_metrics[t][feat]
+
         season_games = build_season_predictions(
             season_games, prob_pipe, margin_pipe, feature_medians, features
         )

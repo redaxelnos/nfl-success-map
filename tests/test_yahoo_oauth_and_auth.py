@@ -184,7 +184,7 @@ class TestAppSecretsAndLeagueAuthGate:
 
         # Public sections remain visible
         assert any("Official NFL Schedule" in t.value for t in at.title)
-        assert any("Model Calibration & Accuracy Audit" in s.value for s in at.subheader)
+        assert any("Model Calibration & Accuracy Audit" in h.value for h in at.header)
         # Private league view is gated with info prompt
         assert any("Private Yahoo Fantasy league views are locked" in i.value for i in at.info)
 

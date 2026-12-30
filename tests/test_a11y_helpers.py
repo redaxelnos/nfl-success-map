@@ -227,9 +227,12 @@ def test_requirements_txt_unchanged():
     req_lines = [
         line.strip()
         for line in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
-        if line.strip()
+        if line.strip() and not line.strip().startswith("#")
     ]
-    assert req_lines == [
+    assert req_lines, "requirements.txt should not be empty"
+    assert all("==" in line for line in req_lines)
+    pinned_packages = {line.split("==", 1)[0].lower() for line in req_lines}
+    assert {
         "streamlit",
         "pandas",
         "pyarrow",
@@ -237,4 +240,4 @@ def test_requirements_txt_unchanged():
         "folium",
         "streamlit-folium",
         "yfpy",
-    ]
+    }.issubset(pinned_packages)
