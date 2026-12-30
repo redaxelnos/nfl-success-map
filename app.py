@@ -31,6 +31,7 @@ from fantasy_roster import (
     get_fallback_player_catalog,
     remove_manual_player,
 )
+from nfl_utils import LOCKED_ABBR_ALIASES, clean_abbr, is_directional_win, to_espn_abbr
 from slate_board import (
     DISPLAY_COLUMNS,
     MIN_EDGE_OPTIONS,
@@ -263,8 +264,6 @@ render_hidden_analytics_iframe(
     title=DEFAULT_ANALYTICS_IFRAME_TITLE,
 )
 
-NFL_ABBR_MAP = {"LA": "LAR", "OAK": "LV", "SD": "LAC", "WSH": "WAS", "STL": "LAR"}
-
 def safe_int(val, default=0):
     try:
         f = float(val)
@@ -314,7 +313,7 @@ def load_team_data():
         try:
             rank_df = pd.read_csv(rank_file)
             if "abbr" in rank_df.columns:
-                rank_df["abbr"] = rank_df["abbr"].replace(NFL_ABBR_MAP)
+                rank_df = clean_abbr(rank_df, ["abbr"])
                 update_cols = [c for c in ["Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"] if c in rank_df.columns]
                 merged = pd.merge(df, rank_df[["abbr"] + update_cols], on="abbr", how="left", suffixes=("", "_new"))
                 for col in update_cols:
@@ -349,6 +348,8 @@ def load_official_schedules(year):
             any_fetch_succeeded = True
             reg_df = sched_df[(sched_df["season"] == year) & (sched_df["game_type"] == "REG")].copy()
             if not reg_df.empty:
+                reg_df = clean_abbr(reg_df, ["home_team", "away_team"])
+                return reg_df
                 reg_df["home_team"] = reg_df["home_team"].replace(NFL_ABBR_MAP)
                 reg_df["away_team"] = reg_df["away_team"].replace(NFL_ABBR_MAP)
                 return {"status": "ok", "data": reg_df, "error": None}
@@ -397,8 +398,7 @@ def load_league_injuries(year):
     try:
         inj_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
         injuries = pd.read_csv(inj_url, low_memory=False)
-        if 'team' in injuries.columns:
-            injuries['team'] = injuries['team'].replace(NFL_ABBR_MAP)
+        injuries = clean_abbr(injuries, ["team"])
         return injuries
     except Exception:
         return pd.DataFrame()
@@ -407,7 +407,7 @@ def load_league_injuries(year):
 def load_team_headlines(team_abbr):
     news = []
     try:
-        espn_abbr = 'WSH' if team_abbr == 'WAS' else team_abbr
+        espn_abbr = to_espn_abbr(team_abbr)
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{espn_abbr}/news"
         resp = requests.get(url, timeout=5)
         resp.raise_for_status()
@@ -613,6 +613,12 @@ def get_live_stadium_weather(lat, lon, roof_type):
             "error": "Live stadium weather feed is temporarily unavailable.",
         }
 
+@st.cache_data
+def load_weekly_predictions(path, mtime):
+    df = pd.read_csv(path)
+    return clean_abbr(df, ["home_team", "away_team"])
+
+@st.cache_data(ttl=30)
 @st.cache_data(ttl=30, show_spinner=False)
 def fetch_espn_scoreboard(year, week_num):
     try:
@@ -625,7 +631,7 @@ def fetch_espn_scoreboard(year, week_num):
         return {}
 
 def get_live_game_data(team_abbr, week_num):
-    espn_abbr = 'WSH' if team_abbr == 'WAS' else team_abbr
+    espn_abbr = to_espn_abbr(team_abbr)
     try:
         data = fetch_espn_scoreboard(CURRENT_YEAR, week_num)
         for event in data.get('events', []):
@@ -1245,9 +1251,7 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
 
         if os.path.exists(ml_file):
             try:
-                ml_df = pd.read_csv(ml_file)
-                ml_df['home_team'] = ml_df['home_team'].replace(NFL_ABBR_MAP)
-                ml_df['away_team'] = ml_df['away_team'].replace(NFL_ABBR_MAP)
+                ml_df = load_weekly_predictions(ml_file, os.stat(ml_file).st_mtime_ns)
                 game_match = ml_df[(ml_df["week"] == selected_week) & (ml_df["home_team"] == home_abbr) & (ml_df["away_team"] == away_abbr)]
                 if not game_match.empty:
                     raw_home_prob = float(game_match.iloc[0]["home_win_prob"])
@@ -2169,6 +2173,23 @@ if sync_cooldown_remaining is not None:
                     color="#1f77b4",
                 )
 
+def get_locked_nfl_teams(year, week):
+    """Pings ESPN live scoreboard to flag teams whose games have already started/finished."""
+    locked = set()
+    try:
+        data = fetch_espn_scoreboard(year, week)
+        for event in data.get('events', []):
+            state = event['status']['type']['state']
+            if state in ['in', 'post']:
+                for comp in event['competitions'][0]['competitors']:
+                    team_abbr = comp['team']['abbreviation'].upper()
+                    locked.add(team_abbr)
+                    alias = LOCKED_ABBR_ALIASES.get(team_abbr)
+                    if alias:
+                        locked.add(alias)
+    except Exception:
+        pass
+    return locked
                 st.markdown("---")
                 if pd.notna(market_margin):
                     if round(edge_val, 1) == 0.0:
@@ -3060,9 +3081,7 @@ ml_file = "weekly_predictions.csv"
 
 if os.path.exists(ml_file):
     try:
-        audit_raw = pd.read_csv(ml_file)
-        audit_raw['home_team'] = audit_raw['home_team'].replace(NFL_ABBR_MAP)
-        audit_raw['away_team'] = audit_raw['away_team'].replace(NFL_ABBR_MAP)
+        audit_raw = load_weekly_predictions(ml_file, os.stat(ml_file).st_mtime_ns).copy()
         audit_raw['week'] = pd.to_numeric(audit_raw['week'], errors='coerce')
 
         # Compute staleness from weekly_predictions.csv BEFORE live schedule backfill
@@ -3094,6 +3113,101 @@ if os.path.exists(ml_file):
                         args=("manual",),
                     )
 
+        tab_team, tab_league, tab_brain = st.tabs([
+            f"🔎 {st.session_state.selected_team} Audit",
+            "🌎 League-Wide Macro Audit",
+            "🧠 Inside the Algorithm (Live Weights)"
+        ])
+
+        # --- TAB 1: TEAM SPECIFIC AUDIT ---
+        with tab_team:
+            t_games = audit_raw[
+                ((audit_raw['home_team'] == selected_abbr) | (audit_raw['away_team'] == selected_abbr)) &
+                (audit_raw['result'].notna()) &
+                (audit_raw['week'].notna()) &
+                (audit_raw['season'] == CURRENT_YEAR)
+            ].sort_values('week')
+
+            if not t_games.empty:
+                audit_records = []
+                model_errors = []
+                directional_wins = []
+
+                for _, r in t_games.iterrows():
+                    is_h = r['home_team'] == selected_abbr
+                    actual_margin = float(r['result'] if is_h else -r['result'])
+                    model_proj = float(r['model_margin'] if is_h else -r['model_margin'])
+
+                    m_err = abs(actual_margin - model_proj)
+                    model_errors.append(m_err)
+
+                    directional_wins.append(1 if is_directional_win(actual_margin, model_proj) else 0)
+
+                    vegas_proj = None
+                    if not official_schedule.empty and 'game_id' in official_schedule.columns and 'game_id' in r:
+                        match_sched = official_schedule[official_schedule['game_id'] == r['game_id']]
+                        if not match_sched.empty and 'spread_line' in match_sched.columns:
+                            raw_spread = match_sched.iloc[0]['spread_line']
+                            if pd.notna(raw_spread):
+                                vegas_proj = float(raw_spread if is_h else -raw_spread)
+
+                    audit_records.append({
+                        "Week": f"Wk {int(r['week']):02d}",
+                        "Model Expectation": round(model_proj, 1),
+                        "Actual Outcome": round(actual_margin, 1),
+                        "Vegas Line (Reference)": round(vegas_proj, 1) if vegas_proj is not None else "N/A"
+                    })
+
+                audit_df = pd.DataFrame(audit_records).set_index("Week")
+                mean_model_err = sum(model_errors) / len(model_errors) if model_errors else 0
+                win_rate = (sum(directional_wins) / len(directional_wins)) * 100 if directional_wins else 0
+
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Games Audited", f"{len(model_errors)} Game(s)")
+                c2.metric("Mean Point Error", f"±{mean_model_err:.1f} pts", help="Average difference between your model's projected margin and actual reality.")
+                c3.metric("Straight-Up Win/Loss Accuracy", f"{win_rate:.0f}%", help="Percentage of games where the model picked the correct outright winner.")
+
+                st.markdown("**Model Expectation vs. Actual Reality**")
+                render_accessible_chart(
+                    "bar",
+                    audit_df[["Model Expectation", "Actual Outcome"]],
+                    title=f"{st.session_state.selected_team}: Model Expectation vs. Actual Outcome",
+                    summary=(
+                        f"{st.session_state.selected_team} across {len(model_errors)} completed game(s): "
+                        f"mean point error ±{mean_model_err:.1f} pts, straight-up win/loss accuracy {win_rate:.0f}%."
+                    ),
+                    index_label="Week",
+                    caption=build_audit_chart_caption(),
+                    max_decimals=1,
+                    color=get_audit_bar_palette(),
+                    stack=False,
+                )
+                st.markdown("**Raw Margin Ledger**")
+                st.dataframe(audit_df, use_container_width=True)
+            else:
+                st.info(f"Model audit data for the {st.session_state.selected_team} will populate here once completed game results are processed by the pipeline.")
+
+        # --- TAB 2: LEAGUE-WIDE MACRO AUDIT ---
+        with tab_league:
+            macro_games = audit_raw[
+                (audit_raw['result'].notna()) &
+                (audit_raw['week'].notna()) &
+                (audit_raw['season'] == CURRENT_YEAR)
+            ].copy()
+            if not macro_games.empty:
+                macro_games['abs_err'] = abs(macro_games['result'] - macro_games['model_margin'])
+                macro_games['correct'] = macro_games.apply(
+                    lambda row: int(is_directional_win(row['result'], row['model_margin'])),
+                    axis=1,
+                )
+
+                overall_mae = macro_games['abs_err'].mean()
+                overall_win = macro_games['correct'].mean() * 100.0
+
+                c1, c2, c3 = st.columns(3)
+                c1.metric("League Games Audited", f"{len(macro_games)} Game(s)")
+                c2.metric("League-Wide Mean Error", f"±{overall_mae:.1f} pts")
+                c3.metric("League-Wide Win/Loss Accuracy", f"{overall_win:.1f}%")
         if not active_roster_df.empty and selected_league:
             league_roster = active_roster_df[active_roster_df["League"] == selected_league].copy()
             locked_nfl_teams = get_locked_nfl_teams(CURRENT_YEAR, selected_week)
