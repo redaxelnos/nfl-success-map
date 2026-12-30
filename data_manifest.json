@@ -1,5 +1,6 @@
 {
-  "last_run_utc": "2026-12-29T22:00:16Z",
+  "last_run_utc": "2026-12-30T03:04:55Z",
+  "last_run_utc": "2026-12-30T03:04:34Z",
   "season": 2026,
   "seasons_ingested": [
     2023,
@@ -11,7 +12,7 @@
   "row_counts": {
     "weekly_predictions.csv": 272,
     "team_rankings.csv": 32,
-    "model_metrics.csv": 14,
+    "model_metrics.csv": 15,
     "feature_weights.csv": 9
   }
 }
