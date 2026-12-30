@@ -6,6 +6,7 @@ import json
 import time
 import inspect
 import datetime
+import urllib.parse
 from html import escape as html_escape
 import threading
 import requests
@@ -313,7 +314,7 @@ def load_team_data():
         try:
             rank_df = pd.read_csv(rank_file)
             if "abbr" in rank_df.columns:
-                rank_df = clean_abbr(rank_df, ["abbr"])
+                rank_df = clean_abbr(rank_df, ["abbr"]).drop_duplicates(subset=["abbr"], keep="last")
                 update_cols = [c for c in ["Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"] if c in rank_df.columns]
                 merged = pd.merge(df, rank_df[["abbr"] + update_cols], on="abbr", how="left", suffixes=("", "_new"))
                 for col in update_cols:
@@ -1188,12 +1189,6 @@ if has_matchup:
     else:
         st.sidebar.caption("🏠 No travel distance for this matchup (still adjusts playoff odds).")
 
-active_wea_val = live_weather["penalty"] if live_weather_override else wea_val
-apply_live_weather = st.sidebar.checkbox(
-    "Inject live weather penalty into odds",
-    key="apply_live_weather",
-    help="Replaces manual Weather Severity with the live Open-Meteo stadium weather penalty.",
-)
 active_wea_val = live_weather["penalty"] if (live_weather_override and live_weather is not None) else wea_val
 
 def calculate_adjusted_playoff(row, current_abbr, inj, wea, trv):
@@ -1641,32 +1636,6 @@ if has_matchup:
         "win_prob": win_prob,
         "spread_edge": spread_edge,
     })
-    if metrics_df is not None and not metrics_df.empty and "date" in metrics_df.columns:
-        valid_dates = metrics_df["date"].dropna()
-        if not valid_dates.empty:
-            raw_date = str(valid_dates.iloc[-1]).strip()
-            if raw_date:
-                try:
-                    parsed_date = datetime.date.fromisoformat(raw_date)
-                    return f"Last Pipeline Run: {parsed_date.strftime('%b %d, %Y')}"
-                except ValueError:
-                    return f"Last Pipeline Run: {raw_date}"
-
-    return "Baseline Mock"
-
-
-def get_max_completed_week(preds_df, season):
-    """Return the maximum week with a non-null result in weekly_predictions.csv for the given season."""
-    if preds_df is None or preds_df.empty:
-        return 0
-    if "season" not in preds_df.columns or "week" not in preds_df.columns or "result" not in preds_df.columns:
-        return 0
-    weeks = pd.to_numeric(preds_df["week"], errors="coerce")
-    completed = preds_df[(preds_df["season"] == season) & (weeks.notna()) & (preds_df["result"].notna())]
-    if completed.empty:
-        return 0
-    return int(pd.to_numeric(completed["week"], errors="coerce").max())
-
 
 st.markdown("---")
 metrics_file = "model_metrics.csv"
@@ -1798,6 +1767,35 @@ def build_travel_arc_points(lat1, lon1, lat2, lon2, num_points=25):
         points.append((round(lat, 5), round(lon, 5)))
     return points
 
+_CREDENTIAL_QUERY_PARAMS = frozenset({"key", "api_key", "apikey", "access_token", "token"})
+
+def _get_configured_tile_proxy_url():
+    env_url = os.getenv("TILE_PROXY_URL", "").strip()
+    if env_url:
+        return env_url
+    try:
+        secret_url = st.secrets.get("TILE_PROXY_URL", "")
+        if isinstance(secret_url, str) and secret_url.strip():
+            return secret_url.strip()
+    except Exception:
+        pass
+    return ""
+
+def resolve_map_tiles(tile_proxy_url=None):
+    candidate = _get_configured_tile_proxy_url() if tile_proxy_url is None else str(tile_proxy_url).strip()
+    if candidate:
+        parsed = urllib.parse.urlparse(candidate)
+        query_params = {k.lower() for k in urllib.parse.parse_qs(parsed.query, keep_blank_values=True)}
+        if (
+            parsed.scheme == "https"
+            and parsed.netloc
+            and parsed.username is None
+            and parsed.password is None
+            and not (query_params & _CREDENTIAL_QUERY_PARAMS)
+        ):
+            return candidate, "CARTO"
+    return "CartoDB positron", None
+
 top_tabs = st.tabs(tab_labels)
 tab_map = top_tabs[0]
 tab_perf = top_tabs[1]
@@ -1805,7 +1803,7 @@ tab_fantasy = top_tabs[2] if HAS_YAHOO_OAUTH else None
 
 def build_nfl_map(
     team_markers_tuple,
-    active_team,
+    active_team=None,
     opponent_team=None,
     matchup_loc="Home",
     is_intl=False,
@@ -1814,9 +1812,17 @@ def build_nfl_map(
     dest_venue=None,
     travel_miles=0.0,
     week_num=1,
+    tile_proxy_url=None,
 ):
-    carto_url = "https://basemaps.cartocdn.com/rastertiles/light_all/{z}/{x}/{y}.png?key=cb1_4ew2_1_646e85d599c5a7794c05b4ea"
-    m = folium.Map(location=[39.8283, -98.5795], zoom_start=4, tiles=carto_url, attr="CARTO")
+    tiles, attr = resolve_map_tiles(tile_proxy_url)
+    map_kwargs = {
+        "location": [39.8283, -98.5795],
+        "zoom_start": 4,
+        "tiles": tiles,
+    }
+    if attr is not None:
+        map_kwargs["attr"] = attr
+    m = folium.Map(**map_kwargs)
     active_coords = None
     for team, lat, lon, logo_url, off_r, def_r, to_m, sos, base_p, adj_p, stadium in team_markers_tuple:
         is_selected = (team == active_team)
@@ -1883,7 +1889,6 @@ def build_nfl_map(
                 f'</ul>'
                 f'</div>'
             )
-
         create_accessible_team_marker(
             location=[lat, lon],
             logo_url=logo_url,
@@ -2013,6 +2018,7 @@ with tab_map:
         dest_venue=venue_name if has_matchup else None,
         travel_miles=travel_distance_miles if has_matchup else 0.0,
         week_num=selected_week,
+        tile_proxy_url=_get_configured_tile_proxy_url(),
     )
 
     folium_kwargs = {
@@ -2078,56 +2084,6 @@ with tab_map:
                     st.caption("🤖 *Baseline odds: Machine Learning Pipeline*")
                 else:
                     st.caption("🧮 *Baseline odds: Elo Zero-Sum Engine*")
-# =====================================================================
-# ZERO-SUM FANTASY COMMAND CENTER & MANAGERIAL AUDIT
-# =====================================================================
-st.markdown("---")
-
-MANUAL_SYNC_COOLDOWN_SECONDS = 60
-
-@st.cache_resource
-def get_sync_cooldown_state():
-    return {"lock": threading.Lock(), "last_sync_ts": None}
-
-def try_acquire_sync_cooldown(cooldown_seconds=MANUAL_SYNC_COOLDOWN_SECONDS):
-    state = get_sync_cooldown_state()
-    now = time.monotonic()
-    with state["lock"]:
-        last_ts = state["last_sync_ts"]
-        if last_ts is not None:
-            elapsed = now - last_ts
-            if elapsed < cooldown_seconds:
-                remaining = max(1, math.ceil(cooldown_seconds - elapsed))
-                return False, remaining
-        state["last_sync_ts"] = now
-        return True, 0
-
-sync_cooldown_remaining = None
-col_head, col_sync = st.columns([3.5, 1])
-with col_head:
-    st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
-with col_sync:
-    st.write("")
-    if st.button("🔄 Force Real-Time Sync", use_container_width=True):
-        with st.spinner("Refreshing live fantasy and scoreboard caches..."):
-            load_live_rosters_and_meta.clear()
-            fetch_espn_scoreboard.clear()
-        st.session_state["last_realtime_sync"] = datetime.datetime.now().strftime("%H:%M:%S")
-        st.rerun()
-    if "last_realtime_sync" in st.session_state:
-        st.caption(f"Live caches synced at {st.session_state['last_realtime_sync']}")
-        allowed, remaining = try_acquire_sync_cooldown()
-        if allowed:
-            fetch_espn_scoreboard.clear()
-            load_live_rosters_and_meta.clear()
-            st.rerun()
-        else:
-            sync_cooldown_remaining = remaining
-
-if sync_cooldown_remaining is not None:
-    st.info(
-        f"Live data was recently refreshed. Please wait {sync_cooldown_remaining}s before syncing again."
-    )
 
                 st.markdown("---")
                 st.metric(label="Adjusted Matchup Win Likelihood", value=f"{matchup_ctx['win_prob']}%")
@@ -2173,23 +2129,6 @@ if sync_cooldown_remaining is not None:
                     color="#1f77b4",
                 )
 
-def get_locked_nfl_teams(year, week):
-    """Pings ESPN live scoreboard to flag teams whose games have already started/finished."""
-    locked = set()
-    try:
-        data = fetch_espn_scoreboard(year, week)
-        for event in data.get('events', []):
-            state = event['status']['type']['state']
-            if state in ['in', 'post']:
-                for comp in event['competitions'][0]['competitors']:
-                    team_abbr = comp['team']['abbreviation'].upper()
-                    locked.add(team_abbr)
-                    alias = LOCKED_ABBR_ALIASES.get(team_abbr)
-                    if alias:
-                        locked.add(alias)
-    except Exception:
-        pass
-    return locked
                 st.markdown("---")
                 if pd.notna(market_margin):
                     if round(edge_val, 1) == 0.0:
@@ -2290,64 +2229,6 @@ with tab_perf:
 
     st.subheader("📊 Algorithmic Performance (Out-of-Time Backtested)")
     st.caption(f"Pipeline Status: **{freshness_label}**")
-@st.cache_data(ttl=3600, show_spinner=False)
-def _load_nflverse_weekly_stats_status(year):
-    """Loads public nflverse weekly player stats CSV with explicit timeout and structured status."""
-    any_fetch_succeeded = False
-    for yr in [year, year - 1]:
-        try:
-            url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
-            weekly_df = fetch_csv_from_url(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
-            any_fetch_succeeded = True
-            if not weekly_df.empty:
-                return {"status": "ok", "data": weekly_df, "error": None}
-        except Exception:
-            continue
-    if any_fetch_succeeded:
-        return {"status": "empty", "data": pd.DataFrame(), "error": None}
-    return {
-        "status": "error",
-        "data": pd.DataFrame(),
-        "error": "Player PPG baseline feed is temporarily unavailable.",
-    }
-
-def _load_nflverse_weekly_stats(year):
-    return _load_nflverse_weekly_stats_status(year)["data"]
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_real_ppg_baselines(year):
-    """Extracts live Fantasy PPG directly from nflverse's active stats_player release."""
-    stats_res = _load_nflverse_weekly_stats_status(year)
-    weekly_df = stats_res["data"]
-    if weekly_df.empty:
-        return {
-            "status": stats_res["status"],
-            "data": {},
-            "error": stats_res["error"],
-        }
-    df = weekly_df.copy()
-    if "season_type" in df.columns:
-        df = df[df["season_type"] == "REG"]
-    name_col = "player_display_name" if "player_display_name" in df.columns else "player_name"
-    pts_col = "fantasy_points_ppr" if "fantasy_points_ppr" in df.columns else "fantasy_points"
-    if name_col in df.columns and pts_col in df.columns:
-        df["clean_name"] = df[name_col].apply(clean_player_name)
-        counts = df.groupby("clean_name").size()
-        min_games = 3 if (counts >= 3).any() else 1
-        valid = counts[counts >= min_games].index
-        filtered = df[df["clean_name"].isin(valid)]
-        ppg_dict = filtered.groupby("clean_name")[pts_col].mean().to_dict()
-        if ppg_dict:
-            return {"status": "ok", "data": ppg_dict, "error": None}
-    return {"status": "empty", "data": {}, "error": None}
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_nflverse_player_catalog(year):
-    """Builds a searchable player catalog (plus 32 NFL team defenses) from nflverse weekly stats."""
-    weekly_df = _load_nflverse_weekly_stats(year)
-    if weekly_df.empty:
-        return get_fallback_player_catalog(df_teams)
-    return build_player_catalog_from_weekly(weekly_df, clean_player_name, df_teams=df_teams)
 
     col1, col2, col3 = st.columns(3)
     col1.metric("Historical Win/Loss Accuracy", f"{acc}%", help="Walk-forward accuracy on strictly unseen historical games.")
@@ -2520,39 +2401,6 @@ def load_nflverse_player_catalog(year):
 
                     overall_mae = macro_games['abs_err'].mean()
                     overall_win = macro_games['correct'].mean() * 100.0
-yahoo_creds_present = has_yahoo_credentials()
-auth_config = get_fantasy_auth_config()
-yahoo_auth_configured = bool(auth_config["passcode"] or auth_config["allowed_emails"])
-fantasy_authorized = is_fantasy_authorized()
-
-if fantasy_authorized:
-    with st.spinner("Loading live Yahoo Fantasy rosters..."):
-        live_roster_df, live_league_metadata = load_live_rosters_and_meta()
-else:
-    live_roster_df, live_league_metadata = pd.DataFrame(), {}
-
-with st.spinner("Loading player PPG baselines..."):
-    ppg_result = load_real_ppg_baselines(CURRENT_YEAR)
-real_ppg_data = ppg_result["data"]
-if ppg_result["status"] == "error":
-    st.warning(f"{ppg_result['error']} Using positional baseline estimates.")
-player_catalog = load_nflverse_player_catalog(CURRENT_YEAR)
-
-# Initialize fantasy mode & manual roster in session_state
-if fantasy_authorized and not live_roster_df.empty:
-    default_fantasy_mode = "yahoo"
-elif yahoo_creds_present or yahoo_auth_configured:
-    default_fantasy_mode = "yahoo"
-else:
-    default_fantasy_mode = "demo"
-
-if "fantasy_roster_mode" not in st.session_state:
-    st.session_state.fantasy_roster_mode = default_fantasy_mode
-if "manual_roster_entries" not in st.session_state:
-    st.session_state.manual_roster_entries = get_demo_roster_entries(
-        ppg_dict=real_ppg_data,
-        player_catalog=player_catalog,
-    )
 
                     c1, c2, c3 = st.columns(3)
                     c1.metric("League Games Audited", f"{len(macro_games)} Game(s)")
@@ -2608,20 +2456,50 @@ if "manual_roster_entries" not in st.session_state:
 # =====================================================================
 # TAB 3 (GATED): ZERO-SUM FANTASY COMMAND CENTER & MANAGERIAL AUDIT
 # =====================================================================
+MANUAL_SYNC_COOLDOWN_SECONDS = 60
+
+@st.cache_resource
+def get_sync_cooldown_state():
+    return {"lock": threading.Lock(), "last_sync_ts": None}
+
+def try_acquire_sync_cooldown(cooldown_seconds=MANUAL_SYNC_COOLDOWN_SECONDS):
+    state = get_sync_cooldown_state()
+    now = time.monotonic()
+    with state["lock"]:
+        last_ts = state["last_sync_ts"]
+        if last_ts is not None:
+            elapsed = now - last_ts
+            if elapsed < cooldown_seconds:
+                remaining = max(1, math.ceil(cooldown_seconds - elapsed))
+                return False, remaining
+        state["last_sync_ts"] = now
+        return True, 0
+
 if HAS_YAHOO_OAUTH and tab_fantasy is not None:
     with tab_fantasy:
+        sync_cooldown_remaining = None
         col_head, col_sync = st.columns([3.5, 1])
         with col_head:
             st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
         with col_sync:
             st.write("")
             if st.button("🔄 Force Real-Time Sync", use_container_width=True):
-                load_live_rosters_and_meta.clear()
-                _load_nflverse_weekly_stats.clear()
-                load_real_ppg_baselines.clear()
-                load_nflverse_player_catalog.clear()
-                fetch_espn_scoreboard.clear()
-                st.rerun()
+                allowed, remaining = try_acquire_sync_cooldown()
+                if allowed:
+                    with st.spinner("Refreshing live fantasy and scoreboard caches..."):
+                        load_live_rosters_and_meta.clear()
+                        fetch_espn_scoreboard.clear()
+                    st.session_state["last_realtime_sync"] = datetime.datetime.now().strftime("%H:%M:%S")
+                    st.rerun()
+                else:
+                    sync_cooldown_remaining = remaining
+            if "last_realtime_sync" in st.session_state:
+                st.caption(f"Live caches synced at {st.session_state['last_realtime_sync']}")
+
+        if sync_cooldown_remaining is not None:
+            st.info(
+                f"Live data was recently refreshed. Please wait {sync_cooldown_remaining}s before syncing again."
+            )
 
         real_ppg_data = load_real_ppg_baselines(CURRENT_YEAR)
         player_catalog = load_nflverse_player_catalog(CURRENT_YEAR)
@@ -2870,231 +2748,6 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
 3. **Optional Environment Variable Filter:** Set `YAHOO_ALLOWED_LEAGUE_IDS="123456,789012"` to filter synced leagues, or leave unset to dynamically sync every NFL league on your Yahoo account.
                             """
                         )
-                    """
-                )
-    else:
-        c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
-        with c_sw_demo:
-            st.button(
-                "Switch to Demo Roster",
-                type="primary",
-                use_container_width=True,
-                on_click=_set_fantasy_mode,
-                args=("demo",),
-            )
-        with c_sw_manual:
-            st.button(
-                "Open Manual Roster Builder",
-                use_container_width=True,
-                on_click=_set_fantasy_mode,
-                args=("manual",),
-            )
-
-if not active_roster_df.empty and selected_league:
-    league_roster = active_roster_df[active_roster_df["League"] == selected_league].copy()
-    locked_nfl_teams = get_locked_nfl_teams(CURRENT_YEAR, selected_week)
-    effective_locked_teams = locked_nfl_teams if active_mode == "yahoo" else set()
-
-    league_roster["Matchup_Proj"] = league_roster.apply(lambda r: get_algorithmic_projection(
-        r["Player"], r["NFL_Team"], r["Real_Pos"], r["Health_Status"],
-        real_ppg_data, selected_week, official_schedule, team_dict
-    ), axis=1)
-
-    current_meta = active_league_metadata.get(selected_league, {})
-    league_limits = current_meta.get("settings", {"IR": 1, "BN": 6})
-    waiver_pool = current_meta.get("waivers", {})
-
-    tab_starters, tab_bench, tab_manager_audit = st.tabs([
-        "🔥 Active Starters", "🛋️ Bench & Reserves", "⚖️ Prescriptive Action Directives"
-    ])
-
-    display_cols = ["Fantasy_Slot", "Player", "Matchup_Proj", "Real_Pos", "NFL_Team", "Health_Status"]
-    display_rename = {
-        "Fantasy_Slot": "Slot",
-        "Player": "Player",
-        "Matchup_Proj": "Matchup Proj",
-        "Real_Pos": "Pos",
-        "NFL_Team": "Team",
-        "Health_Status": "Health",
-    }
-
-    starters = league_roster[~league_roster["Fantasy_Slot"].isin(["BN", "IR"])]
-    bench = league_roster[league_roster["Fantasy_Slot"].isin(["BN", "IR"])]
-
-    with tab_starters:
-        st.dataframe(
-            starters[display_cols].rename(columns=display_rename),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-    with tab_bench:
-        st.dataframe(
-            bench[display_cols].rename(columns=display_rename),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-    with tab_manager_audit:
-        col_roster_view, col_directives = st.columns([1.2, 1])
-
-        with col_roster_view:
-            st.dataframe(
-                league_roster[display_cols].rename(columns=display_rename),
-                use_container_width=True,
-                hide_index=True,
-            )
-
-        with col_directives:
-            st.subheader(f"Algorithmic Decision Matrix & Directives (Week {selected_week})")
-            directives_issued = False
-
-            max_ir = league_limits.get("IR", 1)
-            ir_occupied_players = league_roster[league_roster["Fantasy_Slot"].isin(["IR", "IR-R"])]["Player"].tolist()
-            ir_occupied_count = len(ir_occupied_players)
-            ir_eligible_on_bench = bench[(bench["Health_Status"].isin(["IR", "IR-R", "O"])) & (bench["Fantasy_Slot"] == "BN")]
-
-            if not ir_eligible_on_bench.empty:
-                directives_issued = True
-                for _, ir_p in ir_eligible_on_bench.iterrows():
-                    if ir_occupied_count >= max_ir:
-                        st.error(
-                            f"⛔ **STRUCTURAL BOTTLENECK: IR Overflow**\n\n"
-                            f"- **Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).\n"
-                            f"- **Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).\n"
-                            f"- **Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition."
-                        )
-                    else:
-                        st.info(
-                            f"💡 **OPTIMIZATION: Open IR Slot Available**\n\n"
-                            f"- **Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.\n"
-                            f"- **Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff."
-                        )
-
-            benched_skill = bench[(bench["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])) & (bench["Matchup_Proj"] > 0)]
-            starters_skill = starters[starters["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])]
-
-            start_sit_moves = []
-            for _, bench_p in benched_skill.iterrows():
-                if bench_p["NFL_Team"] in effective_locked_teams:
-                    continue
-
-                b_val = bench_p["Matchup_Proj"]
-
-                if bench_p["Real_Pos"] == "QB": valid_slots = ["QB", "S-FLEX"]
-                elif bench_p["Real_Pos"] == "RB": valid_slots = ["RB", "W/R/T", "W/R", "FLEX"]
-                elif bench_p["Real_Pos"] == "WR": valid_slots = ["WR", "W/R/T", "W/R", "FLEX"]
-                elif bench_p["Real_Pos"] == "TE": valid_slots = ["TE", "W/R/T", "FLEX"]
-                elif bench_p["Real_Pos"] == "K": valid_slots = ["K"]
-                elif bench_p["Real_Pos"] == "DEF": valid_slots = ["DEF"]
-                else: valid_slots = []
-
-                eligible_starters = starters_skill[
-                    (starters_skill["Fantasy_Slot"].isin(valid_slots)) &
-                    (~starters_skill["NFL_Team"].isin(effective_locked_teams))
-                ]
-
-                if not eligible_starters.empty:
-                    weakest_starter = eligible_starters.loc[eligible_starters["Matchup_Proj"].idxmin()]
-                    if b_val > weakest_starter["Matchup_Proj"] + 1.5:
-                        start_sit_moves.append({
-                            "Bench_Player": bench_p["Player"],
-                            "Bench_Val": b_val,
-                            "Starter_Player": weakest_starter["Player"],
-                            "Starter_Val": weakest_starter["Matchup_Proj"],
-                            "Slot": weakest_starter["Fantasy_Slot"]
-                        })
-
-            if start_sit_moves:
-                directives_issued = True
-                start_sit_moves = sorted(start_sit_moves, key=lambda x: x["Bench_Val"] - x["Starter_Val"], reverse=True)
-                seen_starters = set()
-
-                for move in start_sit_moves:
-                    if move["Starter_Player"] not in seen_starters:
-                        st.error(
-                            f"🚨 **SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected**\n\n"
-                            f"- **Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.\n"
-                            f"- **Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.\n"
-                            f"- **Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points."
-                        )
-                        seen_starters.add(move["Starter_Player"])
-
-            injured_starters = starters[starters["Health_Status"].isin(["Q", "D", "O"])]
-            if not injured_starters.empty:
-                directives_issued = True
-                for _, s in injured_starters.iterrows():
-                    if s["NFL_Team"] in effective_locked_teams:
-                        continue
-
-                    pos = s["Real_Pos"]
-                    pos_bench = bench[bench["Real_Pos"] == pos]
-
-                    pool = waiver_pool.get(pos, [])
-                    waiver_recommendations = [f"**{p['Player']}** ({p['NFL_Team']})" for p in pool[:2]] if pool else ["Top Projected Waiver Option"]
-
-                    if pos_bench.empty:
-                        st.warning(
-                            f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**\n\n"
-                            f"- **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.\n"
-                            f"- **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
-                        )
-                    else:
-                        healthy_backup = pos_bench[pos_bench["Health_Status"] == "Healthy"]
-                        backup_name = healthy_backup.iloc[0]["Player"] if not healthy_backup.empty else pos_bench.iloc[0]["Player"]
-                        st.info(
-                            f"⚠️ **LINEUP ALERT: Pre-Game Contingency Swap**\n\n"
-                            f"- **Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.\n"
-                            f"- **In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs."
-                        )
-
-            kickers_on_bench = bench[bench["Real_Pos"] == "K"]
-            defs_on_bench = bench[bench["Real_Pos"] == "DEF"]
-
-            if not kickers_on_bench.empty:
-                directives_issued = True
-                for _, k in kickers_on_bench.iterrows():
-                    st.warning(f"📉 **PURGE DIRECTIVE:** Drop backup kicker **{k['Player']} ({k['NFL_Team']})**. Zero marginal variance; backup kickers hold negative opportunity cost.")
-
-            if not defs_on_bench.empty:
-                directives_issued = True
-                for _, d in defs_on_bench.iterrows():
-                    st.warning(f"📉 **PURGE DIRECTIVE:** Drop backup defense **{d['Player']} ({d['NFL_Team']})**. Defensive streaming assets are redundant roster holds.")
-
-            if not directives_issued:
-                st.success("✅ **Zero-Sum Validation:** Roster is mathematically calibrated. Zero structural inefficiencies, unhedged starting liabilities, or Start/Sit errors detected.")
-
-    if active_mode == "yahoo":
-        st.markdown("<br><small>[Fantasy data provided by Yahoo Fantasy](https://football.fantasysports.yahoo.com/)</small>", unsafe_allow_html=True)
-    else:
-        st.markdown("<br><small>Player baselines provided by [nflverse](https://github.com/nflverse/nflverse-data) public NFL stats.</small>", unsafe_allow_html=True)
-elif active_mode == "manual":
-    st.info("Your manual roster is currently empty. Add players above or click **Reset to Demo Roster** to run the lineup audit.")
-
-# =====================================================================
-# TRUE MODEL AUDIT: EXPECTATION VS. REALITY & LEAGUE OVERVIEW
-# =====================================================================
-st.markdown("---")
-st.header("🎯 Model Calibration & Accuracy Audit")
-
-ml_file = "weekly_predictions.csv"
-
-if os.path.exists(ml_file):
-    try:
-        audit_raw = load_weekly_predictions(ml_file, os.stat(ml_file).st_mtime_ns).copy()
-        audit_raw['week'] = pd.to_numeric(audit_raw['week'], errors='coerce')
-
-        # Compute staleness from weekly_predictions.csv BEFORE live schedule backfill
-        max_completed_week = get_max_completed_week(audit_raw, CURRENT_YEAR)
-        curr_yr_preds = audit_raw[(audit_raw['season'] == CURRENT_YEAR) & (audit_raw['week'].notna())]
-        max_pred_week = int(curr_yr_preds['week'].max()) if not curr_yr_preds.empty else 0
-
-        # Backfill live completed results from nflverse schedule up through current week
-        if not official_schedule.empty and 'game_id' in official_schedule.columns and 'game_id' in audit_raw.columns:
-            live_results = official_schedule[['game_id', 'result']].rename(columns={'result': 'live_result'})
-            audit_raw = audit_raw.merge(live_results, on='game_id', how='left')
-            if 'result' in audit_raw.columns:
-                audit_raw['result'] = audit_raw['result'].combine_first(audit_raw['live_result'])
             else:
                 c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
                 with c_sw_demo:
@@ -3113,101 +2766,6 @@ if os.path.exists(ml_file):
                         args=("manual",),
                     )
 
-        tab_team, tab_league, tab_brain = st.tabs([
-            f"🔎 {st.session_state.selected_team} Audit",
-            "🌎 League-Wide Macro Audit",
-            "🧠 Inside the Algorithm (Live Weights)"
-        ])
-
-        # --- TAB 1: TEAM SPECIFIC AUDIT ---
-        with tab_team:
-            t_games = audit_raw[
-                ((audit_raw['home_team'] == selected_abbr) | (audit_raw['away_team'] == selected_abbr)) &
-                (audit_raw['result'].notna()) &
-                (audit_raw['week'].notna()) &
-                (audit_raw['season'] == CURRENT_YEAR)
-            ].sort_values('week')
-
-            if not t_games.empty:
-                audit_records = []
-                model_errors = []
-                directional_wins = []
-
-                for _, r in t_games.iterrows():
-                    is_h = r['home_team'] == selected_abbr
-                    actual_margin = float(r['result'] if is_h else -r['result'])
-                    model_proj = float(r['model_margin'] if is_h else -r['model_margin'])
-
-                    m_err = abs(actual_margin - model_proj)
-                    model_errors.append(m_err)
-
-                    directional_wins.append(1 if is_directional_win(actual_margin, model_proj) else 0)
-
-                    vegas_proj = None
-                    if not official_schedule.empty and 'game_id' in official_schedule.columns and 'game_id' in r:
-                        match_sched = official_schedule[official_schedule['game_id'] == r['game_id']]
-                        if not match_sched.empty and 'spread_line' in match_sched.columns:
-                            raw_spread = match_sched.iloc[0]['spread_line']
-                            if pd.notna(raw_spread):
-                                vegas_proj = float(raw_spread if is_h else -raw_spread)
-
-                    audit_records.append({
-                        "Week": f"Wk {int(r['week']):02d}",
-                        "Model Expectation": round(model_proj, 1),
-                        "Actual Outcome": round(actual_margin, 1),
-                        "Vegas Line (Reference)": round(vegas_proj, 1) if vegas_proj is not None else "N/A"
-                    })
-
-                audit_df = pd.DataFrame(audit_records).set_index("Week")
-                mean_model_err = sum(model_errors) / len(model_errors) if model_errors else 0
-                win_rate = (sum(directional_wins) / len(directional_wins)) * 100 if directional_wins else 0
-
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Games Audited", f"{len(model_errors)} Game(s)")
-                c2.metric("Mean Point Error", f"±{mean_model_err:.1f} pts", help="Average difference between your model's projected margin and actual reality.")
-                c3.metric("Straight-Up Win/Loss Accuracy", f"{win_rate:.0f}%", help="Percentage of games where the model picked the correct outright winner.")
-
-                st.markdown("**Model Expectation vs. Actual Reality**")
-                render_accessible_chart(
-                    "bar",
-                    audit_df[["Model Expectation", "Actual Outcome"]],
-                    title=f"{st.session_state.selected_team}: Model Expectation vs. Actual Outcome",
-                    summary=(
-                        f"{st.session_state.selected_team} across {len(model_errors)} completed game(s): "
-                        f"mean point error ±{mean_model_err:.1f} pts, straight-up win/loss accuracy {win_rate:.0f}%."
-                    ),
-                    index_label="Week",
-                    caption=build_audit_chart_caption(),
-                    max_decimals=1,
-                    color=get_audit_bar_palette(),
-                    stack=False,
-                )
-                st.markdown("**Raw Margin Ledger**")
-                st.dataframe(audit_df, use_container_width=True)
-            else:
-                st.info(f"Model audit data for the {st.session_state.selected_team} will populate here once completed game results are processed by the pipeline.")
-
-        # --- TAB 2: LEAGUE-WIDE MACRO AUDIT ---
-        with tab_league:
-            macro_games = audit_raw[
-                (audit_raw['result'].notna()) &
-                (audit_raw['week'].notna()) &
-                (audit_raw['season'] == CURRENT_YEAR)
-            ].copy()
-            if not macro_games.empty:
-                macro_games['abs_err'] = abs(macro_games['result'] - macro_games['model_margin'])
-                macro_games['correct'] = macro_games.apply(
-                    lambda row: int(is_directional_win(row['result'], row['model_margin'])),
-                    axis=1,
-                )
-
-                overall_mae = macro_games['abs_err'].mean()
-                overall_win = macro_games['correct'].mean() * 100.0
-
-                c1, c2, c3 = st.columns(3)
-                c1.metric("League Games Audited", f"{len(macro_games)} Game(s)")
-                c2.metric("League-Wide Mean Error", f"±{overall_mae:.1f} pts")
-                c3.metric("League-Wide Win/Loss Accuracy", f"{overall_win:.1f}%")
         if not active_roster_df.empty and selected_league:
             league_roster = active_roster_df[active_roster_df["League"] == selected_league].copy()
             locked_nfl_teams = get_locked_nfl_teams(CURRENT_YEAR, selected_week)
@@ -3277,16 +2835,16 @@ if os.path.exists(ml_file):
                         for _, ir_p in ir_eligible_on_bench.iterrows():
                             if ir_occupied_count >= max_ir:
                                 st.error(
-                                    f"⛔ **STRUCTURAL BOTTLENECK: IR Overflow**  \n"
-                                    f"• **Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).  \n"
-                                    f"• **Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).  \n"
-                                    f"• **Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition."
+                                    f"⛔ **STRUCTURAL BOTTLENECK: IR Overflow**\n\n"
+                                    f"- **Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).\n"
+                                    f"- **Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).\n"
+                                    f"- **Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition."
                                 )
                             else:
                                 st.info(
-                                    f"💡 **OPTIMIZATION: Open IR Slot Available**  \n"
-                                    f"• **Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.  \n"
-                                    f"• **Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff."
+                                    f"💡 **OPTIMIZATION: Open IR Slot Available**\n\n"
+                                    f"- **Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.\n"
+                                    f"- **Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff."
                                 )
 
                     benched_skill = bench[(bench["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])) & (bench["Matchup_Proj"] > 0)]
@@ -3331,10 +2889,10 @@ if os.path.exists(ml_file):
                         for move in start_sit_moves:
                             if move["Starter_Player"] not in seen_starters:
                                 st.error(
-                                    f"🚨 **SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected**  \n"
-                                    f"• **Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.  \n"
-                                    f"• **Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.  \n"
-                                    f"• **Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points."
+                                    f"🚨 **SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected**\n\n"
+                                    f"- **Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.\n"
+                                    f"- **Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.\n"
+                                    f"- **Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points."
                                 )
                                 seen_starters.add(move["Starter_Player"])
 
@@ -3353,17 +2911,17 @@ if os.path.exists(ml_file):
 
                             if pos_bench.empty:
                                 st.warning(
-                                    f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**  \n"
-                                    f"• **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.  \n"
-                                    f"• **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
+                                    f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**\n\n"
+                                    f"- **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.\n"
+                                    f"- **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
                                 )
                             else:
                                 healthy_backup = pos_bench[pos_bench["Health_Status"] == "Healthy"]
                                 backup_name = healthy_backup.iloc[0]["Player"] if not healthy_backup.empty else pos_bench.iloc[0]["Player"]
                                 st.info(
-                                    f"⚠️ **LINEUP ALERT: Pre-Game Contingency Swap**  \n"
-                                    f"• **Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.  \n"
-                                    f"• **In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs."
+                                    f"⚠️ **LINEUP ALERT: Pre-Game Contingency Swap**\n\n"
+                                    f"- **Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.\n"
+                                    f"- **In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs."
                                 )
 
                     kickers_on_bench = bench[bench["Real_Pos"] == "K"]
@@ -3388,7 +2946,3 @@ if os.path.exists(ml_file):
                 st.markdown("<br><small>Player baselines provided by [nflverse](https://github.com/nflverse/nflverse-data) public NFL stats.</small>", unsafe_allow_html=True)
         elif active_mode == "manual":
             st.info("Your manual roster is currently empty. Add players above or click **Reset to Demo Roster** to run the lineup audit.")
-    except Exception:
-        st.warning("Unable to render model audit data. Please verify `weekly_predictions.csv`.")
-else:
-    st.info("`weekly_predictions.csv` was not found in the repository root. Run your GitHub Actions workflow to populate model predictions and audit metrics.")
