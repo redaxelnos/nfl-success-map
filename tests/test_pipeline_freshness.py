@@ -176,7 +176,8 @@ def test_workflow_and_requirements_guardrails():
     assert "pyarrow" in workflow
     assert "|| true" not in workflow
     assert "data_manifest.json" in workflow
-    assert "git diff --cached --quiet" in workflow
+    assert "peter-evans/create-pull-request@v7" in workflow
+    assert "git push" not in workflow
 
     reqs = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert "nfl_data_py" not in reqs
