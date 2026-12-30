@@ -32,7 +32,9 @@ def load_app_functions():
 
     selected_nodes = []
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
+        if isinstance(node, ast.ImportFrom) and node.module == "nfl_utils":
+            selected_nodes.append(node)
+        elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
             selected_nodes.append(node)
         elif isinstance(node, ast.Assign):
             targets = {t.id for t in node.targets if isinstance(t, ast.Name)}
