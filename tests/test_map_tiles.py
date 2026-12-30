@@ -4,6 +4,7 @@ import re
 import sys
 import types
 import urllib.parse
+from html import escape as html_escape
 from unittest.mock import MagicMock, patch
 
 import folium
@@ -78,6 +79,7 @@ def _load_map_helpers(fake_secrets=None):
         "os": __import__("os"),
         "math": __import__("math"),
         "urllib": urllib,
+        "html_escape": html_escape,
         "folium": folium,
         "st": fake_st,
         "DEFAULT_MAP_ACCESSIBLE_TITLE": DEFAULT_MAP_ACCESSIBLE_TITLE,
