@@ -201,12 +201,6 @@ def fetch_league_details(oauth, league_key, fallback_name=None):
     return default_name, dict(DEFAULT_LEAGUE_SETTINGS)
 
 
-def fetch_league_settings(oauth, league_key):
-    """Dynamically queries roster slot constraints (e.g., exact IR and BN limits)."""
-    _, limits = fetch_league_details(oauth, league_key)
-    return limits
-
-
 def fetch_top_available_players(oauth, league_key, position="QB", count=4):
     """Scans the waiver wire and free agent pool for top-ranked replacement assets."""
     url = f"https://fantasysports.yahooapis.com/fantasy/v2/league/{league_key}/players;status=A;position={position};sort=AR;count={count}?format=json"
