@@ -7,6 +7,7 @@ import time
 import inspect
 import datetime
 import urllib.parse
+from html import escape as html_escape
 import threading
 import requests
 import folium
@@ -721,7 +722,7 @@ def reset_forecast_controls():
     st.session_state.wea_slider = 0
     st.session_state.trv_slider = 0
 
-st.sidebar.title("Matchup & Vitals Hub")
+st.sidebar.header("Matchup & Vitals Hub")
 
 team_df_row = df_teams[df_teams["team"] == st.session_state.selected_team].iloc[0]
 selected_abbr = team_df_row["abbr"]
@@ -1147,7 +1148,10 @@ if live_data and live_data['status'] == 'in':
     st.sidebar.caption(f"Clock: {live_data['clock']}")
     current_wp = live_data['wp'] if live_data['wp'] is not None else win_prob
     st.sidebar.metric(label="In-Game Live Win Probability", value=f"{current_wp}%")
-    st.sidebar.progress(safe_progress_val(current_wp))
+    st.sidebar.progress(
+        safe_progress_val(current_wp),
+        text=f"In-game win probability: {current_wp}%",
+    )
     if live_data.get('possession'):
         st.sidebar.caption(f"Last Play: {live_data['possession']}")
 elif live_data and live_data['status'] == 'post':
@@ -1157,7 +1161,10 @@ elif live_data and live_data['status'] == 'post':
 else:
     st.sidebar.info(f"⏳ **Upcoming Matchup:** vs. {opp_name}")
     st.sidebar.metric(label="Projected Pre-Game Win Likelihood", value=f"{win_prob}%")
-    st.sidebar.progress(safe_progress_val(win_prob))
+    st.sidebar.progress(
+        safe_progress_val(win_prob),
+        text=f"Projected pre-game win likelihood: {win_prob}%",
+    )
 
 # =====================================================================
 # WEEKLY SLATE & SPREAD EDGE BOARD
@@ -1396,7 +1403,7 @@ if latest_run_date is not None:
 
 freshness_label = get_pipeline_freshness_label("data_manifest.json", m_df)
 
-st.subheader("📊 Algorithmic Performance (Out-of-Time Backtested)")
+st.header("📊 Algorithmic Performance (Out-of-Time Backtested)")
 st.caption(f"Pipeline Status: **{freshness_label}**")
 if stale_days is not None and stale_days > STALE_METRICS_DAYS and latest_run_date is not None:
     st.info(
@@ -1439,7 +1446,7 @@ if not m_df.empty and 'date' in m_df.columns and len(m_df) > 1:
 st.markdown("---")
 map_hdr_col, map_legend_col = st.columns([2, 3])
 with map_hdr_col:
-    st.subheader("Interactive NFL Landscape")
+    st.header("Interactive NFL Landscape")
 with map_legend_col:
     legend_parts = [
         "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;'>"
@@ -1580,20 +1587,41 @@ def build_nfl_map(
             ).add_to(m)
 
         icon_size = (38, 38) if is_selected else (32, 32)
-        popup_html = None
+        team_safe = html_escape(str(team))
+        to_safe = html_escape(str(to_m))
+        sos_safe = html_escape(str(sos))
+        stadium_safe = html_escape(str(stadium))
         if is_selected:
-            badge_label = "INTL" if is_intl else matchup_loc.upper()
+            badge_label = html_escape("INTL" if is_intl else str(matchup_loc).upper())
             popup_html = (
-                f"<div style='font-family:Inter,sans-serif;min-width:200px;'>"
-                f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
-                f"<b>{team}</b>"
-                f"<span style='background:#ffdad8;color:#bb0027;font-size:10px;font-weight:700;padding:1px 6px;border-radius:4px;'>{badge_label}</span>"
-                f"</div>"
-                f"<small style='color:#44474e;'>{stadium}</small><hr style='margin:5px 0;border:none;border-top:1px solid #e0e3e6;'>"
-                f"Off: <b>#{off_r}</b> | Def: <b>#{def_r}</b> | TO: <b>{to_m}</b><br>"
-                f"SOS: <b>{sos}</b><br>"
-                f"Adjusted Playoff: <b style='color:#bb0027;'>{adj_p}%</b> <span style='color:#44474e;'>(Base {base_p}%)</span>"
-                f"</div>"
+                f'<div style="font-family: Inter, sans-serif; font-size: 13px; line-height: 1.35; min-width: 200px;">'
+                f'<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">'
+                f'<h3 style="margin: 0; font-size: 14px;">{team_safe}</h3>'
+                f'<span style="background: #ffdad8; color: #bb0027; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px;">{badge_label}</span>'
+                f'</div>'
+                f'<ul style="margin: 0; padding-left: 16px;">'
+                f'<li><strong>Offense:</strong> #{off_r}</li>'
+                f'<li><strong>Defense:</strong> #{def_r}</li>'
+                f'<li><strong>Turnover Margin:</strong> {to_safe}</li>'
+                f'<li><strong>SOS:</strong> {sos_safe}</li>'
+                f'<li><strong>Adjusted Playoff:</strong> <span style="color: #bb0027; font-weight: 700;">{adj_p}%</span> <span style="color: #44474e;">(Base {base_p}%)</span></li>'
+                f'<li><strong>Stadium:</strong> {stadium_safe}</li>'
+                f'</ul>'
+                f'</div>'
+            )
+        else:
+            popup_html = (
+                f'<div style="font-family: sans-serif; font-size: 13px; line-height: 1.35;">'
+                f'<h3 style="margin: 0 0 6px 0; font-size: 14px;">{team_safe}</h3>'
+                f'<ul style="margin: 0; padding-left: 16px;">'
+                f'<li><strong>Offense:</strong> #{off_r}</li>'
+                f'<li><strong>Defense:</strong> #{def_r}</li>'
+                f'<li><strong>Turnover Margin:</strong> {to_safe}</li>'
+                f'<li><strong>SOS:</strong> {sos_safe}</li>'
+                f'<li><strong>Base Playoff:</strong> {base_p}%</li>'
+                f'<li><strong>Stadium:</strong> {stadium_safe}</li>'
+                f'</ul>'
+                f'</div>'
             )
         create_accessible_team_marker(
             location=[lat, lon],
@@ -1622,11 +1650,18 @@ def build_nfl_map(
             interactive=False,
         ).add_to(m)
         intl_label = dest_venue or "International Venue"
+        intl_label_safe = html_escape(str(intl_label))
+        active_safe = html_escape(str(active_team))
+        opp_safe = html_escape(str(opponent_team or "Opponent"))
         intl_popup = (
-            f"<b>{intl_label}</b><br>"
-            f"Week {week_num} International Matchup<br>"
-            f"{active_team} vs {opponent_team or 'Opponent'}<br>"
-            f"Flight: <b>{travel_miles:,.1f} mi</b>"
+            f'<div style="font-family: sans-serif; font-size: 13px; line-height: 1.35;">'
+            f'<h3 style="margin: 0 0 6px 0; font-size: 14px;">{intl_label_safe}</h3>'
+            f'<ul style="margin: 0; padding-left: 16px;">'
+            f'<li><strong>Event:</strong> Week {week_num} International Matchup</li>'
+            f'<li><strong>Matchup:</strong> {active_safe} vs {opp_safe}</li>'
+            f'<li><strong>Flight:</strong> {travel_miles:,.1f} mi</li>'
+            f'</ul>'
+            f'</div>'
         )
         folium.Marker(
             location=[dest_lat, dest_lon],
@@ -2232,16 +2267,16 @@ if not active_roster_df.empty and selected_league:
                 for _, ir_p in ir_eligible_on_bench.iterrows():
                     if ir_occupied_count >= max_ir:
                         st.error(
-                            f"⛔ **STRUCTURAL BOTTLENECK: IR Overflow**  \n"
-                            f"• **Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).  \n"
-                            f"• **Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).  \n"
-                            f"• **Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition."
+                            f"⛔ **STRUCTURAL BOTTLENECK: IR Overflow**\n\n"
+                            f"- **Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).\n"
+                            f"- **Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).\n"
+                            f"- **Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition."
                         )
                     else:
                         st.info(
-                            f"💡 **OPTIMIZATION: Open IR Slot Available**  \n"
-                            f"• **Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.  \n"
-                            f"• **Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff."
+                            f"💡 **OPTIMIZATION: Open IR Slot Available**\n\n"
+                            f"- **Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.\n"
+                            f"- **Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff."
                         )
 
             benched_skill = bench[(bench["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])) & (bench["Matchup_Proj"] > 0)]
@@ -2286,10 +2321,10 @@ if not active_roster_df.empty and selected_league:
                 for move in start_sit_moves:
                     if move["Starter_Player"] not in seen_starters:
                         st.error(
-                            f"🚨 **SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected**  \n"
-                            f"• **Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.  \n"
-                            f"• **Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.  \n"
-                            f"• **Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points."
+                            f"🚨 **SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected**\n\n"
+                            f"- **Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.\n"
+                            f"- **Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.\n"
+                            f"- **Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points."
                         )
                         seen_starters.add(move["Starter_Player"])
 
@@ -2308,17 +2343,17 @@ if not active_roster_df.empty and selected_league:
 
                     if pos_bench.empty:
                         st.warning(
-                            f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**  \n"
-                            f"• **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.  \n"
-                            f"• **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
+                            f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**\n\n"
+                            f"- **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.\n"
+                            f"- **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
                         )
                     else:
                         healthy_backup = pos_bench[pos_bench["Health_Status"] == "Healthy"]
                         backup_name = healthy_backup.iloc[0]["Player"] if not healthy_backup.empty else pos_bench.iloc[0]["Player"]
                         st.info(
-                            f"⚠️ **LINEUP ALERT: Pre-Game Contingency Swap**  \n"
-                            f"• **Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.  \n"
-                            f"• **In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs."
+                            f"⚠️ **LINEUP ALERT: Pre-Game Contingency Swap**\n\n"
+                            f"- **Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.\n"
+                            f"- **In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs."
                         )
 
             kickers_on_bench = bench[bench["Real_Pos"] == "K"]
@@ -2348,7 +2383,7 @@ elif active_mode == "manual":
 # TRUE MODEL AUDIT: EXPECTATION VS. REALITY & LEAGUE OVERVIEW
 # =====================================================================
 st.markdown("---")
-st.subheader("🎯 Model Calibration & Accuracy Audit")
+st.header("🎯 Model Calibration & Accuracy Audit")
 
 ml_file = "weekly_predictions.csv"
 
