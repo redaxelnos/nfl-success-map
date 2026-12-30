@@ -98,7 +98,7 @@ def _normalize_oauth_credentials(oauth_credentials):
         else:
             if not os.path.exists(raw):
                 raise FileNotFoundError(f"Missing {raw}. Ensure authentication file is present.")
-            with open(raw, "r", encoding="utf-8") as f:
+            with open(raw, encoding="utf-8") as f:
                 creds = json.load(f)
     else:
         raise TypeError("Yahoo OAuth2 credentials must be a mapping, JSON string, or file path.")
@@ -209,18 +209,41 @@ def fetch_top_available_players(oauth, league_key, position="QB", count=4):
         res = oauth.session.get(url, timeout=10)
         if res.status_code == 200:
             data = res.json()
-            players_dict = data['fantasy_content']['league'][1]['players']
-            num_players = players_dict.get('count', 0)
+            players_dict = data["fantasy_content"]["league"][1]["players"]
+            num_players = players_dict.get("count", 0)
             for idx in range(num_players):
-                p_entry = players_dict[str(idx)]['player'][0]
-                name = next((i['name']['full'] for i in p_entry if isinstance(i, dict) and 'name' in i), "Unknown")
-                team = next((i['editorial_team_abbr'] for i in p_entry if isinstance(i, dict) and 'editorial_team_abbr' in i), "UNK").upper()
-                pos = next((i['primary_position'] for i in p_entry if isinstance(i, dict) and 'primary_position' in i), position)
-                status = next((i['status'] for i in p_entry if isinstance(i, dict) and 'status' in i), "Healthy")
-                available.append({"Player": name, "NFL_Team": team, "Position": pos, "Status": status})
+                p_entry = players_dict[str(idx)]["player"][0]
+                name = next(
+                    (i["name"]["full"] for i in p_entry if isinstance(i, dict) and "name" in i),
+                    "Unknown",
+                )
+                team = next(
+                    (
+                        i["editorial_team_abbr"]
+                        for i in p_entry
+                        if isinstance(i, dict) and "editorial_team_abbr" in i
+                    ),
+                    "UNK",
+                ).upper()
+                pos = next(
+                    (
+                        i["primary_position"]
+                        for i in p_entry
+                        if isinstance(i, dict) and "primary_position" in i
+                    ),
+                    position,
+                )
+                status = next(
+                    (i["status"] for i in p_entry if isinstance(i, dict) and "status" in i),
+                    "Healthy",
+                )
+                available.append(
+                    {"Player": name, "NFL_Team": team, "Position": pos, "Status": status}
+                )
     except Exception as exc:  # noqa: BLE001
         logger.debug("Failed to fetch Yahoo waivers for %s (%s): %s", league_key, position, exc)
     return available
+
 
 def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None):
     """Primary execution pipeline fetching all authenticated NFL leagues (or an optional allowlist)."""
@@ -233,18 +256,21 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None):
         raise ConnectionError(f"Yahoo API Error {response.status_code}: {response.text}")
 
     data = response.json()
-    teams_data = data['fantasy_content']['users']['0']['user'][1]['games']['0']['game'][1]['teams']
+    teams_data = data["fantasy_content"]["users"]["0"]["user"][1]["games"]["0"]["game"][1]["teams"]
 
     roster_rows = []
     league_meta = {}
     league_key_to_name = {}
 
-    for team_idx in range(teams_data.get('count', 0)):
-        team = teams_data[str(team_idx)]['team']
-        team_key = team[0][0]['team_key']
-        league_id = team_key.split('.l.')[1].split('.t.')[0]
-        league_key = team_key.rsplit('.t.', 1)[0]
-        team_name = next((item['name'] for item in team[0] if isinstance(item, dict) and 'name' in item), "Unknown")
+    for team_idx in range(teams_data.get("count", 0)):
+        team = teams_data[str(team_idx)]["team"]
+        team_key = team[0][0]["team_key"]
+        league_id = team_key.split(".l.")[1].split(".t.")[0]
+        league_key = team_key.rsplit(".t.", 1)[0]
+        team_name = next(
+            (item["name"] for item in team[0] if isinstance(item, dict) and "name" in item),
+            "Unknown",
+        )
 
         if allowlist and league_id not in allowlist:
             continue
@@ -253,9 +279,14 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None):
             league_name = league_key_to_name[league_key]
         else:
             fallback_name = f"League {league_id}"
-            resolved_name, settings = fetch_league_details(oauth, league_key, fallback_name=fallback_name)
+            resolved_name, settings = fetch_league_details(
+                oauth, league_key, fallback_name=fallback_name
+            )
             league_name = resolved_name
-            if league_name in league_meta and league_meta[league_name].get("league_key") != league_key:
+            if (
+                league_name in league_meta
+                and league_meta[league_name].get("league_key") != league_key
+            ):
                 league_name = f"{resolved_name} ({league_id})"
             league_key_to_name[league_key] = league_name
 
@@ -269,34 +300,69 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None):
                 "waivers": {"QB": waiver_qbs, "RB": waiver_rbs, "WR": waiver_wrs},
             }
 
-        roster_container = next((item for item in team if isinstance(item, dict) and 'roster' in item), None)
+        roster_container = next(
+            (item for item in team if isinstance(item, dict) and "roster" in item), None
+        )
         if not roster_container:
             continue
 
-        roster_data = roster_container['roster']['0']['players']
+        roster_data = roster_container["roster"]["0"]["players"]
 
-        for p_idx in range(roster_data.get('count', 0)):
-            player = roster_data[str(p_idx)]['player']
+        for p_idx in range(roster_data.get("count", 0)):
+            player = roster_data[str(p_idx)]["player"]
             details = player[0]
 
-            p_name = next((i['name']['full'] for i in details if isinstance(i, dict) and 'name' in i), "Unknown")
-            p_id = next((i['player_id'] for i in details if isinstance(i, dict) and 'player_id' in i), "Unknown")
-            nfl_team = next((i['editorial_team_abbr'] for i in details if isinstance(i, dict) and 'editorial_team_abbr' in i), "UNK").upper()
-            real_pos = next((i['primary_position'] for i in details if isinstance(i, dict) and 'primary_position' in i), "UNK")
-            status = next((i['status'] for i in details if isinstance(i, dict) and 'status' in i), "Healthy")
+            p_name = next(
+                (i["name"]["full"] for i in details if isinstance(i, dict) and "name" in i),
+                "Unknown",
+            )
+            p_id = next(
+                (i["player_id"] for i in details if isinstance(i, dict) and "player_id" in i),
+                "Unknown",
+            )
+            nfl_team = next(
+                (
+                    i["editorial_team_abbr"]
+                    for i in details
+                    if isinstance(i, dict) and "editorial_team_abbr" in i
+                ),
+                "UNK",
+            ).upper()
+            real_pos = next(
+                (
+                    i["primary_position"]
+                    for i in details
+                    if isinstance(i, dict) and "primary_position" in i
+                ),
+                "UNK",
+            )
+            status = next(
+                (i["status"] for i in details if isinstance(i, dict) and "status" in i), "Healthy"
+            )
 
-            pos_data = next((i for i in player if isinstance(i, dict) and 'selected_position' in i), None)
-            fantasy_slot = next((sp['position'] for sp in pos_data['selected_position'] if 'position' in sp), "BN") if pos_data else "BN"
+            pos_data = next(
+                (i for i in player if isinstance(i, dict) and "selected_position" in i), None
+            )
+            fantasy_slot = (
+                next(
+                    (sp["position"] for sp in pos_data["selected_position"] if "position" in sp),
+                    "BN",
+                )
+                if pos_data
+                else "BN"
+            )
 
-            roster_rows.append({
-                "League": league_name,
-                "Fantasy_Team": team_name,
-                "Player": p_name,
-                "NFL_Team": nfl_team,
-                "Real_Pos": real_pos,
-                "Fantasy_Slot": fantasy_slot,
-                "Health_Status": status,
-                "Player_ID": p_id,
-            })
+            roster_rows.append(
+                {
+                    "League": league_name,
+                    "Fantasy_Team": team_name,
+                    "Player": p_name,
+                    "NFL_Team": nfl_team,
+                    "Real_Pos": real_pos,
+                    "Fantasy_Slot": fantasy_slot,
+                    "Health_Status": status,
+                    "Player_ID": p_id,
+                }
+            )
 
     return pd.DataFrame(roster_rows, columns=ROSTER_COLUMNS), league_meta

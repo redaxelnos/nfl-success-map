@@ -78,28 +78,38 @@ def _build_league_settings_payload(name, ir_count=2, bn_count=5):
 
 def test_fetch_complete_fantasy_state_fetches_arbitrary_leagues_without_hardcoded_filter():
     """Any valid Yahoo NFL league ID must be returned with real league metadata name or fallback."""
-    roster_payload = _build_yahoo_roster_payload([
-        {
-            "team_key": "449.l.111222.t.3",
-            "team_name": "Gridiron Wizards",
-            "players": [
-                {"name": "Joe Burrow", "id": "32671", "team": "cin", "pos": "QB", "slot": "QB"},
-            ],
-        },
-        {
-            "team_key": "449.l.999888.t.7",
-            "team_name": "Sunday Legends",
-            "players": [
-                {"name": "CeeDee Lamb", "id": "32687", "team": "dal", "pos": "WR", "slot": "WR"},
-            ],
-        },
-    ])
+    roster_payload = _build_yahoo_roster_payload(
+        [
+            {
+                "team_key": "449.l.111222.t.3",
+                "team_name": "Gridiron Wizards",
+                "players": [
+                    {"name": "Joe Burrow", "id": "32671", "team": "cin", "pos": "QB", "slot": "QB"},
+                ],
+            },
+            {
+                "team_key": "449.l.999888.t.7",
+                "team_name": "Sunday Legends",
+                "players": [
+                    {
+                        "name": "CeeDee Lamb",
+                        "id": "32687",
+                        "team": "dal",
+                        "pos": "WR",
+                        "slot": "WR",
+                    },
+                ],
+            },
+        ]
+    )
 
     def fake_get(url, timeout=10):
         if "teams/roster" in url:
             return _make_mock_response(roster_payload)
         if "449.l.111222/settings" in url:
-            return _make_mock_response(_build_league_settings_payload("Work Dynasty League", ir_count=2, bn_count=7))
+            return _make_mock_response(
+                _build_league_settings_payload("Work Dynasty League", ir_count=2, bn_count=7)
+            )
         if "449.l.999888/settings" in url:
             # Missing league name -> must fall back to "League 999888"
             return _make_mock_response({"fantasy_content": {"league": [{}, {}]}})
@@ -123,18 +133,24 @@ def test_fetch_complete_fantasy_state_respects_optional_allowlist_env(monkeypatc
     """When YAHOO_ALLOWED_LEAGUE_IDS is set, only allowlisted leagues are returned."""
     monkeypatch.setenv("YAHOO_ALLOWED_LEAGUE_IDS", "111222")
 
-    roster_payload = _build_yahoo_roster_payload([
-        {
-            "team_key": "449.l.111222.t.1",
-            "team_name": "Team A",
-            "players": [{"name": "Joe Burrow", "id": "1", "team": "cin", "pos": "QB", "slot": "QB"}],
-        },
-        {
-            "team_key": "449.l.555666.t.2",
-            "team_name": "Team B",
-            "players": [{"name": "Josh Allen", "id": "2", "team": "buf", "pos": "QB", "slot": "QB"}],
-        },
-    ])
+    roster_payload = _build_yahoo_roster_payload(
+        [
+            {
+                "team_key": "449.l.111222.t.1",
+                "team_name": "Team A",
+                "players": [
+                    {"name": "Joe Burrow", "id": "1", "team": "cin", "pos": "QB", "slot": "QB"}
+                ],
+            },
+            {
+                "team_key": "449.l.555666.t.2",
+                "team_name": "Team B",
+                "players": [
+                    {"name": "Josh Allen", "id": "2", "team": "buf", "pos": "QB", "slot": "QB"}
+                ],
+            },
+        ]
+    )
 
     def fake_get(url, timeout=10):
         if "teams/roster" in url:
@@ -168,7 +184,9 @@ def test_demo_roster_schema_and_actionable_directives():
         "Derrick Henry": 18.9,
         "Garrett Wilson": 15.1,
     }
-    df, meta = fr.build_demo_roster(ppg_dict=ppg_dict, player_catalog=fr.get_fallback_player_catalog())
+    df, meta = fr.build_demo_roster(
+        ppg_dict=ppg_dict, player_catalog=fr.get_fallback_player_catalog()
+    )
 
     assert list(df.columns) == fp.ROSTER_COLUMNS
     assert not df.empty
@@ -184,7 +202,9 @@ def test_demo_roster_schema_and_actionable_directives():
 
     # Verify a bench WR outscores a starting WR by > 1.5 PPG
     wr_starters = starters[starters["Real_Pos"] == "WR"]["Player"].tolist()
-    wr_bench = bench[(bench["Real_Pos"] == "WR") & (bench["Health_Status"] == "Healthy")]["Player"].tolist()
+    wr_bench = bench[(bench["Real_Pos"] == "WR") & (bench["Health_Status"] == "Healthy")][
+        "Player"
+    ].tolist()
     assert any(ppg_dict[b] > ppg_dict[s] + 1.5 for b in wr_bench for s in wr_starters)
 
 
@@ -216,11 +236,34 @@ def test_manual_roster_add_update_remove_and_normalize():
 
 def test_build_player_catalog_from_weekly_includes_skill_and_defenses():
     """Catalog builder extracts nflverse skill players and appends team defenses."""
-    weekly_df = pd.DataFrame([
-        {"player_display_name": "Joe Burrow", "position": "QB", "team": "CIN", "week": 1, "season_type": "REG", "fantasy_points_ppr": 22.0},
-        {"player_display_name": "Tee Higgins", "position": "WR", "team": "CIN", "week": 1, "season_type": "REG", "fantasy_points_ppr": 18.5},
-        {"player_display_name": "Random Lineman", "position": "OL", "team": "CIN", "week": 1, "season_type": "REG", "fantasy_points_ppr": 0.0},
-    ])
+    weekly_df = pd.DataFrame(
+        [
+            {
+                "player_display_name": "Joe Burrow",
+                "position": "QB",
+                "team": "CIN",
+                "week": 1,
+                "season_type": "REG",
+                "fantasy_points_ppr": 22.0,
+            },
+            {
+                "player_display_name": "Tee Higgins",
+                "position": "WR",
+                "team": "CIN",
+                "week": 1,
+                "season_type": "REG",
+                "fantasy_points_ppr": 18.5,
+            },
+            {
+                "player_display_name": "Random Lineman",
+                "position": "OL",
+                "team": "CIN",
+                "week": 1,
+                "season_type": "REG",
+                "fantasy_points_ppr": 0.0,
+            },
+        ]
+    )
     teams_df = pd.DataFrame([{"team": "Pittsburgh Steelers", "abbr": "PIT", "Def": 1}])
 
     catalog = fr.build_player_catalog_from_weekly(weekly_df, lambda s: s.strip(), df_teams=teams_df)

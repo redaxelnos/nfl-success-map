@@ -22,7 +22,8 @@ def _load_app_helpers():
     tree = ast.parse(app_source)
     target_names = {"get_pipeline_freshness_label", "get_max_completed_week"}
     selected = [
-        node for node in tree.body
+        node
+        for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name in target_names
     ]
     assert {node.name for node in selected} == target_names
@@ -75,7 +76,7 @@ def test_invalid_schedule_url_raises_and_exits_nonzero(tmp_path):
 
 
 def test_invalid_pbp_url_raises():
-    with pytest.raises(Exception):
+    with pytest.raises((OSError, RuntimeError, ValueError)):
         update_model.load_nflverse_pbp(
             [2026],
             pbp_url_template="file:///nonexistent/play_by_play_{year}.parquet",
@@ -98,12 +99,26 @@ def test_manifest_and_csv_schemas():
 
     expected_schemas = {
         "weekly_predictions.csv": [
-            "game_id", "season", "week", "home_team", "away_team",
-            "home_win_prob", "away_win_prob", "model_margin",
-            "market_margin", "home_edge", "result",
+            "game_id",
+            "season",
+            "week",
+            "home_team",
+            "away_team",
+            "home_win_prob",
+            "away_win_prob",
+            "model_margin",
+            "market_margin",
+            "home_edge",
+            "result",
         ],
         "team_rankings.csv": [
-            "abbr", "Off", "Def", "TO", "SOS", "Rating", "BasePlayoff",
+            "abbr",
+            "Off",
+            "Def",
+            "TO",
+            "SOS",
+            "Rating",
+            "BasePlayoff",
         ],
         "model_metrics.csv": ["accuracy", "brier_score", "log_loss", "date"],
         "feature_weights.csv": ["Feature", "Importance"],
@@ -118,11 +133,13 @@ def test_app_freshness_label_uses_manifest_then_metrics_fallback(tmp_path):
     get_freshness, _ = _load_app_helpers()
     manifest_file = tmp_path / "data_manifest.json"
     manifest_file.write_text(
-        json.dumps({
-            "last_run_utc": "2026-12-29T18:57:01Z",
-            "season": 2026,
-            "latest_completed_week": 16,
-        }),
+        json.dumps(
+            {
+                "last_run_utc": "2026-12-29T18:57:01Z",
+                "season": 2026,
+                "latest_completed_week": 16,
+            }
+        ),
         encoding="utf-8",
     )
     metrics_df = pd.DataFrame([{"date": "2026-11-24", "accuracy": 0.638}])
@@ -148,22 +165,26 @@ def test_app_freshness_label_uses_manifest_then_metrics_fallback(tmp_path):
 def test_app_max_completed_week_detects_staleness_with_prepopulated_week18():
     _, get_max_completed_week = _load_app_helpers()
     # Stale CSV: rows exist through Week 18, but results stop at Week 11
-    stale_df = pd.DataFrame([
-        {"season": 2026, "week": 11, "result": 7.0},
-        {"season": 2026, "week": 12, "result": None},
-        {"season": 2026, "week": 18, "result": None},
-    ])
+    stale_df = pd.DataFrame(
+        [
+            {"season": 2026, "week": 11, "result": 7.0},
+            {"season": 2026, "week": 12, "result": None},
+            {"season": 2026, "week": 18, "result": None},
+        ]
+    )
     default_week = 17
     max_completed = get_max_completed_week(stale_df, 2026)
     assert max_completed == 11
     assert max_completed < default_week - 1
 
     # Fresh CSV: results through Week 16 when DEFAULT_WEEK is 17
-    fresh_df = pd.DataFrame([
-        {"season": 2026, "week": 16, "result": -3.0},
-        {"season": 2026, "week": 17, "result": None},
-        {"season": 2026, "week": 18, "result": None},
-    ])
+    fresh_df = pd.DataFrame(
+        [
+            {"season": 2026, "week": 16, "result": -3.0},
+            {"season": 2026, "week": 17, "result": None},
+            {"season": 2026, "week": 18, "result": None},
+        ]
+    )
     max_completed_fresh = get_max_completed_week(fresh_df, 2026)
     assert max_completed_fresh == 16
     assert not (max_completed_fresh < default_week - 1)

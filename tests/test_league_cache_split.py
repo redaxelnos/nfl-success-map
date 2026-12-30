@@ -50,7 +50,7 @@ def load_app_functions():
         "requests": requests,
         "st": st,
     }
-    exec(compile(mod, str(APP_PATH), "exec"), ns)  # noqa: S102
+    exec(compile(mod, str(APP_PATH), "exec"), ns)
     return ns
 
 
@@ -305,7 +305,9 @@ def test_load_team_news_regression_normal_alias_and_failures(app_ns):
 
         # Team with no injuries returns fallback string
         buf = app_ns["load_team_news"]("BUF", year)
-        assert buf["injuries"] == ["✅ No active impact injuries reported (or injury feed unavailable)."]
+        assert buf["injuries"] == [
+            "✅ No active impact injuries reported (or injury feed unavailable)."
+        ]
 
     # Network failure fallbacks
     st.cache_data.clear()

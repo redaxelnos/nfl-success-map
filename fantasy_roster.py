@@ -75,16 +75,18 @@ def normalize_roster_df(records, league_name=MANUAL_LEAGUE_NAME, fantasy_team=MA
         health_status = str(row.get("Health_Status", "Healthy")).strip() or "Healthy"
         player_id = str(row.get("Player_ID") or _make_player_id(player, nfl_team))
 
-        normalized.append({
-            "League": str(row.get("League") or league_name),
-            "Fantasy_Team": str(row.get("Fantasy_Team") or fantasy_team),
-            "Player": player,
-            "NFL_Team": nfl_team,
-            "Real_Pos": real_pos,
-            "Fantasy_Slot": fantasy_slot,
-            "Health_Status": health_status,
-            "Player_ID": player_id,
-        })
+        normalized.append(
+            {
+                "League": str(row.get("League") or league_name),
+                "Fantasy_Team": str(row.get("Fantasy_Team") or fantasy_team),
+                "Player": player,
+                "NFL_Team": nfl_team,
+                "Real_Pos": real_pos,
+                "Fantasy_Slot": fantasy_slot,
+                "Health_Status": health_status,
+                "Player_ID": player_id,
+            }
+        )
 
     return pd.DataFrame(normalized, columns=ROSTER_COLUMNS)
 
@@ -97,12 +99,14 @@ def get_fallback_player_catalog(df_teams=None):
         for _, row in df_teams.iterrows():
             def_name = f"{row['team']} DEF"
             if def_name not in existing_defs:
-                catalog.append({
-                    "Player": def_name,
-                    "NFL_Team": str(row["abbr"]).upper(),
-                    "Real_Pos": "DEF",
-                    "PPG": 7.0,
-                })
+                catalog.append(
+                    {
+                        "Player": def_name,
+                        "NFL_Team": str(row["abbr"]).upper(),
+                        "Real_Pos": "DEF",
+                        "PPG": 7.0,
+                    }
+                )
     return catalog
 
 
@@ -119,7 +123,9 @@ def build_player_catalog_from_weekly(weekly_df, clean_name_fn, df_teams=None):
 
     name_col = "player_display_name" if "player_display_name" in df.columns else "player_name"
     pts_col = "fantasy_points_ppr" if "fantasy_points_ppr" in df.columns else "fantasy_points"
-    team_col = "recent_team" if "recent_team" in df.columns else ("team" if "team" in df.columns else None)
+    team_col = (
+        "recent_team" if "recent_team" in df.columns else ("team" if "team" in df.columns else None)
+    )
     pos_col = "position" if "position" in df.columns else None
 
     if name_col not in df.columns or pts_col not in df.columns:
@@ -151,23 +157,27 @@ def build_player_catalog_from_weekly(weekly_df, clean_name_fn, df_teams=None):
         nfl_team = NFL_ABBR_MAP.get(raw_team, raw_team)
         pos = str(row[pos_col]).upper() if pos_col and pd.notna(row[pos_col]) else "WR"
         ppg = round(float(row[pts_col]), 1) if pd.notna(row[pts_col]) else 0.0
-        catalog.append({
-            "Player": row["clean_name"],
-            "NFL_Team": nfl_team,
-            "Real_Pos": pos,
-            "PPG": ppg,
-        })
+        catalog.append(
+            {
+                "Player": row["clean_name"],
+                "NFL_Team": nfl_team,
+                "Real_Pos": pos,
+                "PPG": ppg,
+            }
+        )
 
     if df_teams is not None and not df_teams.empty:
         for _, row in df_teams.iterrows():
             def_rank = float(row.get("Def", 16))
             est_ppg = round(max(4.0, 10.5 - (def_rank * 0.15)), 1)
-            catalog.append({
-                "Player": f"{row['team']} DEF",
-                "NFL_Team": str(row["abbr"]).upper(),
-                "Real_Pos": "DEF",
-                "PPG": est_ppg,
-            })
+            catalog.append(
+                {
+                    "Player": f"{row['team']} DEF",
+                    "NFL_Team": str(row["abbr"]).upper(),
+                    "Real_Pos": "DEF",
+                    "PPG": est_ppg,
+                }
+            )
 
     return catalog
 
@@ -197,7 +207,8 @@ def get_demo_roster_entries(ppg_dict=None, player_catalog=None):
             starter_wr2_name, bench_wr_name = bench_wr_name, starter_wr2_name
         elif player_catalog:
             wrs = [
-                p for p in player_catalog
+                p
+                for p in player_catalog
                 if p["Real_Pos"] == "WR" and p["Player"] not in {"CeeDee Lamb", starter_wr2_name}
             ]
             if len(wrs) >= 2:
@@ -225,27 +236,31 @@ def get_demo_roster_entries(ppg_dict=None, player_catalog=None):
     entries = []
     for name, fb_team, fb_pos, slot, health in seed_specs:
         p_name, p_team, p_pos = _lookup_player(catalog_by_name, name, fb_team, fb_pos)
-        entries.append({
-            "Player": p_name,
-            "NFL_Team": p_team,
-            "Real_Pos": p_pos,
-            "Fantasy_Slot": slot,
-            "Health_Status": health,
-        })
+        entries.append(
+            {
+                "Player": p_name,
+                "NFL_Team": p_team,
+                "Real_Pos": p_pos,
+                "Fantasy_Slot": slot,
+                "Health_Status": health,
+            }
+        )
     return entries
 
 
 def _build_waivers_from_catalog(player_catalog, rostered_names):
     waivers = {"QB": [], "RB": [], "WR": []}
-    for p in (player_catalog or _FALLBACK_PLAYERS):
+    for p in player_catalog or _FALLBACK_PLAYERS:
         pos = p.get("Real_Pos")
         if pos in waivers and p["Player"] not in rostered_names and len(waivers[pos]) < 3:
-            waivers[pos].append({
-                "Player": p["Player"],
-                "NFL_Team": p["NFL_Team"],
-                "Position": pos,
-                "Status": "Healthy",
-            })
+            waivers[pos].append(
+                {
+                    "Player": p["Player"],
+                    "NFL_Team": p["NFL_Team"],
+                    "Position": pos,
+                    "Status": "Healthy",
+                }
+            )
     return waivers
 
 
@@ -264,7 +279,9 @@ def build_demo_roster(ppg_dict=None, player_catalog=None):
     return df, meta
 
 
-def add_manual_player(entries, player, nfl_team, real_pos, fantasy_slot="BN", health_status="Healthy"):
+def add_manual_player(
+    entries, player, nfl_team, real_pos, fantasy_slot="BN", health_status="Healthy"
+):
     """Adds a player to manual roster entries (or updates slot/health if already present)."""
     updated = [dict(item) for item in (entries or [])]
     clean_name = str(player).strip()
@@ -284,13 +301,15 @@ def add_manual_player(entries, player, nfl_team, real_pos, fantasy_slot="BN", he
             item["Health_Status"] = health
             return updated
 
-    updated.append({
-        "Player": clean_name,
-        "NFL_Team": team,
-        "Real_Pos": pos,
-        "Fantasy_Slot": slot,
-        "Health_Status": health,
-    })
+    updated.append(
+        {
+            "Player": clean_name,
+            "NFL_Team": team,
+            "Real_Pos": pos,
+            "Fantasy_Slot": slot,
+            "Health_Status": health,
+        }
+    )
     return updated
 
 
@@ -300,7 +319,9 @@ def remove_manual_player(entries, player_name):
     return [dict(item) for item in (entries or []) if item["Player"].strip().lower() != target]
 
 
-def build_manual_roster_df(entries, player_catalog=None, league_name=MANUAL_LEAGUE_NAME, fantasy_team=MANUAL_TEAM_NAME):
+def build_manual_roster_df(
+    entries, player_catalog=None, league_name=MANUAL_LEAGUE_NAME, fantasy_team=MANUAL_TEAM_NAME
+):
     """Builds the normalized Manual Roster DataFrame and metadata dict."""
     df = normalize_roster_df(entries, league_name=league_name, fantasy_team=fantasy_team)
     rostered = set(df["Player"].tolist())

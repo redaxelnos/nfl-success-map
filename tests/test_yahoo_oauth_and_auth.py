@@ -148,7 +148,9 @@ class TestFantasyPipelineInMemoryOAuth:
         fake_response.status_code = 200
         fake_response.json.return_value = {
             "fantasy_content": {
-                "users": {"0": {"user": [{}, {"games": {"0": {"game": [{}, {"teams": {"count": 0}}]}}}]}}
+                "users": {
+                    "0": {"user": [{}, {"games": {"0": {"game": [{}, {"teams": {"count": 0}}]}}}]}
+                }
             }
         }
         fake_oauth = MagicMock()
@@ -225,9 +227,7 @@ class TestAppSecretsAndLeagueAuthGate:
         assert not (tmp_path / "oauth2.json").exists()
         mock_fetch.assert_not_called()
 
-    def test_passcode_auth_rejects_wrong_passcode_and_unlocks_with_correct_passcode(
-        self, tmp_path
-    ):
+    def test_passcode_auth_rejects_wrong_passcode_and_unlocks_with_correct_passcode(self, tmp_path):
         with patch(
             "fantasy_pipeline.fetch_complete_fantasy_state",
             return_value=(MOCK_ROSTER_DF, MOCK_LEAGUE_META),
@@ -269,9 +269,7 @@ class TestAppSecretsAndLeagueAuthGate:
             passed_creds = mock_fetch.call_args.args[0]
             assert isinstance(passed_creds, dict)
             assert passed_creds["consumer_key"] == "mock-consumer-key"
-            assert any(
-                sb.label == "Select Active Fantasy League:" for sb in at.selectbox
-            )
+            assert any(sb.label == "Select Active Fantasy League:" for sb in at.selectbox)
 
     def test_oidc_allowlist_authorizes_owner_and_blocks_other_users(self, tmp_path):
         unauthorized_user = SimpleNamespace(
@@ -312,6 +310,4 @@ class TestAppSecretsAndLeagueAuthGate:
         assert not at_allowed.exception
         assert not (tmp_path / "oauth2.json").exists()
         mock_fetch.assert_called_once()
-        assert any(
-            sb.label == "Select Active Fantasy League:" for sb in at_allowed.selectbox
-        )
+        assert any(sb.label == "Select Active Fantasy League:" for sb in at_allowed.selectbox)

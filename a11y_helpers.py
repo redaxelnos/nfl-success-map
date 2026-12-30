@@ -286,7 +286,7 @@ def render_accessible_map(
     )
     st.markdown(
         f'<div role="region" aria-label="{escaped_title}">'
-        f"<p style=\"margin:0 0 0.25rem 0;font-size:0.875rem;opacity:0.85;\">"
+        f'<p style="margin:0 0 0.25rem 0;font-size:0.875rem;opacity:0.85;">'
         f"{html.escape(desc_text)}</p>"
         f"</div>",
         unsafe_allow_html=True,
@@ -314,8 +314,8 @@ def _format_cell_value(val: Any, max_decimals: int = 3) -> str:
     try:
         if pd.isna(val):
             return "N/A"
-    except Exception:
-        pass
+    except (TypeError, ValueError):
+        return str(val)
     return str(val)
 
 
@@ -344,9 +344,7 @@ def build_chart_summary(
         if row_count == 1 or min_val == max_val:
             series_parts.append(f"{col}: {latest_val}")
         else:
-            series_parts.append(
-                f"{col} ranges from {min_val} to {max_val} (latest {latest_val})"
-            )
+            series_parts.append(f"{col} ranges from {min_val} to {max_val} (latest {latest_val})")
 
     if not series_parts:
         return f"{title}: {row_count} entries."
@@ -368,8 +366,8 @@ def build_semantic_table_html(
 
     if df is None or df.empty:
         return (
-            f"<details style=\"margin:0.25rem 0 0.75rem 0;\">"
-            f"<summary style=\"cursor:pointer;font-size:0.875rem;\">{escaped_summary}</summary>"
+            f'<details style="margin:0.25rem 0 0.75rem 0;">'
+            f'<summary style="cursor:pointer;font-size:0.875rem;">{escaped_summary}</summary>'
             f"<p>No data available for {escaped_caption}.</p>"
             f"</details>"
         )
@@ -406,7 +404,7 @@ def build_semantic_table_html(
         f'<caption style="text-align:left;font-weight:600;margin-bottom:0.35rem;">'
         f"{escaped_caption}</caption>"
         f"<thead><tr>{header_cells}</tr></thead>"
-        f'<tbody>{"".join(body_rows)}</tbody>'
+        f"<tbody>{''.join(body_rows)}</tbody>"
         "</table>"
         "</div>"
         "</details>"

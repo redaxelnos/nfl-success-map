@@ -6,5 +6,9 @@ oauth2.json
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 .venv/
 venv/
+
+# OS files
+.DS_Store
