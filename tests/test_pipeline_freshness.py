@@ -129,6 +129,60 @@ def test_manifest_and_csv_schemas():
         assert manifest["row_counts"][filename] == len(df)
 
 
+def _reject_duplicate_json_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        assert key not in obj, f"Duplicate JSON key detected in data_manifest.json: {key!r}"
+        obj[key] = value
+    return obj
+
+
+def test_published_data_integrity_and_unique_keys():
+    manifest_text = (REPO_ROOT / "data_manifest.json").read_text(encoding="utf-8")
+    manifest = json.loads(manifest_text, object_pairs_hook=_reject_duplicate_json_keys)
+    assert isinstance(manifest.get("last_run_utc"), str) and manifest["last_run_utc"]
+
+    weekly = pd.read_csv(REPO_ROOT / "weekly_predictions.csv")
+    rankings = pd.read_csv(REPO_ROOT / "team_rankings.csv")
+    weights = pd.read_csv(REPO_ROOT / "feature_weights.csv")
+    metrics = pd.read_csv(REPO_ROOT / "model_metrics.csv")
+
+    assert manifest["row_counts"] == {
+        "weekly_predictions.csv": len(weekly),
+        "team_rankings.csv": len(rankings),
+        "model_metrics.csv": len(metrics),
+        "feature_weights.csv": len(weights),
+    }
+
+    # Weekly predictions: 272 unique game_id rows and consistent market_margin sign convention
+    assert len(weekly) == 272
+    assert weekly["game_id"].notna().all()
+    assert weekly["game_id"].is_unique, "weekly_predictions.csv contains duplicate game_id rows"
+    sign_conflicts = [
+        gid
+        for gid, grp in weekly.groupby("game_id")
+        if len({(1 if x > 0 else -1 if x < 0 else 0) for x in grp["market_margin"].dropna()}) > 1
+    ]
+    assert sign_conflicts == [], f"Conflicting market_margin signs for games: {sign_conflicts[:5]}"
+    valid_lines = weekly[["model_margin", "market_margin"]].dropna()
+    assert not valid_lines.empty
+    assert valid_lines["model_margin"].corr(valid_lines["market_margin"]) > 0.5
+
+    # Team rankings: 32 unique team abbreviations
+    assert len(rankings) == 32
+    assert rankings["abbr"].notna().all()
+    assert rankings["abbr"].is_unique, "team_rankings.csv contains duplicate abbr rows"
+
+    # Feature weights: 9 unique feature names
+    assert len(weights) == 9
+    assert weights["Feature"].notna().all()
+    assert weights["Feature"].is_unique, "feature_weights.csv contains duplicate Feature rows"
+
+    # Model metrics: no duplicate date rows
+    assert metrics["date"].notna().all()
+    assert metrics["date"].is_unique, "model_metrics.csv contains duplicate date rows"
+
+
 def test_app_freshness_label_uses_manifest_then_metrics_fallback(tmp_path):
     get_freshness, _ = _load_app_helpers()
     manifest_file = tmp_path / "data_manifest.json"
@@ -191,6 +245,8 @@ def test_app_max_completed_week_detects_staleness_with_prepopulated_week18():
 
 
 def test_workflow_and_requirements_guardrails():
+    import yaml
+
     wf_path = REPO_ROOT / ".github" / "workflows" / "update.yml"
     workflow = wf_path.read_text(encoding="utf-8")
     assert "nfl_data_py" not in workflow
@@ -199,6 +255,10 @@ def test_workflow_and_requirements_guardrails():
     assert "data_manifest.json" in workflow
     assert "peter-evans/create-pull-request@v7" in workflow
     assert "git push" not in workflow
+
+    parsed_wf = yaml.safe_load(workflow)
+    on_block = parsed_wf.get(True, parsed_wf.get("on", {}))
+    assert on_block["push"]["branches"] == ["main"]
 
     reqs = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert "nfl_data_py" not in reqs
