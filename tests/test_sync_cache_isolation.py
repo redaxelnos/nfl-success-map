@@ -1,5 +1,4 @@
 import datetime
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,11 +9,9 @@ import requests
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+import fantasy_pipeline
 
-import fantasy_pipeline  # noqa: E402
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 APP_PATH = str(REPO_ROOT / "app.py")
 
@@ -28,12 +25,12 @@ class _FakeResponse:
         self.status_code = status_code
         self.text = text
 
+    def json(self):
+        return self._payload
+
     def raise_for_status(self):
         if self.status_code >= 400:
             raise requests.HTTPError(f"HTTP {self.status_code}")
-
-    def json(self):
-        return self._payload
 
 
 def _build_mock_schedule_df():

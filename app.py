@@ -880,7 +880,7 @@ def load_official_schedules(year):
             if not reg_df.empty:
                 reg_df = clean_abbr(reg_df, ["home_team", "away_team"])
                 return feed_ok(reg_df, source=source)
-        except (  # noqa: PERF203
+        except (
             requests.RequestException,
             OSError,
             ValueError,
@@ -1295,7 +1295,7 @@ def _load_nflverse_weekly_stats(year):
             any_fetch_succeeded = True
             if not weekly_df.empty:
                 return feed_ok(weekly_df, source=source)
-        except (  # noqa: PERF203
+        except (
             requests.RequestException,
             OSError,
             ValueError,
@@ -1546,9 +1546,8 @@ def reset_forecast_controls():
     st.session_state.apply_live_weather = False
 
 
-st.sidebar.title("Matchup & Vitals Hub")
-st.sidebar.caption("Schedule, Travel & Odds")
 st.sidebar.header("Matchup & Vitals Hub")
+st.sidebar.caption("Schedule, Travel & Odds")
 
 team_df_row = df_teams[df_teams["team"] == st.session_state.selected_team].iloc[0]
 selected_abbr = team_df_row["abbr"]
@@ -1809,7 +1808,7 @@ with st.sidebar.expander("📰 Live Team Vitals & News", expanded=False):
 st.sidebar.markdown("---")
 ctrl_head_col, ctrl_reset_col = st.sidebar.columns([2, 1])
 ctrl_head_col.markdown("**Manual Forecast Controls**")
-ctrl_reset_col.button("Reset", on_click=reset_forecast_controls, use_container_width=True)
+ctrl_reset_col.button("Reset", on_click=reset_forecast_controls, width="stretch")
 
 inj_val = st.sidebar.slider(
     "Injury Attrition (0-10 severity)",
@@ -1836,7 +1835,7 @@ if live_weather_override and live_weather is not None:
     )
 elif has_matchup and not weather_affects_matchup:
     st.sidebar.caption(
-        "ℹ️ Weather Severity does not affect matchup win odds for non-dome-to-outdoor games (still adjusts playoff odds)."  # noqa: RUF001
+        "Info: Weather Severity does not affect matchup win odds for non-dome-to-outdoor games (still adjusts playoff odds)."
     )
 
 trv_val = st.sidebar.slider(
@@ -1888,7 +1887,7 @@ st.sidebar.download_button(
     data=build_adjusted_rankings_csv(df_teams),
     file_name=f"nfl_adjusted_rankings_w{selected_week}.csv",
     mime="text/csv",
-    use_container_width=True,
+    width="stretch",
     key="download_adjusted_rankings_csv",
 )
 apply_live_weather = st.sidebar.checkbox(
@@ -1935,7 +1934,7 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
             )
         else:
             st.caption(
-                "ℹ️ **Weather Odds Scope:** Weather penalty has zero effect on matchup win odds unless an indoor/dome away team plays outdoors."  # noqa: RUF001
+                "Info: **Weather Odds Scope:** Weather penalty has zero effect on matchup win odds unless an indoor/dome away team plays outdoors."
             )
 
         ml_file = "weekly_predictions.csv"
@@ -2125,7 +2124,7 @@ st.sidebar.download_button(
     ),
     file_name=f"nfl_scenario_{selected_abbr}_w{selected_week}.json",
     mime="application/json",
-    use_container_width=True,
+    width="stretch",
     key="download_what_if_scenario_json",
 )
 
@@ -2134,16 +2133,7 @@ st.sidebar.subheader(f"📡 Week {selected_week} Game Tracker")
 with st.spinner("Checking live scoreboard..."):
     live_game_res = get_live_game_data(selected_abbr, selected_week)
 live_data = live_game_res.data if live_game_res.is_ok else None
-if live_game_res.is_error:
-    st.sidebar.warning(
-        f"⚠️ **Live Scoreboard Unavailable ({live_game_res.source}):** {live_game_res.error_message}"
-    )
-    st.sidebar.metric(label="Projected Pre-Game Win Likelihood", value=f"{win_prob}%")
-    st.sidebar.progress(
-        safe_progress_val(win_prob),
-        text=f"Projected pre-game win likelihood: {win_prob}%",
-    )
-elif live_data and live_data["status"] == "in":
+if live_data and live_data["status"] == "in":
     st.sidebar.markdown(f"**{live_data['away_abbr']} @ {live_data['home_abbr']}**")
     st.sidebar.markdown(f"Live Score: `{live_data['away_score']} - {live_data['home_score']}`")
     st.sidebar.caption(f"Clock: {live_data['clock']}")
@@ -2160,7 +2150,12 @@ elif live_data and live_data["status"] == "post":
     st.sidebar.markdown(f"Final Score: `{live_data['away_score']} - {live_data['home_score']}`")
     st.sidebar.success("Game Final.")
 else:
-    st.sidebar.info(f"⏳ **Upcoming Matchup:** vs. {opp_name}")
+    if live_game_res.is_error:
+        st.sidebar.warning(
+            f"⚠️ **Live Scoreboard Unavailable ({live_game_res.source}):** {live_game_res.error_message}"
+        )
+    else:
+        st.sidebar.info(f"⏳ **Upcoming Matchup:** vs. {opp_name}")
     st.sidebar.metric(label="Projected Pre-Game Win Likelihood", value=f"{win_prob}%")
     st.sidebar.progress(
         safe_progress_val(win_prob),
@@ -2172,7 +2167,7 @@ else:
 # WEEKLY SLATE & SPREAD EDGE BOARD
 # =====================================================================
 st.markdown("---")
-st.subheader("Weekly Slate & Spread Edge Board")
+st.header("Weekly Slate & Spread Edge Board")
 
 _predictions_path = "weekly_predictions.csv"
 _predictions_mtime = (
@@ -2250,7 +2245,7 @@ if not full_slate_df.empty:
             file_name=f"nfl_weekly_slate_w{active_slate_week}.csv",
             mime="text/csv",
             disabled=filtered_slate.empty,
-            use_container_width=True,
+            width="stretch",
             key="download_weekly_slate_csv",
         )
 
@@ -2304,7 +2299,7 @@ if not full_slate_df.empty:
         table_height = min(600, 38 + len(display_df) * 35)
         slate_event = st.dataframe(
             styled_slate,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             height=table_height,
             column_config=slate_column_config,
@@ -2952,7 +2947,7 @@ with tab_map:
                     )
                 else:
                     st.caption(
-                        "ℹ️ **Weather Odds Scope:** Weather penalty has zero effect on matchup win odds unless an indoor/dome away team plays outdoors."  # noqa: RUF001
+                        "Info: **Weather Odds Scope:** Weather penalty has zero effect on matchup win odds unless an indoor/dome away team plays outdoors."
                     )
 
                 if matchup_ctx["used_ml"]:
@@ -2964,7 +2959,10 @@ with tab_map:
                 st.metric(
                     label="Adjusted Matchup Win Likelihood", value=f"{matchup_ctx['win_prob']}%"
                 )
-                st.progress(safe_progress_val(matchup_ctx["win_prob"]))
+                st.progress(
+                    safe_progress_val(matchup_ctx["win_prob"]),
+                    text=f"Adjusted matchup win likelihood: {matchup_ctx['win_prob']}%",
+                )
             else:
                 if schedule_result.is_empty:
                     st.info(
@@ -3072,13 +3070,7 @@ with tab_map:
             st.markdown(f"### 📡 Week {selected_week} Game Tracker")
             tab_live_res = get_live_game_data(selected_abbr, selected_week)
             tab_live_data = tab_live_res.data if tab_live_res.is_ok else None
-            if tab_live_res.is_error:
-                st.warning(
-                    f"⚠️ **Live Scoreboard Unavailable ({tab_live_res.source}):** {tab_live_res.error_message}"
-                )
-                st.metric(label="Projected Pre-Game Win Likelihood", value=f"{win_prob}%")
-                st.progress(safe_progress_val(win_prob))
-            elif tab_live_data and tab_live_data["status"] == "in":
+            if tab_live_data and tab_live_data["status"] == "in":
                 st.markdown(f"**{tab_live_data['away_abbr']} @ {tab_live_data['home_abbr']}**")
                 st.markdown(
                     f"Live Score: `{tab_live_data['away_score']} - {tab_live_data['home_score']}`"
@@ -3086,7 +3078,10 @@ with tab_map:
                 st.caption(f"Clock: {tab_live_data['clock']}")
                 current_wp = tab_live_data["wp"] if tab_live_data["wp"] is not None else win_prob
                 st.metric(label="In-Game Live Win Probability", value=f"{current_wp}%")
-                st.progress(safe_progress_val(current_wp))
+                st.progress(
+                    safe_progress_val(current_wp),
+                    text=f"In-game live win probability: {current_wp}%",
+                )
                 if tab_live_data.get("possession"):
                     st.caption(f"Last Play: {tab_live_data['possession']}")
             elif tab_live_data and tab_live_data["status"] == "post":
@@ -3096,9 +3091,17 @@ with tab_map:
                 )
                 st.success("Game Final.")
             else:
-                st.info(f"⏳ **Upcoming Matchup:** vs. {opp_name}")
+                if tab_live_res.is_error:
+                    st.warning(
+                        f"⚠️ **Live Scoreboard Unavailable ({tab_live_res.source}):** {tab_live_res.error_message}"
+                    )
+                else:
+                    st.info(f"⏳ **Upcoming Matchup:** vs. {opp_name}")
                 st.metric(label="Projected Pre-Game Win Likelihood", value=f"{win_prob}%")
-                st.progress(safe_progress_val(win_prob))
+                st.progress(
+                    safe_progress_val(win_prob),
+                    text=f"Projected pre-game win likelihood: {win_prob}%",
+                )
 
     with col_stadium:
         with st.container(border=True):
@@ -3211,7 +3214,7 @@ with tab_perf:
             )
 
     st.markdown("---")
-    st.subheader("🎯 Model Calibration & Accuracy Audit")
+    st.header("🎯 Model Calibration & Accuracy Audit")
 
     ml_file = "weekly_predictions.csv"
 
@@ -3372,7 +3375,7 @@ with tab_perf:
                         stack=False,
                     )
                     st.markdown("**Raw Margin Ledger**")
-                    st.dataframe(audit_df, use_container_width=True)
+                    st.dataframe(audit_df, width="stretch")
                 else:
                     st.info(
                         f"Model audit data for the {st.session_state.selected_team} will populate here once completed game results are processed by the pipeline."
@@ -3515,7 +3518,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
         with col_sync:
             st.write("")
-            if st.button("🔄 Force Real-Time Sync", use_container_width=True):
+            if st.button("🔄 Force Real-Time Sync", width="stretch"):
                 allowed, remaining = try_acquire_sync_cooldown()
                 if allowed:
                     with st.spinner("Refreshing live fantasy and scoreboard caches..."):
@@ -3626,7 +3629,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             with col_demo_cta:
                 st.button(
                     "Customize in Manual Builder",
-                    use_container_width=True,
+                    width="stretch",
                     on_click=_set_fantasy_mode,
                     args=("manual",),
                 )
@@ -3663,7 +3666,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                         key="manual_health_select",
                     )
                 with c_add:
-                    if st.button("Add Player", type="primary", use_container_width=True):
+                    if st.button("Add Player", type="primary", width="stretch"):
                         selected_p = catalog_by_label[chosen_label]
                         st.session_state.manual_roster_entries = add_manual_player(
                             st.session_state.manual_roster_entries,
@@ -3675,7 +3678,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                         )
                         st.rerun()
                 with c_reset:
-                    if st.button("Reset to Demo Roster", use_container_width=True):
+                    if st.button("Reset to Demo Roster", width="stretch"):
                         st.session_state.manual_roster_entries = get_demo_roster_entries(
                             ppg_dict=real_ppg_data,
                             player_catalog=player_catalog,
@@ -3704,14 +3707,14 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                             key="manual_remove_select",
                         )
                     with c_rm_btn:
-                        if st.button("Remove Player", use_container_width=True):
+                        if st.button("Remove Player", width="stretch"):
                             st.session_state.manual_roster_entries = remove_manual_player(
                                 st.session_state.manual_roster_entries,
                                 name_map[remove_label],
                             )
                             st.rerun()
                     with c_clear_btn:
-                        if st.button("Clear Roster", use_container_width=True):
+                        if st.button("Clear Roster", width="stretch"):
                             st.session_state.manual_roster_entries = []
                             st.rerun()
 
@@ -3743,7 +3746,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                     with col_lock:
                         if st.session_state.get("fantasy_authenticated", False):
                             st.write("")
-                            if st.button("🔒 Lock Private League View", use_container_width=True):
+                            if st.button("🔒 Lock Private League View", width="stretch"):
                                 st.session_state["fantasy_authenticated"] = False
                                 st.rerun()
                 else:
@@ -3768,14 +3771,14 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                         st.button(
                             "Switch to Demo Roster",
                             type="primary",
-                            use_container_width=True,
+                            width="stretch",
                             on_click=_set_fantasy_mode,
                             args=("demo",),
                         )
                     with c_sw_manual:
                         st.button(
                             "Open Manual Roster Builder",
-                            use_container_width=True,
+                            width="stretch",
                             on_click=_set_fantasy_mode,
                             args=("manual",),
                         )
@@ -3808,14 +3811,14 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                     st.button(
                         "Switch to Demo Roster",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_set_fantasy_mode,
                         args=("demo",),
                     )
                 with c_sw_manual:
                     st.button(
                         "Open Manual Roster Builder",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_set_fantasy_mode,
                         args=("manual",),
                     )
@@ -3870,14 +3873,14 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             with tab_starters:
                 st.dataframe(
                     starters[display_cols].rename(columns=display_rename),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
             with tab_bench:
                 st.dataframe(
                     bench[display_cols].rename(columns=display_rename),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
@@ -3887,7 +3890,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                 with col_roster_view:
                     st.dataframe(
                         league_roster[display_cols].rename(columns=display_rename),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
 
