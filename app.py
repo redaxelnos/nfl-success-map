@@ -49,7 +49,11 @@ from fantasy_roster import (
     get_fallback_player_catalog,
     remove_manual_player,
 )
-from nfl_utils import NFL_ABBR_MAP, clean_abbr, to_espn_abbr
+from nfl_utils import (
+    NFL_ABBR_MAP,
+    clean_abbr,
+    to_espn_abbr,
+)
 from slate_board import (
     DISPLAY_COLUMNS,
     MIN_EDGE_OPTIONS,
@@ -865,17 +869,6 @@ team_dict = df_teams.set_index("abbr").to_dict("index")
 # =====================================================================
 # DIRECT NFLVERSE CSV LOADERS (Bypasses archived nfl_data_py package)
 # =====================================================================
-def _fetch_schedule_url(url, year):
-    try:
-        sched_df = fetch_csv_from_url(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
-        reg_df = sched_df[(sched_df["season"] == year) & (sched_df["game_type"] == "REG")].copy()
-        if not reg_df.empty:
-            reg_df = clean_abbr(reg_df, ["home_team", "away_team"])
-        return True, reg_df
-    except Exception:  # noqa: BLE001
-        return False, pd.DataFrame()
-
-
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_official_schedules(year):
     urls = [
@@ -884,11 +877,17 @@ def load_official_schedules(year):
     ]
     any_fetch_succeeded = False
     for url in urls:
-        fetched, reg_df = _fetch_schedule_url(url, year)
-        if fetched:
+        try:
+            sched_df = fetch_csv_from_url(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
             any_fetch_succeeded = True
+            reg_df = sched_df[
+                (sched_df["season"] == year) & (sched_df["game_type"] == "REG")
+            ].copy()
             if not reg_df.empty:
+                reg_df = clean_abbr(reg_df, ["home_team", "away_team"])
                 return {"status": "ok", "data": reg_df, "error": None}
+        except Exception:  # noqa: BLE001, PERF203, S112
+            continue
     if any_fetch_succeeded:
         return {"status": "empty", "data": pd.DataFrame(), "error": None}
     return {
@@ -1342,21 +1341,17 @@ def get_locked_nfl_teams(year, week):
     return locked
 
 
-def _fetch_weekly_stats_year(yr):
-    try:
-        url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
-        return pd.read_csv(url, low_memory=False)
-    except Exception:  # noqa: BLE001
-        return pd.DataFrame()
-
-
 @st.cache_data(ttl=3600)
 def _load_nflverse_weekly_stats(year):
     """Loads public nflverse weekly player stats CSV for the active or previous season."""
     for yr in [year, year - 1]:
-        weekly_df = _fetch_weekly_stats_year(yr)
-        if not weekly_df.empty:
-            return weekly_df
+        try:
+            url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
+            weekly_df = pd.read_csv(url, low_memory=False)
+            if not weekly_df.empty:
+                return weekly_df
+        except Exception:  # noqa: BLE001, PERF203, S112
+            continue
     return pd.DataFrame()
 
 
@@ -1546,7 +1541,7 @@ def resolve_clicked_team(map_state, teams_df):
 # SLIM SIDEBAR: GLOBAL CONTROLS & TEAM VITALS
 # =====================================================================
 team_names = df_teams["team"].tolist()
-abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"], strict=True))
+abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"], strict=False))
 
 if "selected_team" not in st.session_state:
     st.session_state.selected_team = "Kansas City Chiefs"
@@ -3553,7 +3548,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             catalog_labels = [
                 f"{p['Player']} - {p['Real_Pos']}, {p['NFL_Team']}" for p in player_catalog
             ]
-            catalog_by_label = dict(zip(catalog_labels, player_catalog, strict=True))
+            catalog_by_label = dict(zip(catalog_labels, player_catalog, strict=False))
 
             with st.container(border=True):
                 st.markdown("**Add Player to Roster**")
@@ -3609,7 +3604,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                         zip(
                             rostered_names,
                             [e["Player"] for e in st.session_state.manual_roster_entries],
-                            strict=True,
+                            strict=False,
                         )
                     )
                     c_rm_sel, c_rm_btn, c_clear_btn = st.columns(
