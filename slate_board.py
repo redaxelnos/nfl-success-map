@@ -7,27 +7,19 @@ from collections.abc import Mapping
 import numpy as np
 import pandas as pd
 
-NFL_ABBR_MAP: dict[str, str] = {
-    "LA": "LAR",
-    "OAK": "LV",
-    "SD": "LAC",
-    "WSH": "WAS",
-    "STL": "LAR",
-}
-
-MIN_EDGE_OPTIONS: list[str] = [
-    "All",
-    ">= 1.5 pts",
-    ">= 2.0 pts",
-    ">= 3.0 pts",
-]
-
-MIN_EDGE_THRESHOLDS: dict[str, float] = {
-    "All": 0.0,
-    ">= 1.5 pts": 1.5,
-    ">= 2.0 pts": 2.0,
-    ">= 3.0 pts": 3.0,
-}
+from ats_audit import (
+    MIN_EDGE_OPTIONS as MIN_EDGE_OPTIONS,
+)
+from ats_audit import (
+    MIN_EDGE_THRESHOLDS as MIN_EDGE_THRESHOLDS,
+)
+from ats_audit import (
+    NFL_ABBR_MAP as NFL_ABBR_MAP,
+)
+from ats_audit import (
+    deduplicate_predictions,
+    normalize_home_market_margin,
+)
 
 DISPLAY_COLUMNS: list[str] = [
     "Matchup",
@@ -58,12 +50,11 @@ def build_weekly_slate_df(
 ) -> pd.DataFrame:
     """Build the normalized, edge-ranked regular-season slate DataFrame.
 
-    Sign conventions:
+    Sign conventions (shared with ``update_model.py`` and ``ats_audit.py``):
     - ``model_margin`` in ``weekly_predictions.csv`` is expected home margin
       (positive = home team favored, e.g. +7.0 -> ``HOME -7.0``).
-    - ``market_margin`` in ``weekly_predictions.csv`` was persisted by
-      ``update_model.py`` as ``-spread_line`` (home betting spread, negative =
-      home team favored, e.g. -2.5 -> ``HOME -2.5``).
+    - ``market_margin`` in ``weekly_predictions.csv`` is expected home margin
+      (positive = home team favored, e.g. +2.5 -> ``HOME -2.5``).
     - ``spread_line`` in ``official_schedule`` (nflverse) is expected home
       margin (positive = home team favored, e.g. +2.5 -> ``HOME -2.5``).
 
@@ -72,7 +63,8 @@ def build_weekly_slate_df(
     ``Unpublished`` with ``NaN`` edge and ``"N/A"`` market spread, and sort
     below games with live lines.
     """
-    empty_cols = DISPLAY_COLUMNS + [
+    empty_cols = [
+        *DISPLAY_COLUMNS,
         "game_id",
         "week",
         "home_team",
@@ -82,7 +74,7 @@ def build_weekly_slate_df(
     if predictions_df is None or predictions_df.empty:
         return pd.DataFrame(columns=empty_cols)
 
-    df = predictions_df.copy()
+    df = deduplicate_predictions(predictions_df)
     if "season" in df.columns:
         df["season"] = pd.to_numeric(df["season"], errors="coerce")
         df = df[df["season"] == season].copy()
@@ -95,56 +87,8 @@ def build_weekly_slate_df(
         return pd.DataFrame(columns=empty_cols)
 
     df["week"] = df["week"].astype(int)
-    df["home_team"] = df["home_team"].astype(str).replace(NFL_ABBR_MAP)
-    df["away_team"] = df["away_team"].astype(str).replace(NFL_ABBR_MAP)
 
-    # Convert stored market_margin (home betting spread) to expected home margin
-    if "market_margin" in df.columns:
-        csv_home_market_margin = -pd.to_numeric(df["market_margin"], errors="coerce")
-    else:
-        csv_home_market_margin = pd.Series(np.nan, index=df.index, dtype="float64")
-
-    # Backfill missing market lines from official_schedule.spread_line
-    sched_spread_line = pd.Series(np.nan, index=df.index, dtype="float64")
-    if (
-        official_schedule is not None
-        and not official_schedule.empty
-        and "spread_line" in official_schedule.columns
-    ):
-        sched = official_schedule.copy()
-        if "home_team" in sched.columns:
-            sched["home_team"] = sched["home_team"].astype(str).replace(NFL_ABBR_MAP)
-        if "away_team" in sched.columns:
-            sched["away_team"] = sched["away_team"].astype(str).replace(NFL_ABBR_MAP)
-        sched["spread_line"] = pd.to_numeric(sched["spread_line"], errors="coerce")
-
-        if "game_id" in df.columns and "game_id" in sched.columns:
-            gid_map = (
-                sched.dropna(subset=["game_id"])
-                .drop_duplicates(subset=["game_id"])
-                .set_index("game_id")["spread_line"]
-            )
-            sched_spread_line = df["game_id"].map(gid_map)
-
-        if (
-            sched_spread_line.isna().any()
-            and {"week", "home_team", "away_team"}.issubset(sched.columns)
-        ):
-            sched["week"] = pd.to_numeric(sched["week"], errors="coerce")
-            key_sched = (
-                sched.dropna(subset=["week"])
-                .assign(week=lambda x: x["week"].astype(int))
-                .drop_duplicates(subset=["week", "home_team", "away_team"])
-                .set_index(["week", "home_team", "away_team"])["spread_line"]
-            )
-            fallback_series = pd.MultiIndex.from_frame(
-                df[["week", "home_team", "away_team"]]
-            ).map(key_sched)
-            sched_spread_line = sched_spread_line.combine_first(
-                pd.Series(fallback_series, index=df.index, dtype="float64")
-            )
-
-    home_market_margin = csv_home_market_margin.combine_first(sched_spread_line)
+    home_market_margin = normalize_home_market_margin(df, official_schedule)
     model_margin = pd.to_numeric(df.get("model_margin"), errors="coerce")
     home_win_prob = pd.to_numeric(df.get("home_win_prob"), errors="coerce")
     away_win_prob = pd.to_numeric(df.get("away_win_prob"), errors="coerce")
@@ -164,9 +108,7 @@ def build_weekly_slate_df(
         market_spread_str = (
             format_team_spread(home_abbr, -float(mkt_margin)) if has_market else "N/A"
         )
-        model_spread_str = (
-            format_team_spread(home_abbr, -float(m_margin)) if has_model else "N/A"
-        )
+        model_spread_str = format_team_spread(home_abbr, -float(m_margin)) if has_model else "N/A"
 
         if has_market and has_model:
             signed_home_edge = float(m_margin) - float(mkt_margin)
@@ -191,7 +133,11 @@ def build_weekly_slate_df(
             line_status = "Published" if has_market else "Unpublished"
             edge_numeric = np.nan
 
-        game_id = str(row["game_id"]) if "game_id" in df.columns and pd.notna(row["game_id"]) else f"{season}_{int(row['week']):02d}_{away_abbr}_{home_abbr}"
+        game_id = (
+            str(row["game_id"])
+            if "game_id" in df.columns and pd.notna(row["game_id"])
+            else f"{season}_{int(row['week']):02d}_{away_abbr}_{home_abbr}"
+        )
 
         records.append(
             {
@@ -245,8 +191,7 @@ def filter_weekly_slate(
     threshold = MIN_EDGE_THRESHOLDS.get(min_edge_label, 0.0)
     if threshold > 0.0:
         filtered = filtered[
-            filtered["Spread Edge (pts)"].notna()
-            & (filtered["Spread Edge (pts)"] >= threshold)
+            filtered["Spread Edge (pts)"].notna() & (filtered["Spread Edge (pts)"] >= threshold)
         ]
 
     query = (team_query or "").strip().lower()
@@ -283,10 +228,7 @@ def compute_slate_summary(filtered_df: pd.DataFrame) -> dict[str, int]:
     total_games = len(filtered_df)
     published_lines = int((filtered_df["Line Status"] == "Published").sum())
     actionable_edges = int(
-        (
-            filtered_df["Spread Edge (pts)"].notna()
-            & (filtered_df["Spread Edge (pts)"] >= 2.0)
-        ).sum()
+        (filtered_df["Spread Edge (pts)"].notna() & (filtered_df["Spread Edge (pts)"] >= 2.0)).sum()
     )
     return {
         "total_games": total_games,
