@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import fantasy_pipeline
+import fantasy_pipeline  # noqa: E402
 
 APP_PATH = str(REPO_ROOT / "app.py")
 
@@ -165,7 +165,9 @@ def remote_fetches(monkeypatch):
     real_read_csv = pd.read_csv
 
     def fake_read_csv(filepath_or_buffer, *args, **kwargs):
-        if isinstance(filepath_or_buffer, str) and filepath_or_buffer.startswith(("http://", "https://")):
+        if isinstance(filepath_or_buffer, str) and filepath_or_buffer.startswith(
+            ("http://", "https://")
+        ):
             fetches.append(("pd.read_csv", filepath_or_buffer))
             if "games.csv" in filepath_or_buffer:
                 return _build_mock_schedule_df()
@@ -243,9 +245,15 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     assert not at_session_1.exception
 
     csv_fetches_after_click_1 = [u for m, u in remote_fetches if m == "pd.read_csv"]
-    weather_fetches_after_click_1 = [u for m, u in remote_fetches if m == "requests.get" and "open-meteo.com" in u]
-    news_fetches_after_click_1 = [u for m, u in remote_fetches if m == "requests.get" and "/news" in u]
-    scoreboard_fetches_after_click_1 = [u for m, u in remote_fetches if m == "requests.get" and "scoreboard" in u]
+    weather_fetches_after_click_1 = [
+        u for m, u in remote_fetches if m == "requests.get" and "open-meteo.com" in u
+    ]
+    news_fetches_after_click_1 = [
+        u for m, u in remote_fetches if m == "requests.get" and "/news" in u
+    ]
+    scoreboard_fetches_after_click_1 = [
+        u for m, u in remote_fetches if m == "requests.get" and "scoreboard" in u
+    ]
     fantasy_fetches_after_click_1 = [u for m, u in remote_fetches if m == "fantasy_pipeline"]
 
     assert len(csv_fetches_after_click_1) == 0
@@ -260,7 +268,9 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     _get_sync_button(at_session_1).click().run()
     assert not at_session_1.exception
     assert len(remote_fetches) == 0
-    assert any("wait" in info.value.lower() and "sync" in info.value.lower() for info in at_session_1.info)
+    assert any(
+        "wait" in info.value.lower() and "sync" in info.value.lower() for info in at_session_1.info
+    )
 
     # Immediate Click 3 on session 2 (process-wide cooldown across sessions): zero remote fetches.
     clock["now"] += 5.0
@@ -268,7 +278,9 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     _get_sync_button(at_session_2).click().run()
     assert not at_session_2.exception
     assert len(remote_fetches) == 0
-    assert any("wait" in info.value.lower() and "sync" in info.value.lower() for info in at_session_2.info)
+    assert any(
+        "wait" in info.value.lower() and "sync" in info.value.lower() for info in at_session_2.info
+    )
 
     # After cooldown expires: refresh is permitted again, still zero CSV reloads.
     clock["now"] += 60.0
@@ -277,7 +289,9 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     assert not at_session_2.exception
 
     csv_fetches_after_expiry = [u for m, u in remote_fetches if m == "pd.read_csv"]
-    scoreboard_fetches_after_expiry = [u for m, u in remote_fetches if m == "requests.get" and "scoreboard" in u]
+    scoreboard_fetches_after_expiry = [
+        u for m, u in remote_fetches if m == "requests.get" and "scoreboard" in u
+    ]
     fantasy_fetches_after_expiry = [u for m, u in remote_fetches if m == "fantasy_pipeline"]
     assert len(csv_fetches_after_expiry) == 0
     assert len(scoreboard_fetches_after_expiry) == 1

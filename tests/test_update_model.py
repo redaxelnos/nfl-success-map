@@ -1,5 +1,6 @@
-from pathlib import Path
 import sys
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -9,7 +10,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import update_model as um
+import update_model as um  # noqa: E402
 
 
 def _make_synthetic_training_data(n_games=240, seed=42):
@@ -52,30 +53,32 @@ def _make_synthetic_training_data(n_games=240, seed=42):
     total_line = rng.normal(45.5, 3.5, n_games)
     result = true_margin + rng.normal(0.0, 9.0, n_games)
 
-    df = pd.DataFrame({
-        'spread_line': spread_line,
-        'total_line': total_line,
-        'home_off_early_pass_epa': home_off_epa,
-        'home_off_rush_epa': home_off_rush,
-        'home_off_success': home_off_succ,
-        'home_off_explosive': home_off_expl,
-        'home_def_early_pass_epa': home_def_epa,
-        'home_def_rush_epa': home_def_rush,
-        'home_def_success': home_def_succ,
-        'home_def_explosive': home_def_expl,
-        'home_exp_to_margin': home_to,
-        'away_off_early_pass_epa': away_off_epa,
-        'away_off_rush_epa': away_off_rush,
-        'away_off_success': away_off_succ,
-        'away_off_explosive': away_off_expl,
-        'away_def_early_pass_epa': away_def_epa,
-        'away_def_rush_epa': away_def_rush,
-        'away_def_success': away_def_succ,
-        'away_def_explosive': away_def_expl,
-        'away_exp_to_margin': away_to,
-        'result': result,
-        'home_win': (result > 0).astype(int),
-    })
+    df = pd.DataFrame(
+        {
+            "spread_line": spread_line,
+            "total_line": total_line,
+            "home_off_early_pass_epa": home_off_epa,
+            "home_off_rush_epa": home_off_rush,
+            "home_off_success": home_off_succ,
+            "home_off_explosive": home_off_expl,
+            "home_def_early_pass_epa": home_def_epa,
+            "home_def_rush_epa": home_def_rush,
+            "home_def_success": home_def_succ,
+            "home_def_explosive": home_def_expl,
+            "home_exp_to_margin": home_to,
+            "away_off_early_pass_epa": away_off_epa,
+            "away_off_rush_epa": away_off_rush,
+            "away_off_success": away_off_succ,
+            "away_off_explosive": away_off_expl,
+            "away_def_early_pass_epa": away_def_epa,
+            "away_def_rush_epa": away_def_rush,
+            "away_def_success": away_def_succ,
+            "away_def_explosive": away_def_expl,
+            "away_exp_to_margin": away_to,
+            "result": result,
+            "home_win": (result > 0).astype(int),
+        }
+    )
     return df
 
 
@@ -83,21 +86,21 @@ def test_impute_features_neutral_spread_and_median_total():
     train_df = _make_synthetic_training_data(120)
     medians = um.compute_feature_medians(train_df, um.MODEL_FEATURES)
 
-    assert 40.0 <= medians['total_line'] <= 52.0
-    assert medians['home_off_success'] > 0.35
+    assert 40.0 <= medians["total_line"] <= 52.0
+    assert medians["home_off_success"] > 0.35
 
     future_df = train_df[um.MODEL_FEATURES].iloc[:3].copy()
-    future_df.loc[0, 'spread_line'] = np.nan
-    future_df.loc[0, 'total_line'] = np.nan
-    future_df.loc[1, 'home_off_success'] = np.nan
-    future_df.loc[2, 'spread_line'] = 6.5
+    future_df.loc[0, "spread_line"] = np.nan
+    future_df.loc[0, "total_line"] = np.nan
+    future_df.loc[1, "home_off_success"] = np.nan
+    future_df.loc[2, "spread_line"] = 6.5
 
     imputed = um.impute_features(future_df, um.MODEL_FEATURES, medians, neutral_spread=True)
 
-    assert imputed.loc[0, 'spread_line'] == pytest.approx(0.0)
-    assert imputed.loc[0, 'total_line'] == pytest.approx(medians['total_line'])
-    assert imputed.loc[1, 'home_off_success'] == pytest.approx(medians['home_off_success'])
-    assert imputed.loc[2, 'spread_line'] == pytest.approx(6.5)
+    assert imputed.loc[0, "spread_line"] == pytest.approx(0.0)
+    assert imputed.loc[0, "total_line"] == pytest.approx(medians["total_line"])
+    assert imputed.loc[1, "home_off_success"] == pytest.approx(medians["home_off_success"])
+    assert imputed.loc[2, "spread_line"] == pytest.approx(6.5)
     assert not imputed.isna().any().any()
 
 
@@ -108,32 +111,34 @@ def test_spread_sign_alignment_and_null_home_edge():
 
     tscv = TimeSeriesSplit(n_splits=5)
     prob_pipe, margin_pipe, _ = um.build_prediction_pipelines(tscv)
-    prob_pipe.fit(X_train, train_df['home_win'])
-    margin_pipe.fit(X_train, train_df['result'])
+    prob_pipe.fit(X_train, train_df["home_win"])
+    margin_pipe.fit(X_train, train_df["result"])
 
     eval_games = train_df[um.MODEL_FEATURES].iloc[:20].copy()
-    eval_games.iloc[10:, eval_games.columns.get_loc('spread_line')] = np.nan
-    eval_games.iloc[10:, eval_games.columns.get_loc('total_line')] = np.nan
+    eval_games.iloc[10:, eval_games.columns.get_loc("spread_line")] = np.nan
+    eval_games.iloc[10:, eval_games.columns.get_loc("total_line")] = np.nan
 
-    scored = um.build_season_predictions(eval_games, prob_pipe, margin_pipe, medians, um.MODEL_FEATURES)
+    scored = um.build_season_predictions(
+        eval_games, prob_pipe, margin_pipe, medians, um.MODEL_FEATURES
+    )
 
     lined = scored.iloc[:10]
     unlined = scored.iloc[10:]
 
     # market_margin must match spread_line without sign inversion
     pd.testing.assert_series_equal(
-        lined['market_margin'], eval_games.iloc[:10]['spread_line'], check_names=False
+        lined["market_margin"], eval_games.iloc[:10]["spread_line"], check_names=False
     )
-    assert lined['model_margin'].corr(lined['market_margin']) > 0.7
+    assert lined["model_margin"].corr(lined["market_margin"]) > 0.7
     np.testing.assert_allclose(
-        lined['home_edge'].values,
-        (lined['model_margin'] - lined['market_margin']).values,
+        lined["home_edge"].values,
+        (lined["model_margin"] - lined["market_margin"]).values,
         atol=1e-9,
     )
 
     # Games without posted lines must keep market_margin and home_edge null
-    assert unlined['market_margin'].isna().all()
-    assert unlined['home_edge'].isna().all()
+    assert unlined["market_margin"].isna().all()
+    assert unlined["home_edge"].isna().all()
 
 
 def test_balanced_future_home_win_rates_without_vegas_lines():
@@ -143,53 +148,57 @@ def test_balanced_future_home_win_rates_without_vegas_lines():
 
     tscv = TimeSeriesSplit(n_splits=5)
     prob_pipe, margin_pipe, _ = um.build_prediction_pipelines(tscv)
-    prob_pipe.fit(X_train, train_df['home_win'])
-    margin_pipe.fit(X_train, train_df['result'])
+    prob_pipe.fit(X_train, train_df["home_win"])
+    margin_pipe.fit(X_train, train_df["result"])
 
     future_games = _make_synthetic_training_data(60, seed=99)[um.MODEL_FEATURES].copy()
-    future_games['spread_line'] = np.nan
-    future_games['total_line'] = np.nan
+    future_games["spread_line"] = np.nan
+    future_games["total_line"] = np.nan
 
-    scored = um.build_season_predictions(future_games, prob_pipe, margin_pipe, medians, um.MODEL_FEATURES)
+    scored = um.build_season_predictions(
+        future_games, prob_pipe, margin_pipe, medians, um.MODEL_FEATURES
+    )
 
-    home_fav_count = int((scored['home_win_prob'] > 0.5).sum())
-    road_fav_count = int((scored['home_win_prob'] < 0.5).sum())
+    home_fav_count = int((scored["home_win_prob"] > 0.5).sum())
+    road_fav_count = int((scored["home_win_prob"] < 0.5).sum())
     assert home_fav_count > 0
     assert road_fav_count > 0
-    assert 0.25 <= scored['home_win_prob'].mean() <= 0.75
-    assert abs(scored['model_margin'].mean()) < 4.0
+    assert 0.25 <= scored["home_win_prob"].mean() <= 0.75
+    assert abs(scored["model_margin"].mean()) < 4.0
 
 
 def test_market_free_team_ratings_monotonicity_and_feature_weights():
     train_df = _make_synthetic_training_data(300, seed=11)
     medians = um.compute_feature_medians(train_df, um.MODEL_FEATURES)
-    X_team = um.impute_features(train_df, um.TEAM_EFFICIENCY_FEATURES, medians, neutral_spread=False)
+    X_team = um.impute_features(
+        train_df, um.TEAM_EFFICIENCY_FEATURES, medians, neutral_spread=False
+    )
 
     tscv = TimeSeriesSplit(n_splits=5)
     _, _, team_rating_pipe = um.build_prediction_pipelines(tscv)
-    team_rating_pipe.fit(X_team, train_df['result'])
+    team_rating_pipe.fit(X_team, train_df["result"])
 
     weights_df = um.extract_feature_weights(team_rating_pipe, um.TEAM_EFFICIENCY_FEATURES)
-    assert list(weights_df.columns) == ['Feature', 'Importance']
-    assert 'Spread Line' not in set(weights_df['Feature'])
-    assert 'Total Line' not in set(weights_df['Feature'])
+    assert list(weights_df.columns) == ["Feature", "Importance"]
+    assert "Spread Line" not in set(weights_df["Feature"])
+    assert "Total Line" not in set(weights_df["Feature"])
     assert len(weights_df) == 9
 
     # Construct 16 synthetic teams ranging from weak to elite offense and defense
-    teams = [f'T{i:02d}' for i in range(16)]
+    teams = [f"T{i:02d}" for i in range(16)]
     strengths = np.linspace(-1.5, 1.5, len(teams))
     latest_metrics = {}
-    for team, s in zip(teams, strengths):
+    for team, s in zip(teams, strengths, strict=True):
         latest_metrics[team] = {
-            'off_early_pass_epa': 0.05 + 0.12 * s,
-            'off_rush_epa': -0.02 + 0.06 * s,
-            'off_success': 0.45 + 0.04 * s,
-            'off_explosive': 0.11 + 0.015 * s,
-            'def_early_pass_epa': 0.05 - 0.12 * s,
-            'def_rush_epa': -0.02 - 0.06 * s,
-            'def_success': 0.45 - 0.04 * s,
-            'def_explosive': 0.11 - 0.015 * s,
-            'exp_to_margin': 0.4 * s,
+            "off_early_pass_epa": 0.05 + 0.12 * s,
+            "off_rush_epa": -0.02 + 0.06 * s,
+            "off_success": 0.45 + 0.04 * s,
+            "off_explosive": 0.11 + 0.015 * s,
+            "def_early_pass_epa": 0.05 - 0.12 * s,
+            "def_rush_epa": -0.02 - 0.06 * s,
+            "def_success": 0.45 - 0.04 * s,
+            "def_explosive": 0.11 - 0.015 * s,
+            "exp_to_margin": 0.4 * s,
         }
 
     avg_team_features = X_team.mean().to_dict()
@@ -197,54 +206,86 @@ def test_market_free_team_ratings_monotonicity_and_feature_weights():
         team_rating_pipe, teams, latest_metrics, avg_team_features, um.TEAM_EFFICIENCY_FEATURES
     )
 
-    rank_df = pd.DataFrame([
-        {
-            'abbr': t,
-            'raw_off': latest_metrics[t]['off_early_pass_epa'],
-            'raw_def': latest_metrics[t]['def_success'],
-            'Rating': ratings[t],
-        }
-        for t in teams
-    ])
-    rank_df['Off'] = rank_df['raw_off'].rank(ascending=False, method='min').astype(int)
-    rank_df['Def'] = rank_df['raw_def'].rank(ascending=True, method='min').astype(int)
+    rank_df = pd.DataFrame(
+        [
+            {
+                "abbr": t,
+                "raw_off": latest_metrics[t]["off_early_pass_epa"],
+                "raw_def": latest_metrics[t]["def_success"],
+                "Rating": ratings[t],
+            }
+            for t in teams
+        ]
+    )
+    rank_df["Off"] = rank_df["raw_off"].rank(ascending=False, method="min").astype(int)
+    rank_df["Def"] = rank_df["raw_def"].rank(ascending=True, method="min").astype(int)
 
     assert ratings[teams[-1]] > ratings[teams[0]]
-    assert rank_df['Rating'].corr(rank_df['Off']) < -0.8
-    assert rank_df['Rating'].corr(rank_df['Def']) < -0.8
+    assert rank_df["Rating"].corr(rank_df["Off"]) < -0.8
+    assert rank_df["Rating"].corr(rank_df["Def"]) < -0.8
 
 
 def test_immutable_ledger_and_backfill(tmp_path):
     pred_file = tmp_path / "weekly_predictions.csv"
-    old_df = pd.DataFrame([
-        {'game_id': '2026_01_A_B', 'model_margin': 3.5, 'market_margin': 2.0, 'home_edge': 1.5, 'result': np.nan},
-        {'game_id': '2026_02_C_D', 'model_margin': 8.0, 'market_margin': np.nan, 'home_edge': 8.0, 'result': np.nan},
-    ])
+    old_df = pd.DataFrame(
+        [
+            {
+                "game_id": "2026_01_A_B",
+                "model_margin": 3.5,
+                "market_margin": 2.0,
+                "home_edge": 1.5,
+                "result": np.nan,
+            },
+            {
+                "game_id": "2026_02_C_D",
+                "model_margin": 8.0,
+                "market_margin": np.nan,
+                "home_edge": 8.0,
+                "result": np.nan,
+            },
+        ]
+    )
     old_df.to_csv(pred_file, index=False)
 
-    fresh_df = pd.DataFrame([
-        {'game_id': '2026_01_A_B', 'model_margin': 4.0, 'market_margin': 2.5, 'home_edge': 1.5, 'result': 7.0},
-        {'game_id': '2026_02_C_D', 'model_margin': -1.0, 'market_margin': np.nan, 'home_edge': np.nan, 'result': np.nan},
-    ])
-    sched = pd.DataFrame([
-        {'game_id': '2026_01_A_B', 'result': 7.0},
-        {'game_id': '2026_02_C_D', 'result': np.nan},
-    ])
+    fresh_df = pd.DataFrame(
+        [
+            {
+                "game_id": "2026_01_A_B",
+                "model_margin": 4.0,
+                "market_margin": 2.5,
+                "home_edge": 1.5,
+                "result": 7.0,
+            },
+            {
+                "game_id": "2026_02_C_D",
+                "model_margin": -1.0,
+                "market_margin": np.nan,
+                "home_edge": np.nan,
+                "result": np.nan,
+            },
+        ]
+    )
+    sched = pd.DataFrame(
+        [
+            {"game_id": "2026_01_A_B", "result": 7.0},
+            {"game_id": "2026_02_C_D", "result": np.nan},
+        ]
+    )
 
     # Default immutable ledger preserves completed game prediction while updating upcoming game
     locked = um.merge_prediction_ledger(fresh_df, sched, pred_file=str(pred_file), backfill=False)
-    row_completed = locked[locked['game_id'] == '2026_01_A_B'].iloc[0]
-    row_upcoming = locked[locked['game_id'] == '2026_02_C_D'].iloc[0]
-    assert row_completed['model_margin'] == pytest.approx(3.5)
-    assert row_completed['result'] == pytest.approx(7.0)
-    assert row_upcoming['model_margin'] == pytest.approx(-1.0)
-    assert pd.isna(row_upcoming['home_edge'])
+    row_completed = locked[locked["game_id"] == "2026_01_A_B"].iloc[0]
+    row_upcoming = locked[locked["game_id"] == "2026_02_C_D"].iloc[0]
+    assert row_completed["model_margin"] == pytest.approx(3.5)
+    assert row_completed["result"] == pytest.approx(7.0)
+    assert row_upcoming["model_margin"] == pytest.approx(-1.0)
+    assert pd.isna(row_upcoming["home_edge"])
 
     # Backfill mode replaces completed rows with fresh repaired predictions
     repaired = um.merge_prediction_ledger(fresh_df, sched, pred_file=str(pred_file), backfill=True)
-    row_repaired = repaired[repaired['game_id'] == '2026_01_A_B'].iloc[0]
-    assert row_repaired['model_margin'] == pytest.approx(4.0)
-    assert row_repaired['market_margin'] == pytest.approx(2.5)
+    row_repaired = repaired[repaired["game_id"] == "2026_01_A_B"].iloc[0]
+    assert row_repaired["model_margin"] == pytest.approx(4.0)
+    assert row_repaired["market_margin"] == pytest.approx(2.5)
 
 
 def test_csv_artifacts_schema_and_sanity():
@@ -254,40 +295,49 @@ def test_csv_artifacts_schema_and_sanity():
     mm = pd.read_csv(REPO_ROOT / "model_metrics.csv")
 
     assert list(wp.columns) == [
-        'game_id', 'season', 'week', 'home_team', 'away_team',
-        'home_win_prob', 'away_win_prob', 'model_margin', 'market_margin', 'home_edge', 'result',
+        "game_id",
+        "season",
+        "week",
+        "home_team",
+        "away_team",
+        "home_win_prob",
+        "away_win_prob",
+        "model_margin",
+        "market_margin",
+        "home_edge",
+        "result",
     ]
-    assert list(tr.columns) == ['abbr', 'Off', 'Def', 'TO', 'SOS', 'Rating', 'BasePlayoff']
-    assert list(fw.columns) == ['Feature', 'Importance']
-    assert set(['accuracy', 'brier_score', 'log_loss', 'date']).issubset(mm.columns)
+    assert list(tr.columns) == ["abbr", "Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"]
+    assert list(fw.columns) == ["Feature", "Importance"]
+    assert {"accuracy", "brier_score", "log_loss", "date"}.issubset(mm.columns)
 
     # Feature weights must come from the market-free model
-    assert 'Spread Line' not in set(fw['Feature'])
-    assert 'Total Line' not in set(fw['Feature'])
+    assert "Spread Line" not in set(fw["Feature"])
+    assert "Total Line" not in set(fw["Feature"])
     assert len(fw) > 0
 
     # Spread sign alignment and edge integrity
-    with_line = wp[wp['market_margin'].notna()]
+    with_line = wp[wp["market_margin"].notna()]
     assert len(with_line) > 0
-    assert with_line['model_margin'].corr(with_line['market_margin']) > 0.5
+    assert with_line["model_margin"].corr(with_line["market_margin"]) > 0.5
     np.testing.assert_allclose(
-        with_line['home_edge'].values,
-        (with_line['model_margin'] - with_line['market_margin']).values,
+        with_line["home_edge"].values,
+        (with_line["model_margin"] - with_line["market_margin"]).values,
         atol=1e-6,
     )
 
-    no_line = wp[wp['market_margin'].isna()]
+    no_line = wp[wp["market_margin"].isna()]
     if not no_line.empty:
-        assert no_line['home_edge'].isna().all()
+        assert no_line["home_edge"].isna().all()
 
-    unplayed_no_line = wp[wp['result'].isna() & wp['market_margin'].isna()]
+    unplayed_no_line = wp[wp["result"].isna() & wp["market_margin"].isna()]
     if len(unplayed_no_line) >= 2:
-        assert (unplayed_no_line['home_win_prob'] > 0.5).any()
-        assert (unplayed_no_line['home_win_prob'] < 0.5).any()
-        assert abs(unplayed_no_line['model_margin'].mean()) < 4.0
+        assert (unplayed_no_line["home_win_prob"] > 0.5).any()
+        assert (unplayed_no_line["home_win_prob"] < 0.5).any()
+        assert abs(unplayed_no_line["model_margin"].mean()) < 4.0
 
     # Team power ratings align with offensive and defensive efficiency
     assert len(tr) == 32
-    assert tr['Rating'].corr(tr['Off']) < 0
-    assert tr['Rating'].corr(tr['Def']) < 0
-    assert tr['BasePlayoff'].between(0.0, 100.0).all()
+    assert tr["Rating"].corr(tr["Off"]) < 0
+    assert tr["Rating"].corr(tr["Def"]) < 0
+    assert tr["BasePlayoff"].between(0.0, 100.0).all()
