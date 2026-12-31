@@ -28,11 +28,11 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
-      - name: Install Python dependencies and dev tools
+      - name: Install Python dependencies and verification tools
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install ruff==0.17.6 pytest
+          pip install ruff==0.17.6 pytest==9.2.0
 
       - name: Lint and format check with Ruff
         run: |
@@ -60,15 +60,8 @@ jobs:
           print('All nfl-success-map dependencies and modules imported successfully')
           "
 
-      - name: Run data integrity and unit tests
-        run: |
-          python -m pytest -v \
-            tests/test_pipeline_freshness.py \
-            tests/test_update_model.py \
-            tests/test_nfl_utils.py \
-            tests/test_map_tiles.py \
-            tests/test_league_cache_split.py \
-            tests/test_fantasy_sync_and_roster.py
+      - name: Run unit tests
+        run: python -m pytest -v
 
   verify-lockfile:
     runs-on: ubuntu-latest
