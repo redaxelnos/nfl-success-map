@@ -45,30 +45,30 @@ def test_week_1_matches_predictions_and_sidebar_spread_edge_math(real_prediction
     edges = w1["Spread Edge (pts)"].tolist()
     assert edges == sorted(edges, reverse=True)
 
-    # Top row: DEN @ KC (KC -2.5 market, KC -7.0 model, 4.5 pts edge, KC recommended)
+    # Top row: DEN @ KC (KC -2.5 market, KC -5.3 model, 2.8 pts edge, KC recommended)
     top = w1.iloc[0]
     assert top["Matchup"] == "DEN @ KC"
     assert top["Market Spread"] == "KC -2.5"
-    assert top["Model Spread"] == "KC -7.0"
-    assert top["Spread Edge (pts)"] == pytest.approx(4.5, abs=0.05)
+    assert top["Model Spread"] == "KC -5.3"
+    assert top["Spread Edge (pts)"] == pytest.approx(2.8, abs=0.05)
     assert top["Recommended Side"] == "KC"
-    assert top["Home Win %"] == pytest.approx(65.4, abs=0.1)
-    assert top["Away Win %"] == pytest.approx(34.6, abs=0.1)
+    assert top["Home Win %"] == pytest.approx(64.8, abs=0.1)
+    assert top["Away Win %"] == pytest.approx(35.2, abs=0.1)
     assert top["Line Status"] == "Published"
 
-    # Underdog home team case: CHI @ CAR (CAR +3.0 market, CAR +4.6 model -> CHI recommended)
+    # Underdog home team case: CHI @ CAR (CAR +3.0 market, CAR +2.0 model -> CAR recommended)
     chi_car = w1[w1["Matchup"] == "CHI @ CAR"].iloc[0]
     assert chi_car["Market Spread"] == "CAR +3.0"
-    assert chi_car["Model Spread"] == "CAR +4.6"
-    assert chi_car["Spread Edge (pts)"] == pytest.approx(1.6, abs=0.05)
-    assert chi_car["Recommended Side"] == "CHI"
-    assert chi_car["select_team_abbr"] == "CHI"
+    assert chi_car["Model Spread"] == "CAR +2.0"
+    assert chi_car["Spread Edge (pts)"] == pytest.approx(1.0, abs=0.05)
+    assert chi_car["Recommended Side"] == "CAR"
+    assert chi_car["select_team_abbr"] == "CAR"
 
-    # Market favors home more than model: ARI @ LAC (LAC -8.5 market, LAC -7.7 model -> ARI recommended)
+    # Market favors home more than model: ARI @ LAC (LAC -8.5 market, LAC -6.3 model -> ARI recommended)
     ari_lac = w1[w1["Matchup"] == "ARI @ LAC"].iloc[0]
     assert ari_lac["Market Spread"] == "LAC -8.5"
-    assert ari_lac["Model Spread"] == "LAC -7.7"
-    assert ari_lac["Spread Edge (pts)"] == pytest.approx(0.8, abs=0.05)
+    assert ari_lac["Model Spread"] == "LAC -6.3"
+    assert ari_lac["Spread Edge (pts)"] == pytest.approx(2.2, abs=0.05)
     assert ari_lac["Recommended Side"] == "ARI"
     assert ari_lac["select_team_abbr"] == "ARI"
 
@@ -90,12 +90,10 @@ def test_unpublished_weeks_show_na_and_no_false_edges(real_predictions_df):
     assert summary == {"total_games": 16, "published_lines": 0, "actionable_edges": 0}
 
     # Every row lacking a market_margin across the full season must be Unpublished with no false edge
-    missing_ids = set(
-        real_predictions_df.loc[
-            (real_predictions_df["season"] == 2026) & (real_predictions_df["market_margin"].isna()),
-            "game_id",
-        ]
+    latest_season_df = real_predictions_df[real_predictions_df["season"] == 2026].drop_duplicates(
+        subset=["game_id"], keep="last"
     )
+    missing_ids = set(latest_season_df.loc[latest_season_df["market_margin"].isna(), "game_id"])
     assert len(missing_ids) >= 16
     unpub_rows = slate[slate["game_id"].isin(missing_ids)]
     assert (unpub_rows["Line Status"] == "Unpublished").all()
@@ -145,9 +143,27 @@ def test_backfills_missing_market_margin_from_official_schedule_and_sorts_unpubl
     # official_schedule has spread_line for 2 of the 3 games (one with small edge, one with big edge)
     sched = pd.DataFrame(
         [
-            {"game_id": "2026_17_BAL_CIN", "week": 17, "home_team": "CIN", "away_team": "BAL", "spread_line": 2.5},
-            {"game_id": "2026_17_NO_ATL", "week": 17, "home_team": "ATL", "away_team": "NO", "spread_line": np.nan},
-            {"game_id": "2026_17_LA_TB", "week": 17, "home_team": "TB", "away_team": "LA", "spread_line": 0.0},
+            {
+                "game_id": "2026_17_BAL_CIN",
+                "week": 17,
+                "home_team": "CIN",
+                "away_team": "BAL",
+                "spread_line": 2.5,
+            },
+            {
+                "game_id": "2026_17_NO_ATL",
+                "week": 17,
+                "home_team": "ATL",
+                "away_team": "NO",
+                "spread_line": np.nan,
+            },
+            {
+                "game_id": "2026_17_LA_TB",
+                "week": 17,
+                "home_team": "TB",
+                "away_team": "LA",
+                "spread_line": 0.0,
+            },
         ]
     )
 
@@ -177,7 +193,11 @@ def test_backfills_missing_market_margin_from_official_schedule_and_sorts_unpubl
 
 def test_filters_and_summary_counts_update_immediately(real_predictions_df):
     slate = build_weekly_slate_df(real_predictions_df, official_schedule=None, season=2026)
-    team_names = {"KC": "Kansas City Chiefs", "DEN": "Denver Broncos", "JAX": "Jacksonville Jaguars"}
+    team_names = {
+        "KC": "Kansas City Chiefs",
+        "DEN": "Denver Broncos",
+        "JAX": "Jacksonville Jaguars",
+    }
 
     # Week 1: all 16 games, 16 published, 4 actionable (>= 2.0 pts)
     w1_all = filter_weekly_slate(slate, week=1)
@@ -197,10 +217,12 @@ def test_filters_and_summary_counts_update_immediately(real_predictions_df):
         "actionable_edges": 4,
     }
 
-    # Filter >= 3.0 pts
+    # Filter >= 3.0 pts (0 games in Week 1; 1 game in Week 2: MIA @ SF)
     w1_edge3 = filter_weekly_slate(slate, week=1, min_edge_label=">= 3.0 pts")
-    assert len(w1_edge3) == 2
-    assert w1_edge3["Matchup"].tolist() == ["DEN @ KC", "CLE @ JAX"]
+    assert w1_edge3.empty
+
+    w2_edge3 = filter_weekly_slate(slate, week=2, min_edge_label=">= 3.0 pts")
+    assert w2_edge3["Matchup"].tolist() == ["MIA @ SF"]
 
     # Team search by full name and abbreviation
     w1_chiefs = filter_weekly_slate(slate, week=1, team_query="chiefs", team_name_map=team_names)
@@ -209,13 +231,13 @@ def test_filters_and_summary_counts_update_immediately(real_predictions_df):
     w1_den = filter_weekly_slate(slate, week=1, team_query="DEN", team_name_map=team_names)
     assert w1_den["Matchup"].tolist() == ["DEN @ KC"]
 
-    # Hide unpublished lines on Week 13 (13 published, 1 unpublished in CSV)
+    # Hide unpublished lines on Week 13 (all 14 games published in current CSV)
     w13_all = filter_weekly_slate(slate, week=13)
     w13_pub = filter_weekly_slate(slate, week=13, hide_unpublished=True)
     assert len(w13_all) == 14
-    assert len(w13_pub) == 13
-    assert compute_slate_summary(w13_pub)["published_lines"] == 13
-    assert compute_slate_summary(w13_pub)["total_games"] == 13
+    assert len(w13_pub) == 14
+    assert compute_slate_summary(w13_pub)["published_lines"] == 14
+    assert compute_slate_summary(w13_pub)["total_games"] == 14
 
     # Hide unpublished lines on Week 18 -> 0 rows
     w18_pub = filter_weekly_slate(slate, week=18, hide_unpublished=True)
@@ -225,3 +247,61 @@ def test_filters_and_summary_counts_update_immediately(real_predictions_df):
         "published_lines": 0,
         "actionable_edges": 0,
     }
+
+
+def test_full_season_parity_with_predictions_and_sidebar_math(real_predictions_df):
+    slate = build_weekly_slate_df(real_predictions_df, official_schedule=None, season=2026)
+
+    # Concrete Week 17 acceptance checks
+    bal_cin = slate[slate["game_id"] == "2026_17_BAL_CIN"].iloc[0]
+    assert bal_cin["Market Spread"] == "CIN -10.5"
+    assert bal_cin["Model Spread"] == "CIN -11.8"
+    assert bal_cin["Spread Edge (pts)"] == pytest.approx(1.3, abs=0.05)
+    assert bal_cin["Recommended Side"] == "CIN"
+
+    ind_cle = slate[slate["game_id"] == "2026_17_IND_CLE"].iloc[0]
+    assert ind_cle["Market Spread"] == "CLE -4.5"
+    assert ind_cle["Model Spread"] == "CLE -4.0"
+    assert ind_cle["Spread Edge (pts)"] == pytest.approx(0.5, abs=0.05)
+    assert ind_cle["Recommended Side"] == "IND"
+
+    # Full-season parity against weekly_predictions.csv home_edge and app.py sidebar formula
+    latest_preds = real_predictions_df[real_predictions_df["season"] == 2026].drop_duplicates(
+        subset=["game_id"], keep="last"
+    )
+    published_preds = latest_preds[latest_preds["market_margin"].notna()].copy()
+    assert len(published_preds) == 256
+
+    published_slate = slate[slate["Line Status"] == "Published"].copy()
+    assert len(published_slate) == 256
+    assert compute_slate_summary(published_slate)["actionable_edges"] == 54
+
+    merged = published_slate.merge(
+        published_preds[["game_id", "model_margin", "market_margin", "home_edge"]],
+        on="game_id",
+        how="inner",
+        validate="one_to_one",
+    )
+    assert len(merged) == 256
+
+    for _, row in merged.iterrows():
+        # Match weekly_predictions.csv home_edge within 0.05 pts after rounding
+        assert abs(row["Spread Edge (pts)"] - abs(float(row["home_edge"]))) <= 0.05 + 1e-9
+
+        # Match app.py sidebar spread formula (home-team perspective)
+        team_model_margin = float(row["model_margin"])
+        team_market_margin = float(row["market_margin"])
+        team_edge = team_model_margin - team_market_margin
+        team_market_spread = -team_market_margin
+        team_model_spread = -team_model_margin
+
+        assert row["Market Spread"] == format_team_spread(row["home_team"], team_market_spread)
+        assert row["Model Spread"] == format_team_spread(row["home_team"], team_model_spread)
+        assert row["Spread Edge (pts)"] == pytest.approx(round(abs(team_edge), 1), abs=1e-9)
+
+        expected_side = (
+            "Even"
+            if round(abs(team_edge), 1) == 0.0
+            else (row["home_team"] if team_edge > 0 else row["away_team"])
+        )
+        assert row["Recommended Side"] == expected_side
