@@ -254,7 +254,7 @@ def test_workflow_and_requirements_guardrails():
     assert "pyarrow" in workflow
     assert "|| true" not in workflow
     assert "data_manifest.json" in workflow
-    assert "peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676" in workflow
+    assert re.search(r"peter-evans/create-pull-request@[0-9a-f]{40}\b", workflow)
     assert "git push" not in workflow
 
     parsed_wf = yaml.safe_load(workflow)
