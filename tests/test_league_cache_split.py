@@ -16,10 +16,13 @@ APP_PATH = Path(__file__).resolve().parent.parent / "app.py"
 
 def load_app_functions():
     """Extract and execute target functions and constants from app.py with real st.cache_data."""
+    import io
+
     source = APP_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(APP_PATH))
 
     wanted_funcs = {
+        "fetch_csv_from_url",
         "load_team_data",
         "load_league_injuries",
         "load_team_headlines",
@@ -28,11 +31,17 @@ def load_app_functions():
         "get_live_game_data",
         "get_locked_nfl_teams",
     }
-    wanted_assigns = {"NFL_ABBR_MAP", "CURRENT_YEAR", "_now"}
+    wanted_assigns = {
+        "HTTP_TIMEOUT_SECONDS",
+        "HTTP_FALLBACK_TIMEOUT_SECONDS",
+        "NFL_ABBR_MAP",
+        "CURRENT_YEAR",
+        "_now",
+    }
 
     selected_nodes = []
     for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module == "nfl_utils":
+        if isinstance(node, ast.ImportFrom) and node.module in {"nfl_utils", "feed_status"}:
             selected_nodes.append(node)
         elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
             selected_nodes.append(node)
@@ -43,6 +52,7 @@ def load_app_functions():
 
     mod = ast.Module(body=selected_nodes, type_ignores=[])
     ns = {
+        "io": io,
         "os": os,
         "math": math,
         "datetime": datetime,
@@ -213,29 +223,28 @@ def test_32_team_sweep_injuries_csv_downloaded_once(app_ns):
     year = app_ns["CURRENT_YEAR"]
     csv_urls = []
     headline_urls = []
-
-    def fake_read_csv(url, *args, **kwargs):
-        csv_urls.append(str(url))
-        return _sample_injuries_df()
+    injuries_csv_text = _sample_injuries_df().to_csv(index=False)
 
     def fake_get(url, *args, **kwargs):
-        headline_urls.append(url)
         resp = MagicMock()
-        resp.json.return_value = {
-            "articles": [{"headline": "Breaking", "links": {"web": {"href": "https://espn.com/a"}}}]
-        }
+        if f"injuries_{year}.csv" in url:
+            csv_urls.append(url)
+            resp.text = injuries_csv_text
+        else:
+            headline_urls.append(url)
+            resp.json.return_value = {
+                "articles": [
+                    {"headline": "Breaking", "links": {"web": {"href": "https://espn.com/a"}}}
+                ]
+            }
         return resp
 
-    with (
-        patch.object(pd, "read_csv", side_effect=fake_read_csv),
-        patch.object(requests, "get", side_effect=fake_get),
-    ):
+    with patch.object(requests, "get", side_effect=fake_get):
         for abbr in abbrs:
             res = app_ns["load_team_news"](abbr, year)
             assert set(res.keys()) == {"injuries", "news"}
 
-    injury_csv_calls = [u for u in csv_urls if f"injuries_{year}.csv" in u]
-    assert len(injury_csv_calls) == 1
+    assert len(csv_urls) == 1
     assert len(headline_urls) == 32
     assert any("/teams/WSH/news" in u for u in headline_urls)
     assert not any("/teams/WAS/news" in u for u in headline_urls)
@@ -267,12 +276,15 @@ def test_32_team_sweep_scoreboard_fetched_once_shared_with_locked_teams(app_ns):
 
 
 def test_load_team_news_regression_normal_alias_and_failures(app_ns):
-    """Verify exact output schemas, ranking, alias mapping, and fallbacks for load_team_news."""
+    """Verify exact output schemas, ranking, alias mapping, and FeedResult statuses for load_team_news."""
     year = app_ns["CURRENT_YEAR"]
+    injuries_csv_text = _sample_injuries_df().to_csv(index=False)
 
     def fake_get(url, *args, **kwargs):
         resp = MagicMock()
-        if "/teams/WSH/news" in url:
+        if f"injuries_{year}.csv" in url:
+            resp.text = injuries_csv_text
+        elif "/teams/WSH/news" in url:
             resp.json.return_value = {
                 "articles": [
                     {"headline": "WSH Story", "links": {"web": {"href": "https://espn.com/wsh"}}}
@@ -282,48 +294,47 @@ def test_load_team_news_regression_normal_alias_and_failures(app_ns):
             resp.json.return_value = {"articles": []}
         return resp
 
-    with (
-        patch.object(pd, "read_csv", return_value=_sample_injuries_df()),
-        patch.object(requests, "get", side_effect=fake_get),
-    ):
+    with patch.object(requests, "get", side_effect=fake_get):
         kc = app_ns["load_team_news"]("KC", year)
         # Out ranks ahead of Questionable; Full Participation is excluded; week 4 ignored
-        assert kc["injuries"] == [
+        assert kc["injuries"].status == "ok"
+        assert kc["injuries"].data == [
             "**CB Out CB:** Out (Knee)",
             "**WR Questionable WR:** Questionable (Ankle)",
         ]
-        assert kc["news"] == ["No breaking team headlines right now."]
+        assert kc["news"].status == "empty"
+        assert kc["news"].data == []
 
         # WAS maps to WSH in both normalized injuries and ESPN headlines
         was = app_ns["load_team_news"]("WAS", year)
-        assert was["injuries"] == ["**QB Commanders QB:** Doubtful (Shoulder)"]
-        assert was["news"] == ["📰 [WSH Story](https://espn.com/wsh)"]
+        assert was["injuries"].status == "ok"
+        assert was["injuries"].data == ["**QB Commanders QB:** Doubtful (Shoulder)"]
+        assert was["news"].status == "ok"
+        assert was["news"].data == ["📰 [WSH Story](https://espn.com/wsh)"]
 
         # LA normalized to LAR via NFL_ABBR_MAP
         lar = app_ns["load_team_news"]("LAR", year)
-        assert lar["injuries"] == ["**WR Rams WR:** Out (Foot)"]
+        assert lar["injuries"].data == ["**WR Rams WR:** Out (Foot)"]
 
-        # Team with no injuries returns fallback string
+        # Team with no injuries returns empty FeedResult (not error)
         buf = app_ns["load_team_news"]("BUF", year)
-        assert buf["injuries"] == [
-            "✅ No active impact injuries reported (or injury feed unavailable)."
-        ]
+        assert buf["injuries"].status == "empty"
+        assert buf["injuries"].data == []
 
-    # Network failure fallbacks
+    # Network failure returns distinct error FeedResult
     st.cache_data.clear()
-    with (
-        patch.object(pd, "read_csv", side_effect=RuntimeError("csv down")),
-        patch.object(requests, "get", side_effect=requests.RequestException("espn down")),
-    ):
+    with patch.object(requests, "get", side_effect=requests.RequestException("feed down")):
         failed = app_ns["load_team_news"]("KC", year)
-        assert failed == {
-            "injuries": ["✅ No active impact injuries reported (or injury feed unavailable)."],
-            "news": ["No breaking team headlines right now."],
-        }
+        assert failed["injuries"].status == "error"
+        assert failed["injuries"].data == []
+        assert failed["injuries"].error_message
+        assert failed["news"].status == "error"
+        assert failed["news"].data == []
+        assert failed["news"].error_message
 
 
 def test_scoreboard_functions_regression_aliases_and_failures(app_ns):
-    """Verify get_live_game_data and get_locked_nfl_teams outputs, aliases, and fallbacks."""
+    """Verify get_live_game_data and get_locked_nfl_teams outputs, aliases, and FeedResult statuses."""
     year = app_ns["CURRENT_YEAR"]
     week = 5
 
@@ -331,8 +342,9 @@ def test_scoreboard_functions_regression_aliases_and_failures(app_ns):
     resp.json.return_value = _sample_scoreboard_payload()
 
     with patch.object(requests, "get", return_value=resp):
-        kc_game = app_ns["get_live_game_data"]("KC", week)
-        assert kc_game == {
+        kc_res = app_ns["get_live_game_data"]("KC", week)
+        assert kc_res.status == "ok"
+        assert kc_res.data == {
             "status": "in",
             "clock": "Q3 08:15",
             "home_abbr": "KC",
@@ -344,13 +356,15 @@ def test_scoreboard_functions_regression_aliases_and_failures(app_ns):
         }
 
         # WAS -> WSH alias gets awayWinPercentage
-        was_game = app_ns["get_live_game_data"]("WAS", week)
-        assert was_game["wp"] == 31.6
-        assert was_game["away_abbr"] == "WSH"
+        was_res = app_ns["get_live_game_data"]("WAS", week)
+        assert was_res.status == "ok"
+        assert was_res.data["wp"] == 31.6
+        assert was_res.data["away_abbr"] == "WSH"
 
         # Final game has wp=None, possession=None
-        lar_game = app_ns["get_live_game_data"]("LAR", week)
-        assert lar_game == {
+        lar_res = app_ns["get_live_game_data"]("LAR", week)
+        assert lar_res.status == "ok"
+        assert lar_res.data == {
             "status": "post",
             "clock": "Final",
             "home_abbr": "LAR",
@@ -361,8 +375,10 @@ def test_scoreboard_functions_regression_aliases_and_failures(app_ns):
             "possession": None,
         }
 
-        # Team not in scoreboard returns None
-        assert app_ns["get_live_game_data"]("DAL", week) is None
+        # Team not in scoreboard returns empty FeedResult with data=None
+        dal_res = app_ns["get_live_game_data"]("DAL", week)
+        assert dal_res.status == "empty"
+        assert dal_res.data is None
 
         # Locked teams include in/post teams and aliases, exclude pre-game teams
         locked = app_ns["get_locked_nfl_teams"](year, week)
@@ -370,10 +386,13 @@ def test_scoreboard_functions_regression_aliases_and_failures(app_ns):
         assert "BUF" not in locked
         assert "MIA" not in locked
 
-    # Network failure fallbacks
+    # Network failure returns status="error" for get_live_game_data and empty set for locked teams
     st.cache_data.clear()
     with patch.object(requests, "get", side_effect=requests.RequestException("timeout")):
-        assert app_ns["get_live_game_data"]("KC", week) is None
+        err_res = app_ns["get_live_game_data"]("KC", week)
+        assert err_res.status == "error"
+        assert err_res.data is None
+        assert err_res.error_message
         assert app_ns["get_locked_nfl_teams"](year, week) == set()
 
 
@@ -384,28 +403,24 @@ def test_cached_objects_not_mutated_and_cache_clear_refetches(app_ns):
 
     raw_payload = _sample_scoreboard_payload()
     payload_snapshot = copy.deepcopy(raw_payload)
-
-    resp = MagicMock()
-    resp.json.return_value = raw_payload
+    injuries_csv_text = _sample_injuries_df().to_csv(index=False)
 
     csv_count = 0
     req_count = 0
 
-    def fake_read_csv(*args, **kwargs):
-        nonlocal csv_count
-        csv_count += 1
-        return _sample_injuries_df()
-
     def fake_get(url, *args, **kwargs):
-        nonlocal req_count
-        req_count += 1
+        nonlocal csv_count, req_count
+        resp = MagicMock()
+        if f"injuries_{year}.csv" in url:
+            csv_count += 1
+            resp.text = injuries_csv_text
+        else:
+            req_count += 1
+            resp.json.return_value = raw_payload
         return resp
 
-    with (
-        patch.object(pd, "read_csv", side_effect=fake_read_csv),
-        patch.object(requests, "get", side_effect=fake_get),
-    ):
-        cached_inj = app_ns["load_league_injuries"](year)
+    with patch.object(requests, "get", side_effect=fake_get):
+        cached_inj = app_ns["load_league_injuries"](year).data
         cols_before = list(cached_inj.columns)
         app_ns["load_team_news"]("KC", year)
         # Cached DataFrame must not gain a 'rank' column
@@ -413,11 +428,11 @@ def test_cached_objects_not_mutated_and_cache_clear_refetches(app_ns):
 
         # Mutating returned news list must not mutate cached headlines
         news_res = app_ns["load_team_news"]("KC", year)
-        news_res["news"].append("MUTATED")
-        assert "MUTATED" not in app_ns["load_team_headlines"]("KC")
+        news_res["news"].data.append("MUTATED")
+        assert "MUTATED" not in app_ns["load_team_headlines"]("KC").data
 
         # Scoreboard payload must not be mutated
-        cached_sb = app_ns["fetch_espn_scoreboard"](year, week)
+        cached_sb = app_ns["fetch_espn_scoreboard"](year, week).data
         app_ns["get_live_game_data"]("KC", week)
         app_ns["get_locked_nfl_teams"](year, week)
         assert cached_sb == payload_snapshot

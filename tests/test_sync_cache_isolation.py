@@ -23,9 +23,14 @@ _CURRENT_YEAR = _NOW.year if _NOW.month >= 8 else _NOW.year - 1
 
 
 class _FakeResponse:
-    def __init__(self, payload, status_code=200):
+    def __init__(self, payload=None, status_code=200, text=""):
         self._payload = payload
         self.status_code = status_code
+        self.text = text
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
 
     def json(self):
         return self._payload
@@ -172,6 +177,15 @@ def remote_fetches(monkeypatch):
         return real_read_csv(filepath_or_buffer, *args, **kwargs)
 
     def fake_requests_get(url, *args, **kwargs):
+        if "games.csv" in url:
+            fetches.append(("pd.read_csv", url))
+            return _FakeResponse(text=_build_mock_schedule_df().to_csv(index=False))
+        if "injuries_" in url:
+            fetches.append(("pd.read_csv", url))
+            return _FakeResponse(text=_build_mock_injuries_df().to_csv(index=False))
+        if "stats_player_week_" in url:
+            fetches.append(("pd.read_csv", url))
+            return _FakeResponse(text=_build_mock_stats_df().to_csv(index=False))
         fetches.append(("requests.get", url))
         if "open-meteo.com" in url:
             return _FakeResponse(
