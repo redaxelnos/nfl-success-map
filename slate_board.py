@@ -61,9 +61,11 @@ def build_weekly_slate_df(
     Sign conventions:
     - ``model_margin`` in ``weekly_predictions.csv`` is expected home margin
       (positive = home team favored, e.g. +7.0 -> ``HOME -7.0``).
-    - ``market_margin`` in ``weekly_predictions.csv`` and ``spread_line`` in
-      ``official_schedule`` (nflverse) both use expected home margin
-      (positive = home team favored, e.g. +2.5 -> ``HOME -2.5``).
+    - ``market_margin`` in ``weekly_predictions.csv`` is stored by
+      ``update_model.py`` as ``spread_line`` (expected home margin, positive =
+      home team favored, e.g. +2.5 -> ``HOME -2.5``).
+    - ``spread_line`` in ``official_schedule`` (nflverse) is expected home
+      margin (positive = home team favored, e.g. +2.5 -> ``HOME -2.5``).
 
     Missing ``market_margin`` values are backfilled from ``official_schedule``
     ``spread_line``. Games that still have no published line are marked
@@ -101,7 +103,7 @@ def build_weekly_slate_df(
             .drop(columns=["_dedup_key"])
         )
 
-    # market_margin is already expected home margin (positive = home team favored)
+    # market_margin is already stored as expected home margin (positive = home favored)
     if "market_margin" in df.columns:
         csv_home_market_margin = pd.to_numeric(df["market_margin"], errors="coerce")
     else:
