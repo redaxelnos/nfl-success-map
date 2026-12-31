@@ -1854,7 +1854,7 @@ with st.sidebar.expander("📰 Live Team Vitals & News", expanded=False):
 st.sidebar.markdown("---")
 ctrl_head_col, ctrl_reset_col = st.sidebar.columns([2, 1])
 ctrl_head_col.markdown("**Manual Forecast Controls**")
-ctrl_reset_col.button("Reset", on_click=reset_forecast_controls, use_container_width=True)
+ctrl_reset_col.button("Reset", on_click=reset_forecast_controls, width="stretch")
 
 inj_val = st.sidebar.slider(
     "Injury Attrition (0-10 severity)",
@@ -2296,7 +2296,7 @@ if not full_slate_df.empty:
         table_height = min(600, 38 + len(display_df) * 35)
         slate_event = st.dataframe(
             styled_slate,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             height=table_height,
             column_config=slate_column_config,
@@ -3317,7 +3317,7 @@ with tab_perf:
                         stack=False,
                     )
                     st.markdown("**Raw Margin Ledger**")
-                    st.dataframe(audit_df, use_container_width=True)
+                    st.dataframe(audit_df, width="stretch")
                 else:
                     st.info(f"Model audit data for the {st.session_state.selected_team} will populate here once completed game results are processed by the pipeline.")
 
@@ -3418,7 +3418,7 @@ with col_head:
     st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
 with col_sync:
     st.write("")
-    if st.button("🔄 Force Real-Time Sync", use_container_width=True):
+    if st.button("🔄 Force Real-Time Sync", width="stretch"):
         allowed, remaining = try_acquire_sync_cooldown()
         if allowed:
             fetch_espn_scoreboard.clear()
@@ -3658,7 +3658,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
         with col_sync:
             st.write("")
-            if st.button("🔄 Force Real-Time Sync", use_container_width=True):
+            if st.button("🔄 Force Real-Time Sync", width="stretch"):
                 allowed, remaining = try_acquire_sync_cooldown()
                 if allowed:
                     with st.spinner("Refreshing live fantasy and scoreboard caches..."):
@@ -3787,7 +3787,7 @@ elif active_mode == "manual":
             with col_demo_cta:
                 st.button(
                     "Customize in Manual Builder",
-                    use_container_width=True,
+                    width="stretch",
                     on_click=_set_fantasy_mode,
                     args=("manual",),
                 )
@@ -3822,7 +3822,7 @@ elif active_mode == "manual":
                         key="manual_health_select",
                     )
                 with c_add:
-                    if st.button("Add Player", type="primary", use_container_width=True):
+                    if st.button("Add Player", type="primary", width="stretch"):
                         selected_p = catalog_by_label[chosen_label]
                         st.session_state.manual_roster_entries = add_manual_player(
                             st.session_state.manual_roster_entries,
@@ -3834,7 +3834,7 @@ elif active_mode == "manual":
                         )
                         st.rerun()
                 with c_reset:
-                    if st.button("Reset to Demo Roster", use_container_width=True):
+                    if st.button("Reset to Demo Roster", width="stretch"):
                         st.session_state.manual_roster_entries = get_demo_roster_entries(
                             ppg_dict=real_ppg_data,
                             player_catalog=player_catalog,
@@ -3860,14 +3860,14 @@ elif active_mode == "manual":
                             key="manual_remove_select",
                         )
                     with c_rm_btn:
-                        if st.button("Remove Player", use_container_width=True):
+                        if st.button("Remove Player", width="stretch"):
                             st.session_state.manual_roster_entries = remove_manual_player(
                                 st.session_state.manual_roster_entries,
                                 name_map[remove_label],
                             )
                             st.rerun()
                     with c_clear_btn:
-                        if st.button("Clear Roster", use_container_width=True):
+                        if st.button("Clear Roster", width="stretch"):
                             st.session_state.manual_roster_entries = []
                             st.rerun()
 
@@ -3893,7 +3893,7 @@ elif active_mode == "manual":
                     with col_lock:
                         if st.session_state.get("fantasy_authenticated", False):
                             st.write("")
-                            if st.button("🔒 Lock Private League View", use_container_width=True):
+                            if st.button("🔒 Lock Private League View", width="stretch"):
                                 st.session_state["fantasy_authenticated"] = False
                                 st.rerun()
                 else:
@@ -3917,14 +3917,14 @@ elif active_mode == "manual":
                         st.button(
                             "Switch to Demo Roster",
                             type="primary",
-                            use_container_width=True,
+                            width="stretch",
                             on_click=_set_fantasy_mode,
                             args=("demo",),
                         )
                     with c_sw_manual:
                         st.button(
                             "Open Manual Roster Builder",
-                            use_container_width=True,
+                            width="stretch",
                             on_click=_set_fantasy_mode,
                             args=("manual",),
                         )
@@ -3957,14 +3957,14 @@ elif active_mode == "manual":
             st.button(
                 "Switch to Demo Roster",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 on_click=_set_fantasy_mode,
                 args=("demo",),
             )
         with c_sw_manual:
             st.button(
                 "Open Manual Roster Builder",
-                use_container_width=True,
+                width="stretch",
                 on_click=_set_fantasy_mode,
                 args=("manual",),
             )
@@ -4019,14 +4019,14 @@ if not active_roster_df.empty and selected_league:
     with tab_starters:
         st.dataframe(
             starters[display_cols].rename(columns=display_rename),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
     with tab_bench:
         st.dataframe(
             bench[display_cols].rename(columns=display_rename),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -4036,7 +4036,7 @@ if not active_roster_df.empty and selected_league:
         with col_roster_view:
             st.dataframe(
                 league_roster[display_cols].rename(columns=display_rename),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -4371,7 +4371,7 @@ if os.path.exists(ml_file):
                     stack=False,
                 )
                 st.markdown("**Raw Margin Ledger**")
-                st.dataframe(audit_df, use_container_width=True)
+                st.dataframe(audit_df, width="stretch")
             else:
                 st.info(
                     f"Model audit data for the {st.session_state.selected_team} will populate here once completed game results are processed by the pipeline."
@@ -4484,14 +4484,14 @@ else:
                     st.button(
                         "Switch to Demo Roster",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_set_fantasy_mode,
                         args=("demo",),
                     )
                 with c_sw_manual:
                     st.button(
                         "Open Manual Roster Builder",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_set_fantasy_mode,
                         args=("manual",),
                     )
@@ -4530,14 +4530,14 @@ else:
             with tab_starters:
                 st.dataframe(
                     starters[display_cols].rename(columns=display_rename),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
             with tab_bench:
                 st.dataframe(
                     bench[display_cols].rename(columns=display_rename),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
@@ -4547,7 +4547,7 @@ else:
                 with col_roster_view:
                     st.dataframe(
                         league_roster[display_cols].rename(columns=display_rename),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
 
