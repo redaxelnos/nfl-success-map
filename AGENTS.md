@@ -54,7 +54,6 @@ import pyarrow
 import requests
 import folium
 import streamlit_folium
-import yfpy
 import numpy
 import sklearn
 import yahoo_oauth
