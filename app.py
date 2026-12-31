@@ -54,7 +54,11 @@ from fantasy_roster import (
     get_fallback_player_catalog,
     remove_manual_player,
 )
-from nfl_utils import NFL_ABBR_MAP, clean_abbr, to_espn_abbr
+from nfl_utils import (
+    NFL_ABBR_MAP,
+    clean_abbr,
+    to_espn_abbr,
+)
 from slate_board import (
     DISPLAY_COLUMNS,
     MIN_EDGE_OPTIONS,
@@ -863,9 +867,6 @@ def load_official_schedules(year):
             ].copy()
             if not reg_df.empty:
                 reg_df = clean_abbr(reg_df, ["home_team", "away_team"])
-                return reg_df
-                reg_df["home_team"] = reg_df["home_team"].replace(NFL_ABBR_MAP)
-                reg_df["away_team"] = reg_df["away_team"].replace(NFL_ABBR_MAP)
                 return {"status": "ok", "data": reg_df, "error": None}
         except Exception:  # noqa: BLE001, PERF203, S112
             continue
@@ -1520,7 +1521,7 @@ def resolve_clicked_team(map_state, teams_df):
 # SLIM SIDEBAR: GLOBAL CONTROLS & TEAM VITALS
 # =====================================================================
 team_names = df_teams["team"].tolist()
-abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"], strict=True))
+abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"], strict=False))
 
 if "selected_team" not in st.session_state:
     st.session_state.selected_team = "Kansas City Chiefs"
@@ -2528,7 +2529,6 @@ with map_legend_col:
         unsafe_allow_html=True,
     )
 
-
 _CREDENTIAL_QUERY_PARAMS = frozenset({"key", "api_key", "apikey", "access_token", "token"})
 
 
@@ -3157,7 +3157,7 @@ with tab_perf:
                 missing_range = (
                     f"Week {missing_start}"
                     if missing_start == missing_end
-                    else f"Weeks {missing_start}-{missing_end}"
+                    else f"Weeks {missing_start}–{missing_end}"  # noqa: RUF001
                 )
                 st.warning(
                     f"⚠️ `weekly_predictions.csv` only contains completed game results through **Week {max_completed_week}** "
@@ -3168,7 +3168,7 @@ with tab_perf:
                 st.warning(
                     f"⚠️ `weekly_predictions.csv` only contains model predictions through **Week {max_pred_week}** "
                     f"(current NFL week: **Week {DEFAULT_WEEK}**). Run or update `update_model.py` in GitHub Actions "
-                    f"to generate Weeks {max_pred_week + 1}-{DEFAULT_WEEK}."
+                    f"to generate Weeks {max_pred_week + 1}–{DEFAULT_WEEK}."  # noqa: RUF001
                 )
 
             tab_team, tab_league, tab_brain = st.tabs(
@@ -3516,7 +3516,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             catalog_labels = [
                 f"{p['Player']} - {p['Real_Pos']}, {p['NFL_Team']}" for p in player_catalog
             ]
-            catalog_by_label = dict(zip(catalog_labels, player_catalog, strict=True))
+            catalog_by_label = dict(zip(catalog_labels, player_catalog, strict=False))
 
             with st.container(border=True):
                 st.markdown("**Add Player to Roster**")
@@ -3572,7 +3572,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                         zip(
                             rostered_names,
                             [e["Player"] for e in st.session_state.manual_roster_entries],
-                            strict=True,
+                            strict=False,
                         )
                     )
                     c_rm_sel, c_rm_btn, c_clear_btn = st.columns(

@@ -261,7 +261,7 @@ def build_prediction_pipelines(tscv):
 def extract_feature_weights(team_rating_pipe, team_features=TEAM_EFFICIENCY_FEATURES):
     coefs = team_rating_pipe.named_steps["model"].coef_
     imp_dict = {}
-    for feat, w in zip(team_features, coefs, strict=True):
+    for feat, w in zip(team_features, coefs, strict=False):
         base_name = feat.replace("home_", "").replace("away_", "").replace("_", " ").title()
         imp_dict[base_name] = imp_dict.get(base_name, 0.0) + abs(float(w))
     return (
@@ -630,7 +630,7 @@ def main(backfill=False):
 
             sim_st = {t: np.full(n_sims, base_wins.get(t, 0.0)) for t in all_teams}
             for i, (h, a) in enumerate(
-                zip(upcoming["home_team"].values, upcoming["away_team"].values, strict=True)
+                zip(upcoming["home_team"].values, upcoming["away_team"].values, strict=False)
             ):
                 sim_st[h] += sim_hw[:, i]
                 sim_st[a] += sim_aw[:, i]
