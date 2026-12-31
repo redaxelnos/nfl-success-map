@@ -88,20 +88,20 @@ def build_weekly_slate_df(
     if df.empty:
         return pd.DataFrame(columns=empty_cols)
 
-    if "game_id" in df.columns:
-        has_gid = df["game_id"].notna()
-        if has_gid.any():
-            df = pd.concat(
-                [
-                    df[has_gid].drop_duplicates(subset=["game_id"], keep="last"),
-                    df[~has_gid],
-                ],
-                ignore_index=True,
-            )
-
     df["week"] = df["week"].astype(int)
     df["home_team"] = df["home_team"].astype(str).replace(NFL_ABBR_MAP)
     df["away_team"] = df["away_team"].astype(str).replace(NFL_ABBR_MAP)
+
+    if "game_id" in df.columns:
+        dedup_key = df["game_id"].where(
+            df["game_id"].notna(),
+            df["week"].astype(str) + "_" + df["away_team"] + "_" + df["home_team"],
+        )
+        df = (
+            df.assign(_dedup_key=dedup_key)
+            .drop_duplicates(subset=["_dedup_key"], keep="last")
+            .drop(columns=["_dedup_key"])
+        )
 
     # market_margin is already stored as expected home margin (positive = home favored)
     if "market_margin" in df.columns:
