@@ -40,7 +40,7 @@ jobs:
           ruff format --check .
 
       - name: Compile Python modules
-        run: python -m py_compile a11y_helpers.py app.py fantasy_pipeline.py fantasy_roster.py update_model.py
+        run: python -m py_compile a11y_helpers.py app.py fantasy_pipeline.py fantasy_roster.py nfl_utils.py slate_board.py update_model.py tests/*.py
 
       - name: Verify dependency and module imports
         run: |
