@@ -53,8 +53,9 @@ def build_weekly_slate_df(
     Sign conventions (shared with ``update_model.py`` and ``ats_audit.py``):
     - ``model_margin`` in ``weekly_predictions.csv`` is expected home margin
       (positive = home team favored, e.g. +7.0 -> ``HOME -7.0``).
-    - ``market_margin`` in ``weekly_predictions.csv`` is expected home margin
-      (positive = home team favored, e.g. +2.5 -> ``HOME -2.5``).
+    - ``market_margin`` in ``weekly_predictions.csv`` is stored by
+      ``update_model.py`` as ``spread_line`` (expected home margin, positive =
+      home team favored, e.g. +2.5 -> ``HOME -2.5``).
     - ``spread_line`` in ``official_schedule`` (nflverse) is expected home
       margin (positive = home team favored, e.g. +2.5 -> ``HOME -2.5``).
 
