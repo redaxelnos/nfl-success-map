@@ -80,11 +80,26 @@ def deduplicate_predictions(predictions_df: pd.DataFrame | None) -> pd.DataFrame
         df["away_team"] = df["away_team"].astype(str).replace(NFL_ABBR_MAP)
 
     if "game_id" in df.columns:
-        has_gid = df["game_id"].notna()
-        if has_gid.any():
-            deduped_with_gid = df[has_gid].drop_duplicates(subset=["game_id"], keep="last")
-            without_gid = df[~has_gid]
-            df = pd.concat([deduped_with_gid, without_gid], ignore_index=False).sort_index().copy()
+        if {"week", "away_team", "home_team"}.issubset(df.columns):
+            dedup_key = df["game_id"].where(
+                df["game_id"].notna(),
+                df["week"].astype(str) + "_" + df["away_team"] + "_" + df["home_team"],
+            )
+            df = (
+                df.assign(_dedup_key=dedup_key)
+                .drop_duplicates(subset=["_dedup_key"], keep="last")
+                .drop(columns=["_dedup_key"])
+            )
+        else:
+            has_gid = df["game_id"].notna()
+            if has_gid.any():
+                deduped_with_gid = df[has_gid].drop_duplicates(subset=["game_id"], keep="last")
+                without_gid = df[~has_gid]
+                df = (
+                    pd.concat([deduped_with_gid, without_gid], ignore_index=False)
+                    .sort_index()
+                    .copy()
+                )
     return df
 
 
