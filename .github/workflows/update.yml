@@ -40,7 +40,7 @@ jobs:
       - name: Run Model & Sanity Tests
         run: python -m pytest -v tests/test_update_model.py tests/test_pipeline_freshness.py
       - name: Open Pull Request for Updated Data
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
         with:
           commit-message: "Automated update: NFL weekly odds, live SOS, and team metrics"
           branch: "automated/nfl-model-update"
