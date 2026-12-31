@@ -195,6 +195,89 @@ def test_render_accessible_chart_dispatches_bar_and_line(monkeypatch):
 
 
 # ---------------------------------------------------------------------
+# 4b. Heading, progress bar, and semantic bulleted alert helper tests
+# ---------------------------------------------------------------------
+def test_render_section_heading_dispatches_and_validates(monkeypatch):
+    header_mock = MagicMock()
+    subheader_mock = MagicMock()
+    sidebar_header_mock = MagicMock()
+    sidebar_subheader_mock = MagicMock()
+    monkeypatch.setattr(a11y_helpers.st, "header", header_mock)
+    monkeypatch.setattr(a11y_helpers.st, "subheader", subheader_mock)
+    monkeypatch.setattr(a11y_helpers.st.sidebar, "header", sidebar_header_mock)
+    monkeypatch.setattr(a11y_helpers.st.sidebar, "subheader", sidebar_subheader_mock)
+
+    a11y_helpers.render_section_heading("Interactive NFL Landscape", level=2)
+    header_mock.assert_called_once_with("Interactive NFL Landscape")
+
+    a11y_helpers.render_section_heading("Decision Matrix", level=3)
+    subheader_mock.assert_called_once_with("Decision Matrix")
+
+    a11y_helpers.render_section_heading("Matchup & Vitals Hub", level=2, sidebar=True)
+    sidebar_header_mock.assert_called_once_with("Matchup & Vitals Hub")
+
+    a11y_helpers.render_section_heading("Game Tracker", level=3, sidebar=True)
+    sidebar_subheader_mock.assert_called_once_with("Game Tracker")
+
+    with pytest.raises(ValueError):
+        a11y_helpers.render_section_heading("Duplicate H1", level=1)
+    with pytest.raises(ValueError):
+        a11y_helpers.render_section_heading("   ", level=2)
+
+
+def test_render_labeled_progress_enforces_non_empty_label(monkeypatch):
+    progress_mock = MagicMock()
+    sidebar_progress_mock = MagicMock()
+    monkeypatch.setattr(a11y_helpers.st, "progress", progress_mock)
+    monkeypatch.setattr(a11y_helpers.st.sidebar, "progress", sidebar_progress_mock)
+
+    a11y_helpers.render_labeled_progress(64, "  Projected win likelihood: 64%  ")
+    progress_mock.assert_called_once_with(64, text="Projected win likelihood: 64%")
+
+    a11y_helpers.render_labeled_progress(52, "In-game win probability: 52%", sidebar=True)
+    sidebar_progress_mock.assert_called_once_with(52, text="In-game win probability: 52%")
+
+    with pytest.raises(ValueError):
+        a11y_helpers.render_labeled_progress(50, "")
+    with pytest.raises(ValueError):
+        a11y_helpers.render_labeled_progress(50, "   ")
+
+
+def test_format_and_render_bulleted_alert_uses_native_markdown_lists(monkeypatch):
+    error_mock = MagicMock()
+    info_mock = MagicMock()
+    monkeypatch.setattr(a11y_helpers.st, "error", error_mock)
+    monkeypatch.setattr(a11y_helpers.st, "info", info_mock)
+
+    body = a11y_helpers.format_bulleted_alert(
+        "STRUCTURAL BOTTLENECK: IR Overflow",
+        ["• **Asset:** Player A", "- **Cause:** IR full"],
+        icon="⛔",
+    )
+    assert body.startswith("⛔ **STRUCTURAL BOTTLENECK: IR Overflow**\n\n- ")
+    assert "•" not in body
+    assert "\n- **Asset:** Player A\n- **Cause:** IR full" in body
+
+    rendered = a11y_helpers.render_bulleted_alert(
+        "error",
+        "IR Overflow",
+        ["Item 1", "Item 2"],
+        icon="⛔",
+    )
+    error_mock.assert_called_once_with(rendered)
+
+    a11y_helpers.render_bulleted_alert("info", "Open IR", ["Shift player"])
+    assert info_mock.call_count == 1
+
+    with pytest.raises(ValueError):
+        a11y_helpers.format_bulleted_alert("", ["Item 1"])
+    with pytest.raises(ValueError):
+        a11y_helpers.format_bulleted_alert("Heading", [])
+    with pytest.raises(ValueError):
+        a11y_helpers.render_bulleted_alert("critical", "Heading", ["Item 1"])
+
+
+# ---------------------------------------------------------------------
 # 5. Static regression checks on app.py & requirements.txt
 # ---------------------------------------------------------------------
 def test_app_py_uses_helpers_and_has_no_raw_chart_or_legacy_palette():

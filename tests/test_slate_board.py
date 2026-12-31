@@ -145,9 +145,27 @@ def test_backfills_missing_market_margin_from_official_schedule_and_sorts_unpubl
     # official_schedule has spread_line for 2 of the 3 games (one with small edge, one with big edge)
     sched = pd.DataFrame(
         [
-            {"game_id": "2026_17_BAL_CIN", "week": 17, "home_team": "CIN", "away_team": "BAL", "spread_line": 2.5},
-            {"game_id": "2026_17_NO_ATL", "week": 17, "home_team": "ATL", "away_team": "NO", "spread_line": np.nan},
-            {"game_id": "2026_17_LA_TB", "week": 17, "home_team": "TB", "away_team": "LA", "spread_line": 0.0},
+            {
+                "game_id": "2026_17_BAL_CIN",
+                "week": 17,
+                "home_team": "CIN",
+                "away_team": "BAL",
+                "spread_line": 2.5,
+            },
+            {
+                "game_id": "2026_17_NO_ATL",
+                "week": 17,
+                "home_team": "ATL",
+                "away_team": "NO",
+                "spread_line": np.nan,
+            },
+            {
+                "game_id": "2026_17_LA_TB",
+                "week": 17,
+                "home_team": "TB",
+                "away_team": "LA",
+                "spread_line": 0.0,
+            },
         ]
     )
 
@@ -177,7 +195,11 @@ def test_backfills_missing_market_margin_from_official_schedule_and_sorts_unpubl
 
 def test_filters_and_summary_counts_update_immediately(real_predictions_df):
     slate = build_weekly_slate_df(real_predictions_df, official_schedule=None, season=2026)
-    team_names = {"KC": "Kansas City Chiefs", "DEN": "Denver Broncos", "JAX": "Jacksonville Jaguars"}
+    team_names = {
+        "KC": "Kansas City Chiefs",
+        "DEN": "Denver Broncos",
+        "JAX": "Jacksonville Jaguars",
+    }
 
     # Week 1: all 16 games, 16 published, 4 actionable (>= 2.0 pts)
     w1_all = filter_weekly_slate(slate, week=1)
