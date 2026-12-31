@@ -25,12 +25,61 @@ from branca.element import Template
 from streamlit.components.v1 import html as st_components_html
 from streamlit_folium import st_folium
 
+# Verified WCAG 2.2 surface backgrounds for automated contrast checks.
+LIGHT_SURFACE_BG: str = "#FFFFFF"
+DARK_SURFACE_BG: str = "#0E1117"
+DARK_TABLE_SURFACE_BG: str = "#262730"
+
 # Verified WCAG 2.2 SC 1.4.11 colorblind-safe paired series palettes (>= 3.0:1 vs background
 # and >= 3.0:1 inter-series contrast).
 # Light mode (#FFFFFF bg): #002B5C (14.4:1 vs bg) and #D97706 (3.19:1 vs bg); pair contrast 4.52:1.
 AUDIT_BAR_PALETTE_LIGHT: tuple[str, str] = ("#002B5C", "#D97706")
 # Dark mode (#0E1117 bg): #2B6CB0 (3.70:1 vs bg) and #F6E05E (15.0:1 vs bg); pair contrast 4.06:1.
 AUDIT_BAR_PALETTE_DARK: tuple[str, str] = ("#2B6CB0", "#F6E05E")
+
+# Verified WCAG 2.2 SC 1.4.3 (>= 4.5:1 text) tokens for Weekly Slate summary bar.
+SLATE_SUMMARY_TOKENS: dict[str, dict[str, str]] = {
+    "light": {
+        "text": "#31333F",  # 12.53:1 vs #FFFFFF
+        "muted": "#4A4E5C",  # 8.28:1 vs #FFFFFF
+        "divider": "#6E7385",
+    },
+    "dark": {
+        "text": "#FAFAFA",  # 18.11:1 vs #0E1117
+        "muted": "#C7CBD6",  # 11.65:1 vs #0E1117
+        "divider": "#8B92A5",
+    },
+}
+
+# Verified WCAG 2.2 SC 1.4.3 (>= 4.5:1 text) tokens for Weekly Slate Spread Edge cells.
+SLATE_EDGE_CELL_TOKENS: dict[str, dict[str, str]] = {
+    "light": {
+        "actionable_bg": "#E6F4EA",
+        "actionable_fg": "#137333",  # 5.24:1 vs #E6F4EA
+        "na_fg": "#525666",  # 7.29:1 vs #FFFFFF
+    },
+    "dark": {
+        "actionable_bg": "#143D2B",
+        "actionable_fg": "#86EFAC",  # 8.63:1 vs #143D2B
+        "na_fg": "#C2C7D6",  # 8.79:1 vs #262730, 11.19:1 vs #0E1117
+    },
+}
+
+# Verified WCAG 2.2 SC 1.4.3 (>= 4.5:1 text) & SC 1.4.11 (>= 3.0:1 graphics) map legend tokens.
+MAP_LEGEND_TOKENS: dict[str, dict[str, str]] = {
+    "light": {
+        "text": "#31333F",  # 12.53:1 vs #FFFFFF
+        "selected_marker": "#BB0027",  # 6.68:1 vs #FFFFFF
+        "opponent_marker": "#0F294A",  # 14.62:1 vs #FFFFFF
+        "travel_arc": "#0F294A",  # 14.62:1 vs #FFFFFF
+    },
+    "dark": {
+        "text": "#E6E9F0",  # 15.55:1 vs #0E1117
+        "selected_marker": "#FF5C77",  # 6.34:1 vs #0E1117
+        "opponent_marker": "#63B3ED",  # 8.28:1 vs #0E1117
+        "travel_arc": "#63B3ED",  # 8.28:1 vs #0E1117
+    },
+}
 
 DEFAULT_ANALYTICS_IFRAME_TITLE = "Background analytics scripts (non-visual)"
 DEFAULT_MAP_ACCESSIBLE_TITLE = (
@@ -39,8 +88,54 @@ DEFAULT_MAP_ACCESSIBLE_TITLE = (
 
 
 # =====================================================================
-# WCAG 2.2 COLOR CONTRAST & PALETTE HELPERS (SC 1.4.11, SC 1.4.1)
+# WCAG 2.2 COLOR CONTRAST, THEME DETECTION & PALETTE HELPERS
+# (SC 1.4.3, SC 1.4.11, SC 1.4.1, SC 4.1.3)
 # =====================================================================
+def _normalize_theme(theme: Any, default: str = "light") -> str:
+    """Normalize a theme string to 'light' or 'dark'."""
+    if theme is not None:
+        cleaned = str(theme).strip().lower()
+        if cleaned in {"dark", "light"}:
+            return cleaned
+    return "dark" if str(default).strip().lower() == "dark" else "light"
+
+
+def detect_streamlit_theme(default: str = "light") -> str:
+    """Safely detect the active Streamlit theme ('light' or 'dark') with fallback."""
+    fallback = _normalize_theme(default, default="light")
+    detected: str | None = None
+    try:
+        context = getattr(st, "context", None)
+        theme_obj = getattr(context, "theme", None) if context is not None else None
+        if theme_obj is not None:
+            raw_type = getattr(theme_obj, "type", None)
+            if raw_type is None and isinstance(theme_obj, Mapping):
+                raw_type = theme_obj.get("type") or theme_obj.get("base")
+            if raw_type is not None:
+                cleaned = str(raw_type).strip().lower()
+                if cleaned == "dark":
+                    return "dark"
+                if cleaned == "light":
+                    detected = "light"
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+        detected = None
+
+    try:
+        get_option = getattr(st, "get_option", None)
+        if callable(get_option):
+            base_opt = get_option("theme.base")
+            if base_opt is not None:
+                cleaned_opt = str(base_opt).strip().lower()
+                if cleaned_opt == "dark":
+                    return "dark"
+                if cleaned_opt == "light" and detected is None:
+                    detected = "light"
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+        pass
+
+    return detected if detected is not None else fallback
+
+
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
     cleaned = hex_color.strip().lstrip("#")
     if len(cleaned) == 3:
@@ -74,9 +169,160 @@ def contrast_ratio(color_a: str, color_b: str) -> float:
 
 def get_audit_bar_palette(theme: str = "light") -> list[str]:
     """Return a WCAG 2.2 AA (>= 3.0:1) colorblind-safe two-series palette."""
-    if str(theme).strip().lower() == "dark":
+    if _normalize_theme(theme) == "dark":
         return list(AUDIT_BAR_PALETTE_DARK)
     return list(AUDIT_BAR_PALETTE_LIGHT)
+
+
+def get_slate_summary_tokens(theme: str = "light") -> dict[str, str]:
+    """Return WCAG 2.2 AA (>= 4.5:1) color tokens for the Weekly Slate summary bar."""
+    return dict(SLATE_SUMMARY_TOKENS[_normalize_theme(theme)])
+
+
+def get_slate_edge_cell_tokens(theme: str = "light") -> dict[str, str]:
+    """Return WCAG 2.2 AA (>= 4.5:1) color tokens for Weekly Slate Spread Edge cells."""
+    return dict(SLATE_EDGE_CELL_TOKENS[_normalize_theme(theme)])
+
+
+def get_map_legend_tokens(theme: str = "light") -> dict[str, str]:
+    """Return WCAG 2.2 AA color tokens for the interactive NFL map legend."""
+    return dict(MAP_LEGEND_TOKENS[_normalize_theme(theme)])
+
+
+def build_slate_summary_html(
+    total_games: int,
+    published_lines: int,
+    actionable_edges: int,
+    theme: str = "light",
+) -> str:
+    """Build theme-adaptive Weekly Slate summary HTML inside an ARIA status live region.
+
+    Uses Streamlit CSS custom properties (`var(--text-color)`) paired with explicit
+    light/dark tokens and `@media (prefers-color-scheme: dark)` fallbacks, wrapped in
+    `role="status" aria-live="polite" aria-atomic="true"` (WCAG 2.2 SC 1.4.3, SC 4.1.3).
+    """
+    normalized = _normalize_theme(theme)
+    light_tokens = SLATE_SUMMARY_TOKENS["light"]
+    dark_tokens = SLATE_SUMMARY_TOKENS["dark"]
+    active_tokens = SLATE_SUMMARY_TOKENS[normalized]
+
+    total_str = html.escape(str(total_games))
+    published_str = html.escape(str(published_lines))
+    actionable_str = html.escape(str(actionable_edges))
+
+    return (
+        "<style>"
+        f".a11y-slate-summary{{font-size:0.85rem;margin:0.15rem 0 0.65rem 0;"
+        f"font-variant-numeric:tabular-nums;color:var(--text-color,{active_tokens['muted']});}}"
+        f".a11y-slate-summary.a11y-theme-light{{color:{light_tokens['muted']};}}"
+        f".a11y-slate-summary.a11y-theme-light strong{{color:var(--text-color,{light_tokens['text']});}}"
+        f".a11y-slate-summary.a11y-theme-light .a11y-slate-divider{{color:{light_tokens['divider']};}}"
+        f".a11y-slate-summary.a11y-theme-dark{{color:{dark_tokens['muted']};}}"
+        f".a11y-slate-summary.a11y-theme-dark strong{{color:var(--text-color,{dark_tokens['text']});}}"
+        f".a11y-slate-summary.a11y-theme-dark .a11y-slate-divider{{color:{dark_tokens['divider']};}}"
+        "@media (prefers-color-scheme: dark){"
+        f".a11y-slate-summary:not(.a11y-theme-light){{color:{dark_tokens['muted']};}}"
+        f".a11y-slate-summary:not(.a11y-theme-light) strong{{color:var(--text-color,{dark_tokens['text']});}}"
+        f".a11y-slate-summary:not(.a11y-theme-light) .a11y-slate-divider{{color:{dark_tokens['divider']};}}"
+        "}"
+        "</style>"
+        f'<div class="a11y-slate-summary a11y-theme-{normalized}" '
+        f'role="status" aria-live="polite" aria-atomic="true">'
+        f"<strong>{total_str}</strong> Games on Slate"
+        f'&nbsp;&nbsp;<span class="a11y-slate-divider" aria-hidden="true">|</span>&nbsp;&nbsp;'
+        f"<strong>{published_str}</strong> Published Lines"
+        f'&nbsp;&nbsp;<span class="a11y-slate-divider" aria-hidden="true">|</span>&nbsp;&nbsp;'
+        f"<strong>{actionable_str}</strong> Actionable Edges (&gt;= 2.0 pts)"
+        "</div>"
+    )
+
+
+def style_slate_edge_cell(val: Any, theme: str = "light") -> str:
+    """Return WCAG 2.2 AA CSS styling for a Weekly Slate 'Spread Edge (pts)' cell."""
+    tokens = SLATE_EDGE_CELL_TOKENS[_normalize_theme(theme)]
+    actionable_style = (
+        f"background-color: {tokens['actionable_bg']}; "
+        f"color: {tokens['actionable_fg']}; font-weight: 600;"
+    )
+    na_style = f"color: {tokens['na_fg']};"
+
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if cleaned.endswith(" pts"):
+            try:
+                if float(cleaned.replace(" pts", "")) >= 2.0:
+                    return actionable_style
+                return ""
+            except ValueError:
+                return ""
+        if cleaned == "" or cleaned.upper() == "N/A":
+            return na_style
+        return ""
+    if val is None or pd.isna(val):
+        return na_style
+    try:
+        if float(val) >= 2.0:
+            return actionable_style
+    except (TypeError, ValueError):
+        return ""
+    return ""
+
+
+def build_map_legend_html(
+    selected_week: int | str,
+    has_matchup: bool = False,
+    travel_distance_miles: float = 0.0,
+    theme: str = "light",
+) -> str:
+    """Build theme-adaptive HTML for the interactive NFL map legend (SC 1.4.3, SC 1.4.11)."""
+    normalized = _normalize_theme(theme)
+    light_tokens = MAP_LEGEND_TOKENS["light"]
+    dark_tokens = MAP_LEGEND_TOKENS["dark"]
+    active_tokens = MAP_LEGEND_TOKENS[normalized]
+
+    legend_parts = [
+        '<span class="a11y-map-legend-item">'
+        '<span class="a11y-legend-dot a11y-legend-selected" aria-hidden="true"></span>'
+        "Selected Franchise</span>",
+        '<span class="a11y-map-legend-item">'
+        '<span class="a11y-legend-dot a11y-legend-opponent" aria-hidden="true"></span>'
+        "Opponent / Venue</span>",
+    ]
+    if has_matchup and travel_distance_miles > 0:
+        week_str = html.escape(str(selected_week))
+        miles_str = html.escape(f"{travel_distance_miles:,.0f}")
+        legend_parts.append(
+            '<span class="a11y-map-legend-item">'
+            '<span class="a11y-legend-arc" aria-hidden="true"></span>'
+            f"Week {week_str} Travel Arc ({miles_str} mi)</span>"
+        )
+
+    return (
+        "<style>"
+        f".a11y-map-legend{{display:flex;flex-wrap:wrap;justify-content:flex-end;"
+        f"align-items:center;gap:14px;padding-top:10px;font-size:13px;"
+        f"color:var(--text-color,{active_tokens['text']});}}"
+        ".a11y-map-legend-item{display:inline-flex;align-items:center;gap:6px;}"
+        ".a11y-legend-dot{width:10px;height:10px;border-radius:50%;display:inline-block;}"
+        ".a11y-legend-arc{width:18px;display:inline-block;}"
+        f".a11y-map-legend.a11y-theme-light{{color:var(--text-color,{light_tokens['text']});}}"
+        f".a11y-map-legend.a11y-theme-light .a11y-legend-selected{{background:{light_tokens['selected_marker']};}}"
+        f".a11y-map-legend.a11y-theme-light .a11y-legend-opponent{{background:{light_tokens['opponent_marker']};}}"
+        f".a11y-map-legend.a11y-theme-light .a11y-legend-arc{{border-top:2px dashed {light_tokens['travel_arc']};}}"
+        f".a11y-map-legend.a11y-theme-dark{{color:var(--text-color,{dark_tokens['text']});}}"
+        f".a11y-map-legend.a11y-theme-dark .a11y-legend-selected{{background:{dark_tokens['selected_marker']};}}"
+        f".a11y-map-legend.a11y-theme-dark .a11y-legend-opponent{{background:{dark_tokens['opponent_marker']};}}"
+        f".a11y-map-legend.a11y-theme-dark .a11y-legend-arc{{border-top:2px dashed {dark_tokens['travel_arc']};}}"
+        "@media (prefers-color-scheme: dark){"
+        f".a11y-map-legend:not(.a11y-theme-light){{color:var(--text-color,{dark_tokens['text']});}}"
+        f".a11y-map-legend:not(.a11y-theme-light) .a11y-legend-selected{{background:{dark_tokens['selected_marker']};}}"
+        f".a11y-map-legend:not(.a11y-theme-light) .a11y-legend-opponent{{background:{dark_tokens['opponent_marker']};}}"
+        f".a11y-map-legend:not(.a11y-theme-light) .a11y-legend-arc{{border-top:2px dashed {dark_tokens['travel_arc']};}}"
+        "}"
+        "</style>"
+        f'<div class="a11y-map-legend a11y-theme-{normalized}" role="group" aria-label="Map legend">'
+        f"{''.join(legend_parts)}</div>"
+    )
 
 
 def build_audit_chart_caption(
