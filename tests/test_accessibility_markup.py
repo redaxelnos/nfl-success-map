@@ -48,24 +48,30 @@ def _extract_string_literals(node: ast.AST) -> str:
 def _load_build_nfl_map():
     """Compile only build_nfl_map from app.py without executing top-level Streamlit calls."""
     _, tree = _parse_app_ast()
-    func_node = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "build_nfl_map"
-    )
-    func_node = ast.FunctionDef(
-        name=func_node.name,
-        args=func_node.args,
-        body=func_node.body,
-        decorator_list=[],
-        returns=func_node.returns,
-        type_comment=func_node.type_comment,
-    )
-    module = ast.Module(body=[func_node], type_ignores=[])
+    func_nodes = []
+    for target_name in ("resolve_map_tiles", "build_nfl_map"):
+        node = next(
+            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == target_name
+        )
+        func_nodes.append(
+            ast.FunctionDef(
+                name=node.name,
+                args=node.args,
+                body=node.body,
+                decorator_list=[],
+                returns=node.returns,
+                type_comment=node.type_comment,
+            )
+        )
+    module = ast.Module(body=func_nodes, type_ignores=[])
     ast.fix_missing_locations(module)
+    import urllib.parse
+
     namespace = {
         "folium": folium,
         "html_escape": html_escape,
+        "urllib": urllib,
+        "_get_configured_tile_proxy_url": lambda: "",
         "create_accessible_team_marker": create_accessible_team_marker,
         "add_map_a11y_attributes": add_map_a11y_attributes,
         "DEFAULT_MAP_ACCESSIBLE_TITLE": DEFAULT_MAP_ACCESSIBLE_TITLE,
@@ -132,7 +138,7 @@ def test_sidebar_progress_bars_have_descriptive_text_labels():
             if name in {"st.progress", "st.sidebar.progress"}:
                 progress_calls.append(node)
 
-    assert len(progress_calls) == 2, f"Expected 2 progress calls, found {len(progress_calls)}"
+    assert len(progress_calls) == 5, f"Expected 5 progress calls, found {len(progress_calls)}"
     for call in progress_calls:
         text_kw = next((kw for kw in call.keywords if kw.arg == "text"), None)
         assert text_kw is not None, f"Progress call at line {call.lineno} is missing text= label"

@@ -8,17 +8,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
-
-from nfl_utils import (  # noqa: E402
+from nfl_utils import (
     LOCKED_ABBR_ALIASES,
     NFL_ABBR_MAP,
     clean_abbr,
     is_directional_win,
     to_espn_abbr,
 )
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
 
 
 def _import_update_model():
