@@ -22,6 +22,249 @@ NFL_ABBR_MAP = {"LA": "LAR", "OAK": "LV", "SD": "LAC", "WSH": "WAS", "STL": "LAR
 
 SKILL_POSITIONS = {"QB", "RB", "WR", "TE", "K"}
 
+SCORING_FORMATS = ("Standard", "Half-PPR", "Full-PPR")
+DEFAULT_SCORING_FORMAT = "Full-PPR"
+
+# Position-aware multipliers to scale Full-PPR fallback baselines to Half-PPR / Standard
+# when live nflverse weekly stats are unavailable.
+_FALLBACK_SCORING_FACTORS = {
+    "Full-PPR": {"QB": 1.0, "RB": 1.0, "WR": 1.0, "TE": 1.0, "K": 1.0, "DEF": 1.0},
+    "Half-PPR": {"QB": 1.0, "RB": 0.91, "WR": 0.86, "TE": 0.85, "K": 1.0, "DEF": 1.0},
+    "Standard": {"QB": 1.0, "RB": 0.82, "WR": 0.72, "TE": 0.70, "K": 1.0, "DEF": 1.0},
+}
+
+_SLOT_ELIGIBILITY_BY_POS = {
+    "QB": ["QB", "S-FLEX"],
+    "RB": ["RB", "W/R/T", "W/R", "FLEX"],
+    "WR": ["WR", "W/R/T", "W/R", "FLEX"],
+    "TE": ["TE", "W/R/T", "FLEX"],
+    "K": ["K"],
+    "DEF": ["DEF"],
+}
+
+
+def normalize_scoring_format(scoring_format=DEFAULT_SCORING_FORMAT):
+    """Normalizes scoring format input to one of Standard, Half-PPR, or Full-PPR."""
+    raw = str(scoring_format or DEFAULT_SCORING_FORMAT).strip().lower()
+    if raw in {"standard", "std", "non-ppr", "non_ppr"}:
+        return "Standard"
+    if raw in {"half-ppr", "half_ppr", "half ppr", "0.5 ppr", "0.5ppr"}:
+        return "Half-PPR"
+    return "Full-PPR"
+
+
+def normalize_team_abbr(team_abbr):
+    """Normalizes an NFL team abbreviation through NFL_ABBR_MAP."""
+    raw = str(team_abbr or "").strip().upper()
+    if not raw:
+        return ""
+    return NFL_ABBR_MAP.get(raw, raw)
+
+
+def adjust_fallback_ppg(ppg, pos, scoring_format=DEFAULT_SCORING_FORMAT):
+    """Scales a Full-PPR fallback PPG baseline to the requested scoring format by position."""
+    fmt = normalize_scoring_format(scoring_format)
+    pos_key = str(pos or "").strip().upper()
+    factor = _FALLBACK_SCORING_FACTORS.get(fmt, {}).get(pos_key, 1.0)
+    return round(max(0.0, float(ppg) * factor), 1)
+
+
+def compute_scoring_points_series(df, scoring_format=DEFAULT_SCORING_FORMAT):
+    """Computes a per-row fantasy points Series for Standard, Half-PPR, or Full-PPR."""
+    fmt = normalize_scoring_format(scoring_format)
+    has_std = "fantasy_points" in df.columns
+    has_ppr = "fantasy_points_ppr" in df.columns
+    has_rec = "receptions" in df.columns
+
+    std_s = pd.to_numeric(df["fantasy_points"], errors="coerce") if has_std else None
+    ppr_s = pd.to_numeric(df["fantasy_points_ppr"], errors="coerce") if has_ppr else None
+    rec_s = pd.to_numeric(df["receptions"], errors="coerce").fillna(0.0) if has_rec else None
+
+    if fmt == "Full-PPR":
+        if ppr_s is not None:
+            return ppr_s
+        if std_s is not None and rec_s is not None:
+            return std_s + rec_s
+        return std_s
+
+    if fmt == "Half-PPR":
+        if std_s is not None and ppr_s is not None:
+            return (std_s + ppr_s) * 0.5
+        if std_s is not None and rec_s is not None:
+            return std_s + (0.5 * rec_s)
+        if ppr_s is not None and rec_s is not None:
+            return ppr_s - (0.5 * rec_s)
+        return ppr_s if ppr_s is not None else std_s
+
+    # Standard scoring
+    if std_s is not None:
+        return std_s
+    if ppr_s is not None and rec_s is not None:
+        return ppr_s - rec_s
+    return ppr_s
+
+
+def get_eligible_slots_for_pos(pos):
+    """Returns active starting slots eligible for a player's NFL position."""
+    return list(_SLOT_ELIGIBILITY_BY_POS.get(str(pos or "").strip().upper(), []))
+
+
+def get_opponent_matchup_info(team_abbr, week, sched_df, team_data_dict, fallback_sched_df=None):
+    """Resolves opponent label, defensive rank, and explicit bye-week flag for a team and week.
+
+    Checks ``sched_df`` first and falls back to ``fallback_sched_df`` (e.g. ``weekly_predictions.csv``)
+    when ``sched_df`` is empty or lacks the selected week. Marks ``is_bye=True`` only when the
+    selected week exists in the schedule DataFrame and the normalized team has no scheduled game.
+    """
+    neutral = {"opponent": "TBD", "opp_abbr": None, "def_rank": 16.0, "is_bye": False}
+    norm_team = normalize_team_abbr(team_abbr)
+    if not norm_team or norm_team == "UNK":
+        return {"opponent": "—", "opp_abbr": None, "def_rank": 16.0, "is_bye": False}
+
+    try:
+        target_week = int(week)
+    except (TypeError, ValueError):
+        return neutral
+
+    team_lookup = team_data_dict or {}
+
+    def _extract_week_games(candidate_df):
+        if candidate_df is None or not isinstance(candidate_df, pd.DataFrame) or candidate_df.empty:
+            return pd.DataFrame()
+        required = {"week", "home_team", "away_team"}
+        if not required.issubset(candidate_df.columns):
+            return pd.DataFrame()
+        week_nums = pd.to_numeric(candidate_df["week"], errors="coerce")
+        wk_df = candidate_df[week_nums == target_week].copy()
+        if wk_df.empty:
+            return pd.DataFrame()
+        wk_df["home_team"] = (
+            wk_df["home_team"].astype(str).str.strip().str.upper().replace(NFL_ABBR_MAP)
+        )
+        wk_df["away_team"] = (
+            wk_df["away_team"].astype(str).str.strip().str.upper().replace(NFL_ABBR_MAP)
+        )
+        return wk_df
+
+    week_games = _extract_week_games(sched_df)
+    if week_games.empty:
+        week_games = _extract_week_games(fallback_sched_df)
+
+    # Neither schedule source contains the selected week -> neutral difficulty, not a bye
+    if week_games.empty:
+        return neutral
+
+    game = week_games[
+        (week_games["home_team"] == norm_team) | (week_games["away_team"] == norm_team)
+    ]
+    if game.empty:
+        return {"opponent": "BYE", "opp_abbr": None, "def_rank": 16.0, "is_bye": True}
+
+    row = game.iloc[0]
+    if row["home_team"] == norm_team:
+        opp = row["away_team"]
+        opp_label = f"vs {opp}"
+    else:
+        opp = row["home_team"]
+        opp_label = f"@ {opp}"
+
+    def_rank = float(team_lookup.get(opp, {}).get("Def", 16))
+    return {"opponent": opp_label, "opp_abbr": opp, "def_rank": def_rank, "is_bye": False}
+
+
+def evaluate_bye_week_starters(
+    starters_df,
+    bench_df,
+    waiver_pool=None,
+    locked_teams=None,
+    week=None,
+    sched_df=None,
+    team_data_dict=None,
+    fallback_sched_df=None,
+):
+    """Evaluates active starters on bye and selects the best active bench or waiver replacement."""
+    if starters_df is None or starters_df.empty or "Is_Bye" not in starters_df.columns:
+        return []
+
+    locked = {normalize_team_abbr(t) for t in (locked_teams or set())}
+    waivers = waiver_pool or {}
+    bye_starters = starters_df[starters_df["Is_Bye"].astype(bool)]
+    if bye_starters.empty:
+        return []
+
+    active_bench = pd.DataFrame()
+    if bench_df is not None and not bench_df.empty:
+        bench_is_bye = (
+            bench_df["Is_Bye"].astype(bool)
+            if "Is_Bye" in bench_df.columns
+            else pd.Series(False, index=bench_df.index)
+        )
+        bench_proj = (
+            pd.to_numeric(bench_df["Matchup_Proj"], errors="coerce").fillna(0.0)
+            if "Matchup_Proj" in bench_df.columns
+            else pd.Series(0.0, index=bench_df.index)
+        )
+        bench_teams = bench_df["NFL_Team"].apply(normalize_team_abbr)
+        active_bench = bench_df[
+            (~bench_is_bye) & (bench_proj > 0.0) & (~bench_teams.isin(locked))
+        ].copy()
+
+    alerts = []
+    for _, starter in bye_starters.iterrows():
+        slot = str(starter.get("Fantasy_Slot", "")).strip().upper()
+        pos = str(starter.get("Real_Pos", "")).strip().upper()
+
+        replacement = None
+        if not active_bench.empty:
+            eligible_mask = active_bench["Real_Pos"].apply(
+                lambda p, target_slot=slot, target_pos=pos: (
+                    target_slot in get_eligible_slots_for_pos(p) or str(p).upper() == target_pos
+                )
+            )
+            candidates = active_bench[eligible_mask]
+            if not candidates.empty:
+                best = candidates.sort_values("Matchup_Proj", ascending=False).iloc[0]
+                replacement = {
+                    "Player": best["Player"],
+                    "NFL_Team": best["NFL_Team"],
+                    "Real_Pos": best["Real_Pos"],
+                    "Matchup_Proj": float(best["Matchup_Proj"]),
+                    "Opponent": best.get("Opponent", ""),
+                }
+
+        waiver_targets = []
+        if replacement is None:
+            for wp in waivers.get(pos, []):
+                wp_team = normalize_team_abbr(wp.get("NFL_Team", ""))
+                if week is not None and (sched_df is not None or fallback_sched_df is not None):
+                    wp_info = get_opponent_matchup_info(
+                        wp_team,
+                        week,
+                        sched_df,
+                        team_data_dict,
+                        fallback_sched_df=fallback_sched_df,
+                    )
+                    if wp_info["is_bye"]:
+                        continue
+                waiver_targets.append(f"**{wp['Player']}** ({wp_team or wp.get('NFL_Team', '')})")
+                if len(waiver_targets) >= 2:
+                    break
+            if not waiver_targets:
+                waiver_targets = ["Top Projected Waiver Option"]
+
+        alerts.append(
+            {
+                "Starter_Player": starter["Player"],
+                "NFL_Team": starter["NFL_Team"],
+                "Real_Pos": pos,
+                "Fantasy_Slot": slot,
+                "Replacement": replacement,
+                "Waiver_Targets": waiver_targets,
+            }
+        )
+    return alerts
+
+
 # Curated fallback catalog used only if nflverse CSV cannot be reached.
 _FALLBACK_PLAYERS = [
     {"Player": "Joe Burrow", "NFL_Team": "CIN", "Real_Pos": "QB", "PPG": 21.4},
@@ -91,9 +334,16 @@ def normalize_roster_df(records, league_name=MANUAL_LEAGUE_NAME, fantasy_team=MA
     return pd.DataFrame(normalized, columns=ROSTER_COLUMNS)
 
 
-def get_fallback_player_catalog(df_teams=None):
+def get_fallback_player_catalog(df_teams=None, scoring_format=DEFAULT_SCORING_FORMAT):
     """Returns a built-in NFL player + team DEF catalog when nflverse is unreachable."""
-    catalog = [dict(p) for p in _FALLBACK_PLAYERS]
+    fmt = normalize_scoring_format(scoring_format)
+    catalog = [
+        {
+            **p,
+            "PPG": adjust_fallback_ppg(p["PPG"], p["Real_Pos"], fmt),
+        }
+        for p in _FALLBACK_PLAYERS
+    ]
     if df_teams is not None and not df_teams.empty:
         existing_defs = {p["Player"] for p in catalog if p["Real_Pos"] == "DEF"}
         for _, row in df_teams.iterrows():
@@ -102,7 +352,7 @@ def get_fallback_player_catalog(df_teams=None):
                 catalog.append(
                     {
                         "Player": def_name,
-                        "NFL_Team": str(row["abbr"]).upper(),
+                        "NFL_Team": normalize_team_abbr(row["abbr"]),
                         "Real_Pos": "DEF",
                         "PPG": 7.0,
                     }
@@ -110,10 +360,13 @@ def get_fallback_player_catalog(df_teams=None):
     return catalog
 
 
-def build_player_catalog_from_weekly(weekly_df, clean_name_fn, df_teams=None):
+def build_player_catalog_from_weekly(
+    weekly_df, clean_name_fn, df_teams=None, scoring_format=DEFAULT_SCORING_FORMAT
+):
     """Builds a searchable player catalog (Player, NFL_Team, Real_Pos, PPG) from nflverse weekly stats."""
+    fmt = normalize_scoring_format(scoring_format)
     if weekly_df is None or weekly_df.empty:
-        return get_fallback_player_catalog(df_teams)
+        return get_fallback_player_catalog(df_teams, scoring_format=fmt)
 
     df = weekly_df.copy()
     if "season_type" in df.columns:
@@ -122,14 +375,19 @@ def build_player_catalog_from_weekly(weekly_df, clean_name_fn, df_teams=None):
             df = reg_df
 
     name_col = "player_display_name" if "player_display_name" in df.columns else "player_name"
-    pts_col = "fantasy_points_ppr" if "fantasy_points_ppr" in df.columns else "fantasy_points"
+    pts_series = compute_scoring_points_series(df, scoring_format=fmt)
     team_col = (
         "recent_team" if "recent_team" in df.columns else ("team" if "team" in df.columns else None)
     )
     pos_col = "position" if "position" in df.columns else None
 
-    if name_col not in df.columns or pts_col not in df.columns:
-        return get_fallback_player_catalog(df_teams)
+    if name_col not in df.columns or pts_series is None:
+        return get_fallback_player_catalog(df_teams, scoring_format=fmt)
+
+    df["_scored_pts"] = pts_series
+    df = df.dropna(subset=["_scored_pts"])
+    if df.empty:
+        return get_fallback_player_catalog(df_teams, scoring_format=fmt)
 
     df["clean_name"] = df[name_col].apply(clean_name_fn)
     if pos_col:
@@ -137,26 +395,26 @@ def build_player_catalog_from_weekly(weekly_df, clean_name_fn, df_teams=None):
         df = df[df[pos_col].isin(SKILL_POSITIONS)]
 
     if df.empty:
-        return get_fallback_player_catalog(df_teams)
+        return get_fallback_player_catalog(df_teams, scoring_format=fmt)
 
     if "week" in df.columns:
         df = df.sort_values("week")
 
-    agg_spec = {pts_col: "mean"}
+    agg_spec = {"_scored_pts": "mean"}
     if team_col:
         agg_spec[team_col] = "last"
     if pos_col:
         agg_spec[pos_col] = "last"
 
     grouped = df.groupby("clean_name", as_index=False).agg(agg_spec)
-    grouped = grouped.sort_values(pts_col, ascending=False)
+    grouped = grouped.sort_values("_scored_pts", ascending=False)
 
     catalog = []
     for _, row in grouped.iterrows():
         raw_team = str(row[team_col]).upper() if team_col and pd.notna(row[team_col]) else "UNK"
         nfl_team = NFL_ABBR_MAP.get(raw_team, raw_team)
         pos = str(row[pos_col]).upper() if pos_col and pd.notna(row[pos_col]) else "WR"
-        ppg = round(float(row[pts_col]), 1) if pd.notna(row[pts_col]) else 0.0
+        ppg = round(float(row["_scored_pts"]), 1) if pd.notna(row["_scored_pts"]) else 0.0
         catalog.append(
             {
                 "Player": row["clean_name"],
@@ -173,7 +431,7 @@ def build_player_catalog_from_weekly(weekly_df, clean_name_fn, df_teams=None):
             catalog.append(
                 {
                     "Player": f"{row['team']} DEF",
-                    "NFL_Team": str(row["abbr"]).upper(),
+                    "NFL_Team": normalize_team_abbr(row["abbr"]),
                     "Real_Pos": "DEF",
                     "PPG": est_ppg,
                 }
@@ -189,32 +447,50 @@ def _lookup_player(catalog_by_name, name, fallback_team, fallback_pos):
     return name, fallback_team, fallback_pos
 
 
-def get_demo_roster_entries(ppg_dict=None, player_catalog=None):
+def get_demo_roster_entries(
+    ppg_dict=None, player_catalog=None, scoring_format=DEFAULT_SCORING_FORMAT
+):
     """Returns curated Demo Roster entries calibrated to guarantee an actionable Start/Sit & IR audit."""
-    ppg_lookup = ppg_dict or {}
-    catalog_by_name = {p["Player"]: p for p in (player_catalog or [])}
+    fmt = normalize_scoring_format(scoring_format)
+    effective_catalog = (
+        player_catalog
+        if player_catalog is not None
+        else get_fallback_player_catalog(scoring_format=fmt)
+    )
+    catalog_by_name = {p["Player"]: p for p in effective_catalog}
+    ppg_lookup = ppg_dict or {p["Player"]: p["PPG"] for p in effective_catalog}
 
     # Select a WR starter vs WR bench pair where the bench WR outscores the starter by > 2.0 PPG
-    # so the Start/Sit directive triggers reliably across any NFL season.
+    # so the Start/Sit directive triggers reliably across any NFL season and scoring format.
     starter_wr2_name = "DeVonta Smith"
     bench_wr_name = "Tee Higgins"
 
     s_ppg = ppg_lookup.get(starter_wr2_name)
     b_ppg = ppg_lookup.get(bench_wr_name)
+    if s_ppg is None and starter_wr2_name in catalog_by_name:
+        s_ppg = catalog_by_name[starter_wr2_name]["PPG"]
+    if b_ppg is None and bench_wr_name in catalog_by_name:
+        b_ppg = catalog_by_name[bench_wr_name]["PPG"]
+
     if s_ppg is not None and b_ppg is not None and b_ppg <= s_ppg + 2.0:
-        # Swap or pick a higher-PPG bench WR from nflverse baselines
+        # Swap or pick a higher-PPG bench WR from format-calibrated baselines
         if s_ppg > b_ppg + 2.0:
             starter_wr2_name, bench_wr_name = bench_wr_name, starter_wr2_name
-        elif player_catalog:
-            wrs = [
-                p
-                for p in player_catalog
-                if p["Real_Pos"] == "WR" and p["Player"] not in {"CeeDee Lamb", starter_wr2_name}
-            ]
+        elif effective_catalog:
+            wrs = sorted(
+                [
+                    p
+                    for p in effective_catalog
+                    if p["Real_Pos"] == "WR"
+                    and p["Player"] not in {"CeeDee Lamb", starter_wr2_name}
+                ],
+                key=lambda item: item["PPG"],
+                reverse=True,
+            )
             if len(wrs) >= 2:
                 bench_wr_name = wrs[0]["Player"]
                 # Pick a mid-tier WR2 starter at least 3.0 PPG below bench_wr
-                lower_wrs = [p for p in wrs if p["PPG"] <= wrs[0]["PPG"] - 3.0 and p["PPG"] >= 8.0]
+                lower_wrs = [p for p in wrs if p["PPG"] <= wrs[0]["PPG"] - 3.0 and p["PPG"] >= 6.0]
                 if lower_wrs:
                     starter_wr2_name = lower_wrs[0]["Player"]
 
@@ -264,16 +540,26 @@ def _build_waivers_from_catalog(player_catalog, rostered_names):
     return waivers
 
 
-def build_demo_roster(ppg_dict=None, player_catalog=None):
+def build_demo_roster(ppg_dict=None, player_catalog=None, scoring_format=DEFAULT_SCORING_FORMAT):
     """Builds the normalized Demo Roster DataFrame and metadata dict."""
-    entries = get_demo_roster_entries(ppg_dict=ppg_dict, player_catalog=player_catalog)
+    fmt = normalize_scoring_format(scoring_format)
+    effective_catalog = (
+        player_catalog
+        if player_catalog is not None
+        else get_fallback_player_catalog(scoring_format=fmt)
+    )
+    entries = get_demo_roster_entries(
+        ppg_dict=ppg_dict,
+        player_catalog=effective_catalog,
+        scoring_format=fmt,
+    )
     df = normalize_roster_df(entries, league_name=DEMO_LEAGUE_NAME, fantasy_team=DEMO_TEAM_NAME)
     rostered = set(df["Player"].tolist())
     meta = {
         DEMO_LEAGUE_NAME: {
             "league_key": "demo.l.0",
             "settings": dict(DEFAULT_LEAGUE_SETTINGS),
-            "waivers": _build_waivers_from_catalog(player_catalog, rostered),
+            "waivers": _build_waivers_from_catalog(effective_catalog, rostered),
         }
     }
     return df, meta
