@@ -245,6 +245,8 @@ def test_app_max_completed_week_detects_staleness_with_prepopulated_week18():
 
 
 def test_workflow_and_requirements_guardrails():
+    import yaml
+
     wf_path = REPO_ROOT / ".github" / "workflows" / "update.yml"
     workflow = wf_path.read_text(encoding="utf-8")
     assert "nfl_data_py" not in workflow
@@ -253,6 +255,10 @@ def test_workflow_and_requirements_guardrails():
     assert "data_manifest.json" in workflow
     assert "peter-evans/create-pull-request@v7" in workflow
     assert "git push" not in workflow
+
+    parsed_wf = yaml.safe_load(workflow)
+    on_block = parsed_wf.get(True, parsed_wf.get("on", {}))
+    assert on_block["push"]["branches"] == ["main"]
 
     reqs = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert "nfl_data_py" not in reqs
