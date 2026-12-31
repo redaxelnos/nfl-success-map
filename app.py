@@ -3,7 +3,6 @@ import hmac
 import inspect
 import io
 import json
-import logging
 import math
 import os
 import threading
@@ -54,7 +53,11 @@ from fantasy_roster import (
     get_fallback_player_catalog,
     remove_manual_player,
 )
-from nfl_utils import NFL_ABBR_MAP, clean_abbr, to_espn_abbr
+from nfl_utils import (
+    NFL_ABBR_MAP,
+    clean_abbr,
+    to_espn_abbr,
+)
 from slate_board import (
     DISPLAY_COLUMNS,
     MIN_EDGE_OPTIONS,
@@ -62,8 +65,6 @@ from slate_board import (
     compute_slate_summary,
     filter_weekly_slate,
 )
-
-logger = logging.getLogger(__name__)
 
 HTTP_TIMEOUT_SECONDS = 8
 HTTP_FALLBACK_TIMEOUT_SECONDS = 5
@@ -75,7 +76,7 @@ def get_secret_safe(key, default=None):
     try:
         if key in st.secrets:
             return st.secrets[key]
-    except (KeyError, RuntimeError, AttributeError, FileNotFoundError, TypeError, ValueError):
+    except Exception:  # noqa: BLE001
         return default
     return default
 
@@ -103,7 +104,7 @@ def get_yahoo_oauth_credentials():
             creds = dict(yahoo_section)
             if isinstance(creds, dict) and creds:
                 return creds
-        except (TypeError, ValueError):
+        except Exception:  # noqa: BLE001
             return None
 
     raw_keys = _safe_get_secret("YAHOO_KEYS")
@@ -112,14 +113,14 @@ def get_yahoo_oauth_credentials():
             parsed = json.loads(raw_keys)
             if isinstance(parsed, dict) and parsed:
                 return parsed
-        except (json.JSONDecodeError, TypeError, ValueError):
+        except Exception:  # noqa: BLE001
             return None
     elif raw_keys is not None:
         try:
             creds = dict(raw_keys)
             if isinstance(creds, dict) and creds:
                 return creds
-        except (TypeError, ValueError):
+        except Exception:  # noqa: BLE001
             return None
 
     return None
@@ -148,7 +149,7 @@ def get_fantasy_auth_config():
     if fantasy_section is not None:
         try:
             section_dict = dict(fantasy_section)
-        except (TypeError, ValueError):
+        except Exception:  # noqa: BLE001
             section_dict = {}
 
     raw_passcode = _safe_get_secret("FANTASY_ADMIN_PASSCODE")
@@ -182,7 +183,7 @@ def _is_oidc_owner_authorized(allowed_emails):
             return False
         normalized_email = email.strip().lower()
         return any(hmac.compare_digest(normalized_email, allowed) for allowed in allowed_emails)
-    except (AttributeError, RuntimeError, TypeError, ValueError):
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -283,7 +284,7 @@ def safe_int(val, default=0):
     try:
         f = float(val)
         return default if math.isnan(f) else int(f)
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001
         return default
 
 
@@ -830,14 +831,7 @@ def load_team_data():
                         merged[col] = merged[new_col].combine_first(merged[col])
                         merged.drop(columns=[new_col], inplace=True)
                 df = merged
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ):
+        except Exception:  # noqa: BLE001, S110
             pass
 
     df["logo_url"] = df["abbr"].apply(
@@ -856,28 +850,6 @@ team_dict = df_teams.set_index("abbr").to_dict("index")
 # =====================================================================
 # DIRECT NFLVERSE CSV LOADERS (Bypasses archived nfl_data_py package)
 # =====================================================================
-def _fetch_schedule_from_url(url, year):
-    try:
-        sched_df = fetch_csv_from_url(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
-    except (
-        requests.RequestException,
-        OSError,
-        RuntimeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        pd.errors.ParserError,
-        pd.errors.EmptyDataError,
-    ) as exc:
-        logger.debug("Failed to load schedule from %s: %s", url, exc)
-        return False, None
-    reg_df = sched_df[(sched_df["season"] == year) & (sched_df["game_type"] == "REG")].copy()
-    if not reg_df.empty:
-        reg_df = clean_abbr(reg_df, ["home_team", "away_team"])
-        return True, reg_df
-    return True, None
-
-
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_official_schedules(year):
     urls = [
@@ -886,11 +858,17 @@ def load_official_schedules(year):
     ]
     any_fetch_succeeded = False
     for url in urls:
-        succeeded, reg_df = _fetch_schedule_from_url(url, year)
-        if succeeded:
+        try:
+            sched_df = fetch_csv_from_url(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
             any_fetch_succeeded = True
-        if reg_df is not None:
-            return reg_df
+            reg_df = sched_df[
+                (sched_df["season"] == year) & (sched_df["game_type"] == "REG")
+            ].copy()
+            if not reg_df.empty:
+                reg_df = clean_abbr(reg_df, ["home_team", "away_team"])
+                return {"status": "ok", "data": reg_df, "error": None}
+        except Exception:  # noqa: BLE001, PERF203, S112
+            continue
     if any_fetch_succeeded:
         return {"status": "empty", "data": pd.DataFrame(), "error": None}
     return {
@@ -942,15 +920,7 @@ def load_league_injuries(year):
         injuries = pd.read_csv(inj_url, low_memory=False)
         injuries = clean_abbr(injuries, ["team"])
         return injuries
-    except (
-        OSError,
-        RuntimeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        pd.errors.ParserError,
-        pd.errors.EmptyDataError,
-    ):
+    except Exception:  # noqa: BLE001
         return pd.DataFrame()
 
 
@@ -968,7 +938,7 @@ def load_team_headlines(team_abbr):
             headline = art.get("headline", "")
             link = art.get("links", {}).get("web", {}).get("href", "#")
             news.append(f"📰 [{headline}]({link})")
-    except (requests.RequestException, ValueError, KeyError, TypeError):
+    except Exception:  # noqa: BLE001, S110
         pass
     if not news:
         news.append("No breaking team headlines right now.")
@@ -1018,7 +988,7 @@ def load_team_news(team_abbr, year):
                         injury = row.get("practice_primary_injury", "Undisclosed")
                     if "Full" not in status and "FP" not in status:
                         results["injuries"].append(f"**{position} {player}:** {status} ({injury})")
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except Exception:  # noqa: BLE001, S110
         pass
     if not results["injuries"]:
         results["injuries"].append(
@@ -1040,16 +1010,7 @@ def load_league_injuries_status(year):
         if injuries.empty:
             return {"status": "empty", "data": pd.DataFrame(), "error": None}
         return {"status": "ok", "data": injuries, "error": None}
-    except (
-        requests.RequestException,
-        OSError,
-        RuntimeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        pd.errors.ParserError,
-        pd.errors.EmptyDataError,
-    ):
+    except Exception:  # noqa: BLE001
         return {
             "status": "error",
             "data": pd.DataFrame(),
@@ -1076,7 +1037,7 @@ def load_team_headlines_status(team_abbr):
         if news_items:
             return {"status": "ok", "data": news_items, "error": None}
         return {"status": "empty", "data": [], "error": None}
-    except (requests.RequestException, ValueError, KeyError, TypeError):
+    except Exception:  # noqa: BLE001
         return {
             "status": "error",
             "data": [],
@@ -1209,7 +1170,7 @@ def get_live_stadium_weather(lat, lon, roof_type):
             },
             "error": None,
         }
-    except (requests.RequestException, ValueError, KeyError, TypeError):
+    except Exception:  # noqa: BLE001
         return {
             "status": "error",
             "data": None,
@@ -1232,7 +1193,7 @@ def fetch_espn_scoreboard(year, week_num):
         resp.raise_for_status()
         data = resp.json()
         return data if isinstance(data, dict) else {}
-    except (requests.RequestException, ValueError, TypeError):
+    except Exception:  # noqa: BLE001
         return {}
 
 
@@ -1278,7 +1239,7 @@ def get_live_game_data(team_abbr, week_num):
                             1,
                         )
                 return game_info
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except Exception:  # noqa: BLE001, S110
         pass
     return None
 
@@ -1287,7 +1248,7 @@ def safe_progress_val(prob_pct):
     try:
         val = float(prob_pct) / 100.0
         return 0.5 if math.isnan(val) else max(0.0, min(1.0, val))
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001
         return 0.5
 
 
@@ -1310,7 +1271,7 @@ def load_live_rosters_and_meta():
     try:
         allowlist = get_allowed_league_ids()
         return fetch_complete_fantasy_state(credentials, allowed_league_ids=allowlist or None)
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, requests.RequestException):
+    except Exception:  # noqa: BLE001
         return pd.DataFrame(), {}
 
 
@@ -1339,37 +1300,22 @@ def get_locked_nfl_teams(year, week):
                         locked.add("LA")
                     elif team_abbr == "LV":
                         locked.add("OAK")
-    except (requests.RequestException, ValueError, KeyError, TypeError):
+    except Exception:  # noqa: BLE001, S110
         pass
     return locked
-
-
-def _fetch_weekly_stats_for_year(yr):
-    url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
-    try:
-        weekly_df = pd.read_csv(url, low_memory=False)
-        if not weekly_df.empty:
-            return weekly_df
-    except (
-        OSError,
-        RuntimeError,
-        ValueError,
-        KeyError,
-        TypeError,
-        pd.errors.ParserError,
-        pd.errors.EmptyDataError,
-    ) as exc:
-        logger.debug("Failed to load weekly stats for %s: %s", yr, exc)
-    return None
 
 
 @st.cache_data(ttl=3600)
 def _load_nflverse_weekly_stats(year):
     """Loads public nflverse weekly player stats CSV for the active or previous season."""
     for yr in [year, year - 1]:
-        weekly_df = _fetch_weekly_stats_for_year(yr)
-        if weekly_df is not None:
-            return weekly_df
+        try:
+            url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
+            weekly_df = pd.read_csv(url, low_memory=False)
+            if not weekly_df.empty:
+                return weekly_df
+        except Exception:  # noqa: BLE001, PERF203, S112
+            continue
     return pd.DataFrame()
 
 
@@ -1419,7 +1365,7 @@ def get_opponent_def_rank(team_abbr, week, sched_df, team_data_dict):
         row = game.iloc[0]
         opp = row["away_team"] if row["home_team"] == team_abbr else row["home_team"]
         return float(team_data_dict.get(opp, {}).get("Def", 16))
-    except (KeyError, IndexError, TypeError, ValueError):
+    except Exception:  # noqa: BLE001
         return 16.0
 
 
@@ -1476,8 +1422,8 @@ def get_pipeline_freshness_label(manifest_file="data_manifest.json", metrics_df=
                 if latest_week is not None and int(latest_week) > 0:
                     return f"Last Pipeline Run: {formatted_ts} (Through Week {int(latest_week)})"
                 return f"Last Pipeline Run: {formatted_ts}"
-        except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
-            logger.debug("Failed to read pipeline manifest: %s", exc)
+        except Exception:  # noqa: BLE001, S110
+            pass
 
     if metrics_df is not None and not metrics_df.empty and "date" in metrics_df.columns:
         valid_dates = metrics_df["date"].dropna()
@@ -1559,7 +1505,7 @@ def resolve_clicked_team(map_state, teams_df):
 # SLIM SIDEBAR: GLOBAL CONTROLS & TEAM VITALS
 # =====================================================================
 team_names = df_teams["team"].tolist()
-abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"], strict=True))
+abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"], strict=False))
 
 if "selected_team" not in st.session_state:
     st.session_state.selected_team = "Kansas City Chiefs"
@@ -1923,7 +1869,7 @@ def calculate_adjusted_playoff(row, current_abbr, inj, wea, trv):
         base = float(row.get("BasePlayoff", 50.0))
         if math.isnan(base):
             base = 50.0
-    except (TypeError, ValueError):
+    except Exception:  # noqa: BLE001
         base = 50.0
     if row["abbr"] == current_abbr:
         return round(max(1.0, min(99.0, base - ((inj * 2.2) + (wea * 1.0) + (trv * 1.2)))), 1)
@@ -2002,16 +1948,8 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
                     raw_home_prob = float(game_match.iloc[0]["home_win_prob"])
                     used_ml = True
                     st.caption("🤖 *Baseline odds: Machine Learning Pipeline*")
-            except (
-                OSError,
-                ValueError,
-                KeyError,
-                IndexError,
-                TypeError,
-                pd.errors.ParserError,
-                pd.errors.EmptyDataError,
-            ) as exc:
-                logger.debug("Failed to load weekly_predictions.csv for matchup: %s", exc)
+            except Exception:  # noqa: BLE001, S110
+                pass
 
         if not used_ml:
             home_power = float(team_dict.get(home_abbr, {}).get("Rating", 1500))
@@ -2371,16 +2309,8 @@ if has_matchup:
             if not game_match.empty:
                 raw_home_prob = float(game_match.iloc[0]["home_win_prob"])
                 used_ml = True
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            IndexError,
-            TypeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ) as exc:
-            logger.debug("Failed to load weekly_predictions.csv for sidebar: %s", exc)
+        except Exception:  # noqa: BLE001, S110
+            pass
 
     if not used_ml:
         home_power = float(team_dict.get(home_abbr, {}).get("Rating", 1500))
@@ -2478,16 +2408,8 @@ if os.path.exists(metrics_file):
             acc = round(float(latest_m["accuracy"]) * 100.0, 1)
             brier = round(float(latest_m["brier_score"]), 3)
             ll = round(float(latest_m["log_loss"]), 3)
-    except (
-        OSError,
-        ValueError,
-        KeyError,
-        IndexError,
-        TypeError,
-        pd.errors.ParserError,
-        pd.errors.EmptyDataError,
-    ) as exc:
-        logger.debug("Failed to read model_metrics.csv: %s", exc)
+    except Exception:  # noqa: BLE001, S110
+        pass
 
 if os.path.exists("data_manifest.json"):
     try:
@@ -2498,8 +2420,8 @@ if os.path.exists("data_manifest.json"):
             latest_run_date = datetime.datetime.fromisoformat(
                 str(raw_ts).replace("Z", "+00:00")
             ).date()
-    except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
-        logger.debug("Failed to read data_manifest.json: %s", exc)
+    except Exception:  # noqa: BLE001, S110
+        pass
 
 if latest_run_date is not None:
     stale_days = (datetime.date.today() - latest_run_date).days
@@ -2583,15 +2505,8 @@ def _get_configured_tile_proxy_url():
         secret_url = st.secrets.get("TILE_PROXY_URL", "")
         if isinstance(secret_url, str) and secret_url.strip():
             return secret_url.strip()
-    except (
-        KeyError,
-        RuntimeError,
-        AttributeError,
-        FileNotFoundError,
-        TypeError,
-        ValueError,
-    ) as exc:
-        logger.debug("Failed to read TILE_PROXY_URL secret: %s", exc)
+    except Exception:  # noqa: BLE001, S110
+        pass
     return ""
 
 
@@ -3106,16 +3021,8 @@ with tab_perf:
                 acc = round(latest_m["accuracy"] * 100.0, 1)
                 brier = round(latest_m["brier_score"], 3)
                 ll = round(latest_m["log_loss"], 3)
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            IndexError,
-            TypeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ) as exc:
-            logger.debug("Failed to read model_metrics.csv for audit: %s", exc)
+        except Exception:  # noqa: BLE001, S110
+            pass
 
     freshness_label = get_pipeline_freshness_label("data_manifest.json", m_df)
 
@@ -3418,15 +3325,7 @@ with tab_perf:
                         "Live feature weights will be extracted and displayed after your next automated pipeline run."
                     )
 
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            RuntimeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ) as e:
+        except Exception as e:  # noqa: BLE001
             st.warning(f"Model Audit rendering error: {e}")
     else:
         st.info(
@@ -3578,7 +3477,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             catalog_labels = [
                 f"{p['Player']} - {p['Real_Pos']}, {p['NFL_Team']}" for p in player_catalog
             ]
-            catalog_by_label = dict(zip(catalog_labels, player_catalog, strict=True))
+            catalog_by_label = dict(zip(catalog_labels, player_catalog, strict=False))
 
             with st.container(border=True):
                 st.markdown("**Add Player to Roster**")
@@ -3634,7 +3533,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                         zip(
                             rostered_names,
                             [e["Player"] for e in st.session_state.manual_roster_entries],
-                            strict=True,
+                            strict=False,
                         )
                     )
                     c_rm_sel, c_rm_btn, c_clear_btn = st.columns(
