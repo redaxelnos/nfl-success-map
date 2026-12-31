@@ -10,7 +10,6 @@ from a11y_helpers import (
     create_accessible_team_marker,
 )
 
-
 APP_PATH = Path(__file__).resolve().parent.parent / "app.py"
 
 
@@ -167,7 +166,9 @@ def test_fantasy_alerts_use_markdown_lists_without_unicode_bullets():
         matches = [c for c in alert_calls if heading in c[2]]
         assert len(matches) == 1, f"Expected 1 alert matching '{heading}', found {len(matches)}"
         _, _, body = matches[0]
-        assert "\n\n- " in body, f"Alert '{heading}' must separate heading and Markdown list with blank line"
+        assert "\n\n- " in body, (
+            f"Alert '{heading}' must separate heading and Markdown list with blank line"
+        )
 
 
 def test_build_nfl_map_popup_uses_semantic_html_and_escapes_values():

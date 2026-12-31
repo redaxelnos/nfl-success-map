@@ -164,7 +164,7 @@ def load_nflverse_schedules(years, schedule_url=None):
             if not filtered.empty:
                 return filtered
             errors.append(f"{url}: returned 0 rows for seasons {years}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001, PERF203
             errors.append(f"{url}: {e}")
     raise RuntimeError("Failed to load nflverse schedules: " + "; ".join(errors))
 
@@ -178,13 +178,13 @@ def load_nflverse_pbp(years, pbp_url_template=None):
         parquet_url = (custom_template or DEFAULT_NFLVERSE_PBP_URL_TEMPLATE).format(year=year)
         try:
             season_df = pd.read_parquet(parquet_url, columns=PBP_COLUMNS)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             errors.append(f"{parquet_url}: {e}")
             if not custom_template:
                 csv_url = FALLBACK_NFLVERSE_PBP_CSV_GZ_URL_TEMPLATE.format(year=year)
                 try:
                     season_df = pd.read_csv(csv_url, usecols=PBP_COLUMNS, low_memory=False)
-                except Exception as csv_err:
+                except Exception as csv_err:  # noqa: BLE001
                     errors.append(f"{csv_url}: {csv_err}")
 
         if season_df is None or season_df.empty:
@@ -362,7 +362,7 @@ def main(backfill=False):
     try:
         raw_sched = load_nflverse_schedules(years_to_pull)
         raw_pbp = load_nflverse_pbp(years_to_pull)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print(f"ERROR pulling nflverse data: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -488,7 +488,7 @@ def main(backfill=False):
     try:
         w_df = extract_feature_weights(team_rating_pipe, team_features)
         w_df.to_csv("feature_weights.csv", index=False)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         print(f"Could not export feature weights: {e}")
 
     # Out-of-Sample Logging
@@ -527,7 +527,7 @@ def main(backfill=False):
                 if "date" not in old_m.columns:
                     old_m["date"] = run_ts.strftime("%Y-%m-%d")
                 m_df = pd.concat([old_m, new_metric]).drop_duplicates(subset=["date"], keep="last")
-            except Exception:
+            except Exception:  # noqa: BLE001
                 m_df = new_metric
         else:
             m_df = new_metric

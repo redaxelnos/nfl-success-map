@@ -49,7 +49,11 @@ from fantasy_roster import (
     get_fallback_player_catalog,
     remove_manual_player,
 )
-from nfl_utils import NFL_ABBR_MAP, clean_abbr, to_espn_abbr
+from nfl_utils import (
+    NFL_ABBR_MAP,
+    clean_abbr,
+    to_espn_abbr,
+)
 from slate_board import (
     DISPLAY_COLUMNS,
     MIN_EDGE_OPTIONS,
@@ -68,7 +72,7 @@ def get_secret_safe(key, default=None):
     try:
         if key in st.secrets:
             return st.secrets[key]
-    except Exception:
+    except Exception:  # noqa: BLE001
         return default
     return default
 
@@ -96,7 +100,7 @@ def get_yahoo_oauth_credentials():
             creds = dict(yahoo_section)
             if isinstance(creds, dict) and creds:
                 return creds
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
 
     raw_keys = _safe_get_secret("YAHOO_KEYS")
@@ -105,14 +109,14 @@ def get_yahoo_oauth_credentials():
             parsed = json.loads(raw_keys)
             if isinstance(parsed, dict) and parsed:
                 return parsed
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
     elif raw_keys is not None:
         try:
             creds = dict(raw_keys)
             if isinstance(creds, dict) and creds:
                 return creds
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
 
     return None
@@ -141,7 +145,7 @@ def get_fantasy_auth_config():
     if fantasy_section is not None:
         try:
             section_dict = dict(fantasy_section)
-        except Exception:
+        except Exception:  # noqa: BLE001
             section_dict = {}
 
     raw_passcode = _safe_get_secret("FANTASY_ADMIN_PASSCODE")
@@ -175,7 +179,7 @@ def _is_oidc_owner_authorized(allowed_emails):
             return False
         normalized_email = email.strip().lower()
         return any(hmac.compare_digest(normalized_email, allowed) for allowed in allowed_emails)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -276,7 +280,7 @@ def safe_int(val, default=0):
     try:
         f = float(val)
         return default if math.isnan(f) else int(f)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return default
 
 
@@ -823,7 +827,7 @@ def load_team_data():
                         merged[col] = merged[new_col].combine_first(merged[col])
                         merged.drop(columns=[new_col], inplace=True)
                 df = merged
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
     df["logo_url"] = df["abbr"].apply(
@@ -859,7 +863,7 @@ def load_official_schedules(year):
             if not reg_df.empty:
                 reg_df = clean_abbr(reg_df, ["home_team", "away_team"])
                 return {"status": "ok", "data": reg_df, "error": None}
-        except Exception:
+        except Exception:  # noqa: BLE001, PERF203, S112
             continue
     if any_fetch_succeeded:
         return {"status": "empty", "data": pd.DataFrame(), "error": None}
@@ -912,7 +916,7 @@ def load_league_injuries(year):
         injuries = pd.read_csv(inj_url, low_memory=False)
         injuries = clean_abbr(injuries, ["team"])
         return injuries
-    except Exception:
+    except Exception:  # noqa: BLE001
         return pd.DataFrame()
 
 
@@ -930,7 +934,7 @@ def load_team_headlines(team_abbr):
             headline = art.get("headline", "")
             link = art.get("links", {}).get("web", {}).get("href", "#")
             news.append(f"📰 [{headline}]({link})")
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     if not news:
         news.append("No breaking team headlines right now.")
@@ -980,7 +984,7 @@ def load_team_news(team_abbr, year):
                         injury = row.get("practice_primary_injury", "Undisclosed")
                     if "Full" not in status and "FP" not in status:
                         results["injuries"].append(f"**{position} {player}:** {status} ({injury})")
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     if not results["injuries"]:
         results["injuries"].append(
@@ -1002,7 +1006,7 @@ def load_league_injuries_status(year):
         if injuries.empty:
             return {"status": "empty", "data": pd.DataFrame(), "error": None}
         return {"status": "ok", "data": injuries, "error": None}
-    except Exception:
+    except Exception:  # noqa: BLE001
         return {
             "status": "error",
             "data": pd.DataFrame(),
@@ -1029,7 +1033,7 @@ def load_team_headlines_status(team_abbr):
         if news_items:
             return {"status": "ok", "data": news_items, "error": None}
         return {"status": "empty", "data": [], "error": None}
-    except Exception:
+    except Exception:  # noqa: BLE001
         return {
             "status": "error",
             "data": [],
@@ -1162,7 +1166,7 @@ def get_live_stadium_weather(lat, lon, roof_type):
             },
             "error": None,
         }
-    except Exception:
+    except Exception:  # noqa: BLE001
         return {
             "status": "error",
             "data": None,
@@ -1185,7 +1189,7 @@ def fetch_espn_scoreboard(year, week_num):
         resp.raise_for_status()
         data = resp.json()
         return data if isinstance(data, dict) else {}
-    except Exception:
+    except Exception:  # noqa: BLE001
         return {}
 
 
@@ -1231,7 +1235,7 @@ def get_live_game_data(team_abbr, week_num):
                             1,
                         )
                 return game_info
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     return None
 
@@ -1240,7 +1244,7 @@ def safe_progress_val(prob_pct):
     try:
         val = float(prob_pct) / 100.0
         return 0.5 if math.isnan(val) else max(0.0, min(1.0, val))
-    except Exception:
+    except Exception:  # noqa: BLE001
         return 0.5
 
 
@@ -1263,7 +1267,7 @@ def load_live_rosters_and_meta():
     try:
         allowlist = get_allowed_league_ids()
         return fetch_complete_fantasy_state(credentials, allowed_league_ids=allowlist or None)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return pd.DataFrame(), {}
 
 
@@ -1292,7 +1296,7 @@ def get_locked_nfl_teams(year, week):
                         locked.add("LA")
                     elif team_abbr == "LV":
                         locked.add("OAK")
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     return locked
 
@@ -1306,7 +1310,7 @@ def _load_nflverse_weekly_stats(year):
             weekly_df = pd.read_csv(url, low_memory=False)
             if not weekly_df.empty:
                 return weekly_df
-        except Exception:
+        except Exception:  # noqa: BLE001, PERF203, S112
             continue
     return pd.DataFrame()
 
@@ -1357,7 +1361,7 @@ def get_opponent_def_rank(team_abbr, week, sched_df, team_data_dict):
         row = game.iloc[0]
         opp = row["away_team"] if row["home_team"] == team_abbr else row["home_team"]
         return float(team_data_dict.get(opp, {}).get("Def", 16))
-    except Exception:
+    except Exception:  # noqa: BLE001
         return 16.0
 
 
@@ -1414,7 +1418,7 @@ def get_pipeline_freshness_label(manifest_file="data_manifest.json", metrics_df=
                 if latest_week is not None and int(latest_week) > 0:
                     return f"Last Pipeline Run: {formatted_ts} (Through Week {int(latest_week)})"
                 return f"Last Pipeline Run: {formatted_ts}"
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
     if metrics_df is not None and not metrics_df.empty and "date" in metrics_df.columns:
@@ -1804,7 +1808,7 @@ with st.sidebar.expander("📰 Live Team Vitals & News", expanded=False):
 st.sidebar.markdown("---")
 ctrl_head_col, ctrl_reset_col = st.sidebar.columns([2, 1])
 ctrl_head_col.markdown("**Manual Forecast Controls**")
-ctrl_reset_col.button("Reset", on_click=reset_forecast_controls, use_container_width=True)
+ctrl_reset_col.button("Reset", on_click=reset_forecast_controls, width="stretch")
 
 inj_val = st.sidebar.slider(
     "Injury Attrition (0-10 severity)",
@@ -1831,7 +1835,7 @@ if live_weather_override and live_weather is not None:
     )
 elif has_matchup and not weather_affects_matchup:
     st.sidebar.caption(
-        "ℹ️ Weather Severity does not affect matchup win odds for non-dome-to-outdoor games (still adjusts playoff odds)."
+        "ℹ️ Weather Severity does not affect matchup win odds for non-dome-to-outdoor games (still adjusts playoff odds)."  # noqa: RUF001
     )
 
 trv_val = st.sidebar.slider(
@@ -1861,7 +1865,7 @@ def calculate_adjusted_playoff(row, current_abbr, inj, wea, trv):
         base = float(row.get("BasePlayoff", 50.0))
         if math.isnan(base):
             base = 50.0
-    except Exception:
+    except Exception:  # noqa: BLE001
         base = 50.0
     if row["abbr"] == current_abbr:
         return round(max(1.0, min(99.0, base - ((inj * 2.2) + (wea * 1.0) + (trv * 1.2)))), 1)
@@ -1920,7 +1924,7 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
             )
         else:
             st.caption(
-                "ℹ️ **Weather Odds Scope:** Weather penalty has zero effect on matchup win odds unless an indoor/dome away team plays outdoors."
+                "ℹ️ **Weather Odds Scope:** Weather penalty has zero effect on matchup win odds unless an indoor/dome away team plays outdoors."  # noqa: RUF001
             )
 
         ml_file = "weekly_predictions.csv"
@@ -1940,7 +1944,7 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
                     raw_home_prob = float(game_match.iloc[0]["home_win_prob"])
                     used_ml = True
                     st.caption("🤖 *Baseline odds: Machine Learning Pipeline*")
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
 
         if not used_ml:
@@ -2237,7 +2241,7 @@ if not full_slate_df.empty:
         table_height = min(600, 38 + len(display_df) * 35)
         slate_event = st.dataframe(
             styled_slate,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             height=table_height,
             column_config=slate_column_config,
@@ -2310,7 +2314,7 @@ if has_matchup:
             if not game_match.empty:
                 raw_home_prob = float(game_match.iloc[0]["home_win_prob"])
                 used_ml = True
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
     if not used_ml:
@@ -2409,7 +2413,7 @@ if os.path.exists(metrics_file):
             acc = round(float(latest_m["accuracy"]) * 100.0, 1)
             brier = round(float(latest_m["brier_score"]), 3)
             ll = round(float(latest_m["log_loss"]), 3)
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
 if os.path.exists("data_manifest.json"):
@@ -2421,7 +2425,7 @@ if os.path.exists("data_manifest.json"):
             latest_run_date = datetime.datetime.fromisoformat(
                 str(raw_ts).replace("Z", "+00:00")
             ).date()
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
 if latest_run_date is not None:
@@ -2516,7 +2520,7 @@ def _get_configured_tile_proxy_url():
         secret_url = st.secrets.get("TILE_PROXY_URL", "")
         if isinstance(secret_url, str) and secret_url.strip():
             return secret_url.strip()
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     return ""
 
@@ -2866,7 +2870,7 @@ with tab_map:
                     )
                 else:
                     st.caption(
-                        "ℹ️ **Weather Odds Scope:** Weather penalty has zero effect on matchup win odds unless an indoor/dome away team plays outdoors."
+                        "ℹ️ **Weather Odds Scope:** Weather penalty has zero effect on matchup win odds unless an indoor/dome away team plays outdoors."  # noqa: RUF001
                     )
 
                 if matchup_ctx["used_ml"]:
@@ -3042,7 +3046,7 @@ with tab_perf:
                 acc = round(latest_m["accuracy"] * 100.0, 1)
                 brier = round(latest_m["brier_score"], 3)
                 ll = round(latest_m["log_loss"], 3)
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
     freshness_label = get_pipeline_freshness_label("data_manifest.json", m_df)
@@ -3133,7 +3137,7 @@ with tab_perf:
                 missing_range = (
                     f"Week {missing_start}"
                     if missing_start == missing_end
-                    else f"Weeks {missing_start}–{missing_end}"
+                    else f"Weeks {missing_start}–{missing_end}"  # noqa: RUF001
                 )
                 st.warning(
                     f"⚠️ `weekly_predictions.csv` only contains completed game results through **Week {max_completed_week}** "
@@ -3144,7 +3148,7 @@ with tab_perf:
                 st.warning(
                     f"⚠️ `weekly_predictions.csv` only contains model predictions through **Week {max_pred_week}** "
                     f"(current NFL week: **Week {DEFAULT_WEEK}**). Run or update `update_model.py` in GitHub Actions "
-                    f"to generate Weeks {max_pred_week + 1}–{DEFAULT_WEEK}."
+                    f"to generate Weeks {max_pred_week + 1}–{DEFAULT_WEEK}."  # noqa: RUF001
                 )
 
             tab_team, tab_league, tab_brain = st.tabs(
@@ -3251,7 +3255,7 @@ with tab_perf:
                         stack=False,
                     )
                     st.markdown("**Raw Margin Ledger**")
-                    st.dataframe(audit_df, use_container_width=True)
+                    st.dataframe(audit_df, width="stretch")
                 else:
                     st.info(
                         f"Model audit data for the {st.session_state.selected_team} will populate here once completed game results are processed by the pipeline."
@@ -3346,7 +3350,7 @@ with tab_perf:
                         "Live feature weights will be extracted and displayed after your next automated pipeline run."
                     )
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             st.warning(f"Model Audit rendering error: {e}")
     else:
         st.info(
@@ -3386,7 +3390,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
         with col_sync:
             st.write("")
-            if st.button("🔄 Force Real-Time Sync", use_container_width=True):
+            if st.button("🔄 Force Real-Time Sync", width="stretch"):
                 allowed, remaining = try_acquire_sync_cooldown()
                 if allowed:
                     with st.spinner("Refreshing live fantasy and scoreboard caches..."):
@@ -3489,7 +3493,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             with col_demo_cta:
                 st.button(
                     "Customize in Manual Builder",
-                    use_container_width=True,
+                    width="stretch",
                     on_click=_set_fantasy_mode,
                     args=("manual",),
                 )
@@ -3526,7 +3530,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                         key="manual_health_select",
                     )
                 with c_add:
-                    if st.button("Add Player", type="primary", use_container_width=True):
+                    if st.button("Add Player", type="primary", width="stretch"):
                         selected_p = catalog_by_label[chosen_label]
                         st.session_state.manual_roster_entries = add_manual_player(
                             st.session_state.manual_roster_entries,
@@ -3538,7 +3542,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                         )
                         st.rerun()
                 with c_reset:
-                    if st.button("Reset to Demo Roster", use_container_width=True):
+                    if st.button("Reset to Demo Roster", width="stretch"):
                         st.session_state.manual_roster_entries = get_demo_roster_entries(
                             ppg_dict=real_ppg_data,
                             player_catalog=player_catalog,
@@ -3567,14 +3571,14 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                             key="manual_remove_select",
                         )
                     with c_rm_btn:
-                        if st.button("Remove Player", use_container_width=True):
+                        if st.button("Remove Player", width="stretch"):
                             st.session_state.manual_roster_entries = remove_manual_player(
                                 st.session_state.manual_roster_entries,
                                 name_map[remove_label],
                             )
                             st.rerun()
                     with c_clear_btn:
-                        if st.button("Clear Roster", use_container_width=True):
+                        if st.button("Clear Roster", width="stretch"):
                             st.session_state.manual_roster_entries = []
                             st.rerun()
 
@@ -3602,7 +3606,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                     with col_lock:
                         if st.session_state.get("fantasy_authenticated", False):
                             st.write("")
-                            if st.button("🔒 Lock Private League View", use_container_width=True):
+                            if st.button("🔒 Lock Private League View", width="stretch"):
                                 st.session_state["fantasy_authenticated"] = False
                                 st.rerun()
                 else:
@@ -3626,14 +3630,14 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                         st.button(
                             "Switch to Demo Roster",
                             type="primary",
-                            use_container_width=True,
+                            width="stretch",
                             on_click=_set_fantasy_mode,
                             args=("demo",),
                         )
                     with c_sw_manual:
                         st.button(
                             "Open Manual Roster Builder",
-                            use_container_width=True,
+                            width="stretch",
                             on_click=_set_fantasy_mode,
                             args=("manual",),
                         )
@@ -3666,14 +3670,14 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                     st.button(
                         "Switch to Demo Roster",
                         type="primary",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_set_fantasy_mode,
                         args=("demo",),
                     )
                 with c_sw_manual:
                     st.button(
                         "Open Manual Roster Builder",
-                        use_container_width=True,
+                        width="stretch",
                         on_click=_set_fantasy_mode,
                         args=("manual",),
                     )
@@ -3728,14 +3732,14 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             with tab_starters:
                 st.dataframe(
                     starters[display_cols].rename(columns=display_rename),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
             with tab_bench:
                 st.dataframe(
                     bench[display_cols].rename(columns=display_rename),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
@@ -3745,7 +3749,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                 with col_roster_view:
                     st.dataframe(
                         league_roster[display_cols].rename(columns=display_rename),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
 
