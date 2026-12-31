@@ -61,9 +61,9 @@ def build_weekly_slate_df(
     Sign conventions:
     - ``model_margin`` in ``weekly_predictions.csv`` is expected home margin
       (positive = home team favored, e.g. +7.0 -> ``HOME -7.0``).
-    - ``market_margin`` in ``weekly_predictions.csv`` was persisted by
-      ``update_model.py`` as ``-spread_line`` (home betting spread, negative =
-      home team favored, e.g. -2.5 -> ``HOME -2.5``).
+    - ``market_margin`` in ``weekly_predictions.csv`` is stored by
+      ``update_model.py`` as ``spread_line`` (expected home margin, positive =
+      home team favored, e.g. +2.5 -> ``HOME -2.5``).
     - ``spread_line`` in ``official_schedule`` (nflverse) is expected home
       margin (positive = home team favored, e.g. +2.5 -> ``HOME -2.5``).
 
@@ -92,9 +92,20 @@ def build_weekly_slate_df(
     df["home_team"] = df["home_team"].astype(str).replace(NFL_ABBR_MAP)
     df["away_team"] = df["away_team"].astype(str).replace(NFL_ABBR_MAP)
 
-    # Convert stored market_margin (home betting spread) to expected home margin
+    if "game_id" in df.columns:
+        dedup_key = df["game_id"].where(
+            df["game_id"].notna(),
+            df["week"].astype(str) + "_" + df["away_team"] + "_" + df["home_team"],
+        )
+        df = (
+            df.assign(_dedup_key=dedup_key)
+            .drop_duplicates(subset=["_dedup_key"], keep="last")
+            .drop(columns=["_dedup_key"])
+        )
+
+    # market_margin is already stored as expected home margin (positive = home favored)
     if "market_margin" in df.columns:
-        csv_home_market_margin = -pd.to_numeric(df["market_margin"], errors="coerce")
+        csv_home_market_margin = pd.to_numeric(df["market_margin"], errors="coerce")
     else:
         csv_home_market_margin = pd.Series(np.nan, index=df.index, dtype="float64")
 

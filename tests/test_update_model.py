@@ -1,4 +1,3 @@
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -6,11 +5,9 @@ import pandas as pd
 import pytest
 from sklearn.model_selection import TimeSeriesSplit
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+import update_model as um
 
-import update_model as um  # noqa: E402
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _make_synthetic_training_data(n_games=240, seed=42):
