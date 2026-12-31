@@ -3153,7 +3153,7 @@ with tab_perf:
                 missing_range = (
                     f"Week {missing_start}"
                     if missing_start == missing_end
-                    else f"Weeks {missing_start}-{missing_end}"
+                    else f"Weeks {missing_start}–{missing_end}"  # noqa: RUF001
                 )
                 st.warning(
                     f"⚠️ `weekly_predictions.csv` only contains completed game results through **Week {max_completed_week}** "
@@ -3164,7 +3164,7 @@ with tab_perf:
                 st.warning(
                     f"⚠️ `weekly_predictions.csv` only contains model predictions through **Week {max_pred_week}** "
                     f"(current NFL week: **Week {DEFAULT_WEEK}**). Run or update `update_model.py` in GitHub Actions "
-                    f"to generate Weeks {max_pred_week + 1}-{DEFAULT_WEEK}."
+                    f"to generate Weeks {max_pred_week + 1}–{DEFAULT_WEEK}."  # noqa: RUF001
                 )
 
             tab_team, tab_league, tab_brain = st.tabs(

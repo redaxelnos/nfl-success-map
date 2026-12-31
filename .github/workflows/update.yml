@@ -4,6 +4,7 @@ on:
   schedule:
     - cron: '0 10 * * 2' # Runs automatically every Tuesday at 10:00 UTC
   push:
+    branches: [main]
     paths:
       - 'update_model.py'
 permissions:
