@@ -70,14 +70,7 @@ def build_weekly_slate_df(
     ``Unpublished`` with ``NaN`` edge and ``"N/A"`` market spread, and sort
     below games with live lines.
     """
-    empty_cols = [
-        *DISPLAY_COLUMNS,
-        "game_id",
-        "week",
-        "home_team",
-        "away_team",
-        "select_team_abbr",
-    ]
+    empty_cols = [*DISPLAY_COLUMNS, "game_id", "week", "home_team", "away_team", "select_team_abbr"]
     if predictions_df is None or predictions_df.empty:
         return pd.DataFrame(columns=empty_cols)
 

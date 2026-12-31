@@ -43,9 +43,16 @@ def _assert_no_embedded_credentials(rendered_html: str) -> list[str]:
     tile_urls = re.findall(r'L\.tileLayer\(\s*"([^"]+)"', rendered_html)
     assert tile_urls, "Expected at least one L.tileLayer URL in rendered Folium HTML"
     for url in tile_urls:
-        qs = {k.lower(): v for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(url).query, keep_blank_values=True).items()}
+        qs = {
+            k.lower(): v
+            for k, v in urllib.parse.parse_qs(
+                urllib.parse.urlparse(url).query, keep_blank_values=True
+            ).items()
+        }
         for param in FORBIDDEN_CREDENTIAL_PARAMS:
-            assert param not in qs, f"Embedded credential query param '{param}' found in tileLayer URL: {url}"
+            assert param not in qs, (
+                f"Embedded credential query param '{param}' found in tileLayer URL: {url}"
+            )
     return tile_urls
 
 
@@ -86,7 +93,7 @@ def _load_map_helpers(fake_secrets=None):
         "add_map_a11y_attributes": add_map_a11y_attributes,
         "create_accessible_team_marker": create_accessible_team_marker,
     }
-    exec(compile(module, str(APP_PATH), "exec"), ns)  # noqa: S102
+    exec(compile(module, str(APP_PATH), "exec"), ns)
     return ns
 
 
@@ -169,9 +176,9 @@ def test_apptest_offline_rendered_map_has_no_credential_query_params(monkeypatch
         return {}
 
     fake_fantasy_module = types.ModuleType("fantasy_pipeline")
-    fake_fantasy_module.fetch_complete_fantasy_state = lambda *args, **kwargs: (_ for _ in ()).throw(
-        FileNotFoundError("offline test")
-    )
+    fake_fantasy_module.fetch_complete_fantasy_state = lambda *args, **kwargs: (
+        _ for _ in ()
+    ).throw(FileNotFoundError("offline test"))
     fake_fantasy_module.get_allowed_league_ids = lambda *args, **kwargs: set()
     fake_fantasy_module.ROSTER_COLUMNS = [
         "League",
