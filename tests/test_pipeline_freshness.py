@@ -2,6 +2,7 @@ import ast
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -253,7 +254,7 @@ def test_workflow_and_requirements_guardrails():
     assert "pyarrow" in workflow
     assert "|| true" not in workflow
     assert "data_manifest.json" in workflow
-    assert "peter-evans/create-pull-request@v7" in workflow
+    assert "peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676" in workflow
     assert "git push" not in workflow
 
     parsed_wf = yaml.safe_load(workflow)
@@ -263,3 +264,23 @@ def test_workflow_and_requirements_guardrails():
     reqs = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert "nfl_data_py" not in reqs
     assert "pyarrow" in reqs
+
+
+def test_update_workflow_actions_pinned_to_full_sha():
+    import yaml
+
+    wf_path = REPO_ROOT / ".github" / "workflows" / "update.yml"
+    parsed_wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    sha_pattern = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+
+    uses_entries = []
+    for job in parsed_wf.get("jobs", {}).values():
+        if "uses" in job:
+            uses_entries.append(job["uses"])
+        uses_entries.extend(step["uses"] for step in job.get("steps", []) if "uses" in step)
+
+    assert uses_entries, "Expected at least one action 'uses:' entry in update.yml"
+    for entry in uses_entries:
+        assert sha_pattern.match(entry), (
+            f"Workflow action '{entry}' in {wf_path.name} is not pinned to a 40-char commit SHA"
+        )
