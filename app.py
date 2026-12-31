@@ -2933,9 +2933,12 @@ with tab_map:
                 sc4.markdown(f"**Flight Distance**  \n{travel_display}")
 
                 lw = matchup_ctx["live_weather"]
-                st.markdown(
-                    f"**🌤️ Live Stadium Weather:** `{lw['temp']}°F | {lw['wind']} mph wind | {lw['condition']}`"
-                )
+                if lw is not None:
+                    st.markdown(
+                        f"**🌤️ Live Stadium Weather:** `{lw['temp']}°F | {lw['wind']} mph wind | {lw['condition']}`"
+                    )
+                else:
+                    st.caption("🌤️ Live stadium weather unavailable.")
 
                 if matchup_ctx["away_usual_surface"] != matchup_ctx[
                     "dest_surface"

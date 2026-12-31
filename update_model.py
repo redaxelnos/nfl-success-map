@@ -149,17 +149,6 @@ def get_active_nfl_season(now=None):
     return now.year if now.month >= 8 else now.year - 1
 
 
-def _fetch_schedule_csv(url, years):
-    try:
-        sched_df = pd.read_csv(url, low_memory=False)
-        filtered = sched_df[sched_df["season"].isin(years)].copy()
-        if not filtered.empty:
-            return filtered, None
-        return None, f"{url}: returned 0 rows for seasons {years}"
-    except Exception as e:  # noqa: BLE001
-        return None, f"{url}: {e}"
-
-
 def load_nflverse_schedules(years, schedule_url=None):
     custom_url = schedule_url or os.environ.get("NFLVERSE_SCHEDULE_URL")
     candidate_urls = (
@@ -169,10 +158,14 @@ def load_nflverse_schedules(years, schedule_url=None):
     )
     errors = []
     for url in candidate_urls:
-        filtered, err = _fetch_schedule_csv(url, years)
-        if filtered is not None:
-            return filtered
-        errors.append(err)
+        try:
+            sched_df = pd.read_csv(url, low_memory=False)
+            filtered = sched_df[sched_df["season"].isin(years)].copy()
+            if not filtered.empty:
+                return filtered
+            errors.append(f"{url}: returned 0 rows for seasons {years}")
+        except Exception as e:  # noqa: BLE001, PERF203
+            errors.append(f"{url}: {e}")
     raise RuntimeError("Failed to load nflverse schedules: " + "; ".join(errors))
 
 
@@ -268,7 +261,7 @@ def build_prediction_pipelines(tscv):
 def extract_feature_weights(team_rating_pipe, team_features=TEAM_EFFICIENCY_FEATURES):
     coefs = team_rating_pipe.named_steps["model"].coef_
     imp_dict = {}
-    for feat, w in zip(team_features, coefs, strict=True):
+    for feat, w in zip(team_features, coefs, strict=False):
         base_name = feat.replace("home_", "").replace("away_", "").replace("_", " ").title()
         imp_dict[base_name] = imp_dict.get(base_name, 0.0) + abs(float(w))
     return (
@@ -637,7 +630,7 @@ def main(backfill=False):
 
             sim_st = {t: np.full(n_sims, base_wins.get(t, 0.0)) for t in all_teams}
             for i, (h, a) in enumerate(
-                zip(upcoming["home_team"].values, upcoming["away_team"].values, strict=True)
+                zip(upcoming["home_team"].values, upcoming["away_team"].values, strict=False)
             ):
                 sim_st[h] += sim_hw[:, i]
                 sim_st[a] += sim_aw[:, i]
