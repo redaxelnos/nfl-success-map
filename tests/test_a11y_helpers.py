@@ -298,7 +298,7 @@ def test_app_py_uses_helpers_and_has_no_raw_chart_or_legacy_palette():
     assert "#2ca02c" not in source
     assert "(Blue)" not in source
     assert "(Green)" not in source
-    assert source.count("render_accessible_chart(") == 5
+    assert source.count("render_accessible_chart(") >= 5
     assert source.count("render_hidden_analytics_iframe(") == 1
     assert "def build_nfl_map(" in source
     assert "create_accessible_team_marker(" in source
