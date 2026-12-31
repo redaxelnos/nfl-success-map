@@ -1,5 +1,4 @@
 import datetime
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,11 +9,9 @@ import requests
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+import fantasy_pipeline
 
-import fantasy_pipeline  # noqa: E402
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 APP_PATH = str(REPO_ROOT / "app.py")
 
@@ -23,9 +20,10 @@ _CURRENT_YEAR = _NOW.year if _NOW.month >= 8 else _NOW.year - 1
 
 
 class _FakeResponse:
-    def __init__(self, payload, status_code=200):
+    def __init__(self, payload, status_code=200, text=""):
         self._payload = payload
         self.status_code = status_code
+        self.text = text
 
     def raise_for_status(self):
         if self.status_code >= 400:
