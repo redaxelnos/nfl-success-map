@@ -215,9 +215,9 @@ class TestAppSecretsAndLeagueAuthGate:
                     "FANTASY_ADMIN_PASSCODE": "secret-pass",
                 },
             )
-            next(
-                t for t in at.text_input if t.label == "League Manager Passcode"
-            ).set_value("secret-pass")
+            next(t for t in at.text_input if t.label == "League Manager Passcode").set_value(
+                "secret-pass"
+            )
             next(b for b in at.button if b.label == "Unlock Private League Data").click()
             req_patch, csv_patch = _mock_offline_network()
             with req_patch, csv_patch:
@@ -243,9 +243,9 @@ class TestAppSecretsAndLeagueAuthGate:
             mock_fetch.assert_not_called()
 
             # Wrong passcode fails closed
-            next(
-                t for t in at.text_input if t.label == "League Manager Passcode"
-            ).set_value("wrong-passcode")
+            next(t for t in at.text_input if t.label == "League Manager Passcode").set_value(
+                "wrong-passcode"
+            )
             next(b for b in at.button if b.label == "Unlock Private League Data").click()
             req_patch, csv_patch = _mock_offline_network()
             with req_patch, csv_patch:
@@ -256,9 +256,9 @@ class TestAppSecretsAndLeagueAuthGate:
             assert any("Invalid passcode" in e.value for e in at.error)
 
             # Correct passcode unlocks private fantasy view and passes in-memory dict
-            next(
-                t for t in at.text_input if t.label == "League Manager Passcode"
-            ).set_value("owner-only-passcode")
+            next(t for t in at.text_input if t.label == "League Manager Passcode").set_value(
+                "owner-only-passcode"
+            )
             next(b for b in at.button if b.label == "Unlock Private League Data").click()
             with req_patch, csv_patch:
                 at.run()
