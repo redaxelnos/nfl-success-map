@@ -61,7 +61,7 @@ def build_weekly_slate_df(
     Sign conventions:
     - ``model_margin`` in ``weekly_predictions.csv`` is expected home margin
       (positive = home team favored, e.g. +7.0 -> ``HOME -7.0``).
-    - ``market_margin`` in ``weekly_predictions.csv`` is persisted by
+    - ``market_margin`` in ``weekly_predictions.csv`` is stored by
       ``update_model.py`` as ``spread_line`` (expected home margin, positive =
       home team favored, e.g. +2.5 -> ``HOME -2.5``).
     - ``spread_line`` in ``official_schedule`` (nflverse) is expected home
@@ -72,14 +72,7 @@ def build_weekly_slate_df(
     ``Unpublished`` with ``NaN`` edge and ``"N/A"`` market spread, and sort
     below games with live lines.
     """
-    empty_cols = [
-        *DISPLAY_COLUMNS,
-        "game_id",
-        "week",
-        "home_team",
-        "away_team",
-        "select_team_abbr",
-    ]
+    empty_cols = [*DISPLAY_COLUMNS, "game_id", "week", "home_team", "away_team", "select_team_abbr"]
     if predictions_df is None or predictions_df.empty:
         return pd.DataFrame(columns=empty_cols)
 
@@ -95,11 +88,22 @@ def build_weekly_slate_df(
     if df.empty:
         return pd.DataFrame(columns=empty_cols)
 
+    if "game_id" in df.columns:
+        has_gid = df["game_id"].notna()
+        if has_gid.any():
+            df = pd.concat(
+                [
+                    df[has_gid].drop_duplicates(subset=["game_id"], keep="last"),
+                    df[~has_gid],
+                ],
+                ignore_index=True,
+            )
+
     df["week"] = df["week"].astype(int)
     df["home_team"] = df["home_team"].astype(str).replace(NFL_ABBR_MAP)
     df["away_team"] = df["away_team"].astype(str).replace(NFL_ABBR_MAP)
 
-    # Stored market_margin is expected home margin (positive = home favored)
+    # market_margin is already stored as expected home margin (positive = home favored)
     if "market_margin" in df.columns:
         csv_home_market_margin = pd.to_numeric(df["market_margin"], errors="coerce")
     else:
