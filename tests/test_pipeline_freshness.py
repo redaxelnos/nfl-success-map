@@ -2,6 +2,7 @@ import ast
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -253,7 +254,7 @@ def test_workflow_and_requirements_guardrails():
     assert "pyarrow" in workflow
     assert "|| true" not in workflow
     assert "data_manifest.json" in workflow
-    assert "peter-evans/create-pull-request@v7" in workflow
+    assert re.search(r"peter-evans/create-pull-request@[0-9a-f]{40}\b", workflow)
     assert "git push" not in workflow
 
     parsed_wf = yaml.safe_load(workflow)
