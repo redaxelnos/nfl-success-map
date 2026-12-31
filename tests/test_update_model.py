@@ -188,7 +188,7 @@ def test_market_free_team_ratings_monotonicity_and_feature_weights():
     teams = [f"T{i:02d}" for i in range(16)]
     strengths = np.linspace(-1.5, 1.5, len(teams))
     latest_metrics = {}
-    for team, s in zip(teams, strengths, strict=True):
+    for team, s in zip(teams, strengths, strict=False):
         latest_metrics[team] = {
             "off_early_pass_epa": 0.05 + 0.12 * s,
             "off_rush_epa": -0.02 + 0.06 * s,

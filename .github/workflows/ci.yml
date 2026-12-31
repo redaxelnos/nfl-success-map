@@ -28,10 +28,11 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
-      - name: Install Python dependencies and Ruff
+      - name: Install Python dependencies and dev tools
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt ruff==0.17.6
+          pip install -r requirements.txt
+          pip install ruff==0.17.6 pytest
 
       - name: Lint and format check with Ruff
         run: |
@@ -39,7 +40,7 @@ jobs:
           ruff format --check .
 
       - name: Compile Python modules
-        run: python -m py_compile a11y_helpers.py app.py fantasy_pipeline.py fantasy_roster.py nfl_utils.py slate_board.py update_model.py
+        run: python -m py_compile a11y_helpers.py app.py fantasy_pipeline.py fantasy_roster.py nfl_utils.py slate_board.py update_model.py tests/*.py
 
       - name: Verify dependency and module imports
         run: |
@@ -58,6 +59,16 @@ jobs:
           import fantasy_pipeline
           print('All nfl-success-map dependencies and modules imported successfully')
           "
+
+      - name: Run data integrity and unit tests
+        run: |
+          python -m pytest -v \
+            tests/test_pipeline_freshness.py \
+            tests/test_update_model.py \
+            tests/test_nfl_utils.py \
+            tests/test_map_tiles.py \
+            tests/test_league_cache_split.py \
+            tests/test_fantasy_sync_and_roster.py
 
   verify-lockfile:
     runs-on: ubuntu-latest

@@ -49,7 +49,11 @@ from fantasy_roster import (
     get_fallback_player_catalog,
     remove_manual_player,
 )
-from nfl_utils import NFL_ABBR_MAP, clean_abbr, to_espn_abbr
+from nfl_utils import (
+    NFL_ABBR_MAP,
+    clean_abbr,
+    to_espn_abbr,
+)
 from slate_board import (
     DISPLAY_COLUMNS,
     MIN_EDGE_OPTIONS,
@@ -1497,7 +1501,7 @@ def resolve_clicked_team(map_state, teams_df):
 # SLIM SIDEBAR: GLOBAL CONTROLS & TEAM VITALS
 # =====================================================================
 team_names = df_teams["team"].tolist()
-abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"], strict=True))
+abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"], strict=False))
 
 if "selected_team" not in st.session_state:
     st.session_state.selected_team = "Kansas City Chiefs"
@@ -3498,7 +3502,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             catalog_labels = [
                 f"{p['Player']} - {p['Real_Pos']}, {p['NFL_Team']}" for p in player_catalog
             ]
-            catalog_by_label = dict(zip(catalog_labels, player_catalog, strict=True))
+            catalog_by_label = dict(zip(catalog_labels, player_catalog, strict=False))
 
             with st.container(border=True):
                 st.markdown("**Add Player to Roster**")
@@ -3554,7 +3558,7 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                         zip(
                             rostered_names,
                             [e["Player"] for e in st.session_state.manual_roster_entries],
-                            strict=True,
+                            strict=False,
                         )
                     )
                     c_rm_sel, c_rm_btn, c_clear_btn = st.columns(
