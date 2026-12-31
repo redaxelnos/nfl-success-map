@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import fantasy_pipeline
+import fantasy_pipeline  # noqa: E402
 
 APP_PATH = str(REPO_ROOT / "app.py")
 
@@ -160,7 +160,9 @@ def remote_fetches(monkeypatch):
     real_read_csv = pd.read_csv
 
     def fake_read_csv(filepath_or_buffer, *args, **kwargs):
-        if isinstance(filepath_or_buffer, str) and filepath_or_buffer.startswith(("http://", "https://")):
+        if isinstance(filepath_or_buffer, str) and filepath_or_buffer.startswith(
+            ("http://", "https://")
+        ):
             fetches.append(("pd.read_csv", filepath_or_buffer))
             if "games.csv" in filepath_or_buffer:
                 return _build_mock_schedule_df()
@@ -189,13 +191,23 @@ def remote_fetches(monkeypatch):
             return _FakeResponse({"articles": []})
         return _FakeResponse({})
 
-    def fake_fetch_fantasy(credentials, allowed_league_ids=None):
-        fetches.append(("fantasy_pipeline", credentials))
+    def fake_fetch_fantasy(credentials, allowed_league_ids=None, include_waivers=True):
+        fetches.append(("fantasy_pipeline", (credentials, include_waivers)))
         return _build_mock_roster()
+
+    def fake_fetch_waivers(credentials, league_key, positions, count=3):
+        fetches.append(("fantasy_waivers", (league_key, tuple(positions))))
+        return {
+            pos: [
+                {"Player": f"Waiver {pos}", "NFL_Team": "MIA", "Position": pos, "Status": "Healthy"}
+            ]
+            for pos in positions
+        }
 
     monkeypatch.setattr(pd, "read_csv", fake_read_csv)
     monkeypatch.setattr(requests, "get", fake_requests_get)
     monkeypatch.setattr(fantasy_pipeline, "fetch_complete_fantasy_state", fake_fetch_fantasy)
+    monkeypatch.setattr(fantasy_pipeline, "fetch_league_waivers", fake_fetch_waivers)
     return fetches
 
 
@@ -229,9 +241,15 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     assert not at_session_1.exception
 
     csv_fetches_after_click_1 = [u for m, u in remote_fetches if m == "pd.read_csv"]
-    weather_fetches_after_click_1 = [u for m, u in remote_fetches if m == "requests.get" and "open-meteo.com" in u]
-    news_fetches_after_click_1 = [u for m, u in remote_fetches if m == "requests.get" and "/news" in u]
-    scoreboard_fetches_after_click_1 = [u for m, u in remote_fetches if m == "requests.get" and "scoreboard" in u]
+    weather_fetches_after_click_1 = [
+        u for m, u in remote_fetches if m == "requests.get" and "open-meteo.com" in u
+    ]
+    news_fetches_after_click_1 = [
+        u for m, u in remote_fetches if m == "requests.get" and "/news" in u
+    ]
+    scoreboard_fetches_after_click_1 = [
+        u for m, u in remote_fetches if m == "requests.get" and "scoreboard" in u
+    ]
     fantasy_fetches_after_click_1 = [u for m, u in remote_fetches if m == "fantasy_pipeline"]
 
     assert len(csv_fetches_after_click_1) == 0
@@ -246,7 +264,9 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     _get_sync_button(at_session_1).click().run()
     assert not at_session_1.exception
     assert len(remote_fetches) == 0
-    assert any("wait" in info.value.lower() and "sync" in info.value.lower() for info in at_session_1.info)
+    assert any(
+        "wait" in info.value.lower() and "sync" in info.value.lower() for info in at_session_1.info
+    )
 
     # Immediate Click 3 on session 2 (process-wide cooldown across sessions): zero remote fetches.
     clock["now"] += 5.0
@@ -254,7 +274,9 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     _get_sync_button(at_session_2).click().run()
     assert not at_session_2.exception
     assert len(remote_fetches) == 0
-    assert any("wait" in info.value.lower() and "sync" in info.value.lower() for info in at_session_2.info)
+    assert any(
+        "wait" in info.value.lower() and "sync" in info.value.lower() for info in at_session_2.info
+    )
 
     # After cooldown expires: refresh is permitted again, still zero CSV reloads.
     clock["now"] += 60.0
@@ -263,8 +285,120 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     assert not at_session_2.exception
 
     csv_fetches_after_expiry = [u for m, u in remote_fetches if m == "pd.read_csv"]
-    scoreboard_fetches_after_expiry = [u for m, u in remote_fetches if m == "requests.get" and "scoreboard" in u]
+    scoreboard_fetches_after_expiry = [
+        u for m, u in remote_fetches if m == "requests.get" and "scoreboard" in u
+    ]
     fantasy_fetches_after_expiry = [u for m, u in remote_fetches if m == "fantasy_pipeline"]
     assert len(csv_fetches_after_expiry) == 0
     assert len(scoreboard_fetches_after_expiry) == 1
     assert len(fantasy_fetches_after_expiry) == 1
+
+
+@pytest.mark.parametrize("mode", ["demo", "manual"])
+def test_demo_and_manual_modes_issue_zero_yahoo_calls(remote_fetches, mode):
+    """Authorized users in Demo or Manual mode must trigger zero Yahoo roster or waiver calls."""
+    at = AppTest.from_file(APP_PATH, default_timeout=30)
+    at.session_state["fantasy_roster_mode"] = mode
+    at.session_state["fantasy_mode_switcher"] = mode
+    at.run()
+
+    assert not at.exception
+    yahoo_roster_calls = [item for item in remote_fetches if item[0] == "fantasy_pipeline"]
+    yahoo_waiver_calls = [item for item in remote_fetches if item[0] == "fantasy_waivers"]
+    assert len(yahoo_roster_calls) == 0
+    assert len(yahoo_waiver_calls) == 0
+
+
+def test_yahoo_mode_skips_upfront_waivers_and_loads_waivers_only_for_unhedged_injured_starters(
+    remote_fetches, monkeypatch
+):
+    """Yahoo mode passes include_waivers=False and fetches waivers only for unhedged unlocked injured starters."""
+    # Case 1: Healthy starter -> 1 roster fetch with include_waivers=False, 0 waiver fetches.
+    at_healthy = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    assert not at_healthy.exception
+    roster_calls = [payload for kind, payload in remote_fetches if kind == "fantasy_pipeline"]
+    waiver_calls = [payload for kind, payload in remote_fetches if kind == "fantasy_waivers"]
+    assert len(roster_calls) == 1
+    assert roster_calls[0][1] is False
+    assert len(waiver_calls) == 0
+
+    # Case 2: Injured starter WITH positional bench backup -> 0 waiver fetches.
+    st.cache_data.clear()
+    remote_fetches.clear()
+
+    def _backed_up_roster(credentials, allowed_league_ids=None, include_waivers=True):
+        remote_fetches.append(("fantasy_pipeline", (credentials, include_waivers)))
+        df = pd.DataFrame(
+            [
+                {
+                    "League": "Test League",
+                    "Fantasy_Slot": "QB",
+                    "Player": "Patrick Mahomes",
+                    "Real_Pos": "QB",
+                    "NFL_Team": "KC",
+                    "Health_Status": "Q",
+                },
+                {
+                    "League": "Test League",
+                    "Fantasy_Slot": "BN",
+                    "Player": "Baker Mayfield",
+                    "Real_Pos": "QB",
+                    "NFL_Team": "TB",
+                    "Health_Status": "Healthy",
+                },
+            ]
+        )
+        meta = {
+            "Test League": {
+                "league_key": "nfl.l.1",
+                "settings": {"IR": 1, "BN": 6},
+                "waivers": {},
+            }
+        }
+        return df, meta
+
+    monkeypatch.setattr(fantasy_pipeline, "fetch_complete_fantasy_state", _backed_up_roster)
+    at_backed_up = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    assert not at_backed_up.exception
+    assert len([p for k, p in remote_fetches if k == "fantasy_waivers"]) == 0
+
+    # Case 3: Unlocked injured starter with ZERO bench backups -> 1 waiver fetch for needed position.
+    st.cache_data.clear()
+    remote_fetches.clear()
+
+    def _unhedged_roster(credentials, allowed_league_ids=None, include_waivers=True):
+        remote_fetches.append(("fantasy_pipeline", (credentials, include_waivers)))
+        df = pd.DataFrame(
+            [
+                {
+                    "League": "Test League",
+                    "Fantasy_Slot": "QB",
+                    "Player": "Patrick Mahomes",
+                    "Real_Pos": "QB",
+                    "NFL_Team": "KC",
+                    "Health_Status": "Q",
+                }
+            ]
+        )
+        meta = {
+            "Test League": {
+                "league_key": "nfl.l.1",
+                "settings": {"IR": 1, "BN": 6},
+                "waivers": {},
+            }
+        }
+        return df, meta
+
+    monkeypatch.setattr(fantasy_pipeline, "fetch_complete_fantasy_state", _unhedged_roster)
+    at_unhedged = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    assert not at_unhedged.exception
+    waiver_calls = [payload for kind, payload in remote_fetches if kind == "fantasy_waivers"]
+    assert waiver_calls == [("nfl.l.1", ("QB",))]
+    assert any("Waiver QB" in w.value for w in at_unhedged.warning)
+
+    # Clicking Force Real-Time Sync clears both load_live_rosters_and_meta and load_league_waivers.
+    remote_fetches.clear()
+    _get_sync_button(at_unhedged).click().run()
+    assert not at_unhedged.exception
+    assert len([p for k, p in remote_fetches if k == "fantasy_pipeline"]) == 1
+    assert [p for k, p in remote_fetches if k == "fantasy_waivers"] == [("nfl.l.1", ("QB",))]

@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import logging
 import os
@@ -7,6 +8,9 @@ import pandas as pd
 from yahoo_oauth import OAuth2
 
 logger = logging.getLogger(__name__)
+
+MAX_SYNC_WORKERS = 4
+DEFAULT_WAIVER_POSITIONS = ("QB", "RB", "WR")
 
 ROSTER_COLUMNS = [
     "League",
@@ -245,7 +249,35 @@ def fetch_top_available_players(oauth, league_key, position="QB", count=4):
     return available
 
 
-def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None):
+def fetch_league_waivers(oauth_credentials, league_key, positions, count=3):
+    """Authenticates once and fetches top available waiver players for requested positions in parallel."""
+    if not league_key or not positions:
+        return {}
+
+    unique_positions = list(
+        dict.fromkeys(str(pos).strip() for pos in positions if str(pos).strip())
+    )
+    if not unique_positions:
+        return {}
+
+    oauth = get_authenticated_session(oauth_credentials)
+    max_workers = min(MAX_SYNC_WORKERS, len(unique_positions))
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_to_pos = {
+            executor.submit(
+                fetch_top_available_players, oauth, league_key, position=pos, count=count
+            ): pos
+            for pos in unique_positions
+        }
+        for future in concurrent.futures.as_completed(future_to_pos):
+            pos = future_to_pos[future]
+            results[pos] = future.result()
+
+    return {pos: results.get(pos, []) for pos in unique_positions}
+
+
+def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None, include_waivers=True):
     """Primary execution pipeline fetching all authenticated NFL leagues (or an optional allowlist)."""
     oauth = get_authenticated_session(oauth_credentials)
     allowlist = get_allowed_league_ids(allowed_league_ids)
@@ -258,9 +290,9 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None):
     data = response.json()
     teams_data = data["fantasy_content"]["users"]["0"]["user"][1]["games"]["0"]["game"][1]["teams"]
 
-    roster_rows = []
-    league_meta = {}
-    league_key_to_name = {}
+    team_entries = []
+    unique_leagues = []
+    seen_league_keys = set()
 
     for team_idx in range(teams_data.get("count", 0)):
         team = teams_data[str(team_idx)]["team"]
@@ -275,12 +307,59 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None):
         if allowlist and league_id not in allowlist:
             continue
 
+        team_entries.append((team, league_key, league_id, team_name))
+        if league_key not in seen_league_keys:
+            seen_league_keys.add(league_key)
+            unique_leagues.append((league_key, league_id))
+
+    details_by_league = {}
+    waivers_by_league = {league_key: {} for league_key, _ in unique_leagues}
+
+    if unique_leagues:
+        total_tasks = len(unique_leagues) * (
+            1 + (len(DEFAULT_WAIVER_POSITIONS) if include_waivers else 0)
+        )
+        max_workers = min(MAX_SYNC_WORKERS, total_tasks)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            detail_futures = {
+                executor.submit(
+                    fetch_league_details,
+                    oauth,
+                    league_key,
+                    fallback_name=f"League {league_id}",
+                ): league_key
+                for league_key, league_id in unique_leagues
+            }
+            waiver_futures = {}
+            if include_waivers:
+                for league_key, _ in unique_leagues:
+                    for pos in DEFAULT_WAIVER_POSITIONS:
+                        fut = executor.submit(
+                            fetch_top_available_players,
+                            oauth,
+                            league_key,
+                            position=pos,
+                            count=3,
+                        )
+                        waiver_futures[fut] = (league_key, pos)
+
+            for fut, league_key in detail_futures.items():
+                details_by_league[league_key] = fut.result()
+
+            for fut, (league_key, pos) in waiver_futures.items():
+                waivers_by_league[league_key][pos] = fut.result()
+
+    roster_rows = []
+    league_meta = {}
+    league_key_to_name = {}
+
+    for team, league_key, league_id, team_name in team_entries:
         if league_key in league_key_to_name:
             league_name = league_key_to_name[league_key]
         else:
             fallback_name = f"League {league_id}"
-            resolved_name, settings = fetch_league_details(
-                oauth, league_key, fallback_name=fallback_name
+            resolved_name, settings = details_by_league.get(
+                league_key, (fallback_name, dict(DEFAULT_LEAGUE_SETTINGS))
             )
             league_name = resolved_name
             if (
@@ -290,14 +369,19 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None):
                 league_name = f"{resolved_name} ({league_id})"
             league_key_to_name[league_key] = league_name
 
-            waiver_qbs = fetch_top_available_players(oauth, league_key, position="QB", count=3)
-            waiver_rbs = fetch_top_available_players(oauth, league_key, position="RB", count=3)
-            waiver_wrs = fetch_top_available_players(oauth, league_key, position="WR", count=3)
+            waivers = (
+                {
+                    pos: waivers_by_league.get(league_key, {}).get(pos, [])
+                    for pos in DEFAULT_WAIVER_POSITIONS
+                }
+                if include_waivers
+                else {}
+            )
             league_meta[league_name] = {
                 "league_key": league_key,
                 "league_id": league_id,
                 "settings": settings,
-                "waivers": {"QB": waiver_qbs, "RB": waiver_rbs, "WR": waiver_wrs},
+                "waivers": waivers,
             }
 
         roster_container = next(
