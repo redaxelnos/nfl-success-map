@@ -52,6 +52,17 @@ from fantasy_roster import (
     parse_bulk_roster_input,
     remove_manual_player,
 )
+from forecast_state import (
+    clamp_selected_week_for_bye,
+    handle_sidebar_team_change,
+    init_forecast_session_state,
+    queue_map_team_selection,
+    reset_forecast_controls_state,
+    resolve_live_weather_state,
+    sync_pending_team_and_forecast_state,
+    sync_week_from_sidebar,
+    sync_week_from_slate,
+)
 from nfl_utils import NFL_ABBR_MAP, clean_abbr, to_espn_abbr
 from slate_board import (
     DISPLAY_COLUMNS,
@@ -1761,46 +1772,26 @@ def resolve_clicked_team(map_state, teams_df):
 team_names = df_teams["team"].tolist()
 abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"], strict=False))
 
-if "selected_team" not in st.session_state:
-    st.session_state.selected_team = "Kansas City Chiefs"
-if "sidebar_team_select" not in st.session_state:
-    st.session_state.sidebar_team_select = st.session_state.selected_team
-if "selected_week" not in st.session_state:
-    st.session_state.selected_week = DEFAULT_WEEK
-if "slate_week" not in st.session_state:
-    st.session_state.slate_week = DEFAULT_WEEK
-if "inj_slider" not in st.session_state:
-    st.session_state.inj_slider = 0
-if "wea_slider" not in st.session_state:
-    st.session_state.wea_slider = 0
-if "trv_slider" not in st.session_state:
-    st.session_state.trv_slider = 0
-if "apply_live_weather" not in st.session_state:
-    st.session_state.apply_live_weather = False
+init_forecast_session_state(st.session_state, DEFAULT_WEEK)
 
-# Apply pending matchup row selection before instantiating any bound widgets
-_pending_selection = st.session_state.pop("_pending_slate_selection", None)
-if _pending_selection is not None:
-    _target_team, _target_week = _pending_selection
-    if _target_team in team_names:
-        st.session_state.selected_team = _target_team
-        st.session_state.sidebar_team_select = _target_team
-    if isinstance(_target_week, int) and 1 <= _target_week <= 18:
-        st.session_state.slate_week = _target_week
-        st.session_state.selected_week = _target_week
-elif st.session_state.sidebar_team_select != st.session_state.selected_team:
-    st.session_state.sidebar_team_select = st.session_state.selected_team
+# Apply pending matchup row / map selection before instantiating any bound widgets
+sync_pending_team_and_forecast_state(st.session_state, team_names)
 
 
 def on_sidebar_team_change():
-    st.session_state.selected_team = st.session_state.sidebar_team_select
+    handle_sidebar_team_change(st.session_state)
 
 
 def reset_forecast_controls():
-    st.session_state.inj_slider = 0
-    st.session_state.wea_slider = 0
-    st.session_state.trv_slider = 0
-    st.session_state.apply_live_weather = False
+    reset_forecast_controls_state(st.session_state)
+
+
+def on_sidebar_week_change():
+    sync_week_from_sidebar(st.session_state)
+
+
+def on_slate_week_change():
+    sync_week_from_slate(st.session_state)
 
 
 st.sidebar.header("Matchup & Vitals Hub")
@@ -1822,9 +1813,7 @@ else:
 if not available_weeks:
     available_weeks = list(range(1, 19))
 
-if st.session_state.selected_week not in available_weeks:
-    upcoming = [w for w in available_weeks if w >= st.session_state.selected_week]
-    st.session_state.selected_week = upcoming[0] if upcoming else available_weeks[-1]
+bye_week_notice = clamp_selected_week_for_bye(st.session_state, available_weeks)
 
 col_team_sel, col_week_sel = st.sidebar.columns([11, 9])
 with col_team_sel:
@@ -1840,6 +1829,12 @@ with col_week_sel:
         available_weeks,
         key="selected_week",
         format_func=lambda w: f"Wk {w}",
+        on_change=on_sidebar_week_change,
+    )
+
+if bye_week_notice is not None:
+    st.sidebar.caption(
+        f"Info: {st.session_state.selected_team} have a Week {bye_week_notice} bye; showing Week {selected_week}."
     )
 
 # Re-resolve active team row in case team changed via callback
@@ -2075,8 +2070,21 @@ inj_val = st.sidebar.slider(
     help="0 = healthy roster, 10 = severe starter attrition. Reduces adjusted playoff odds by 2.2% per point and shifts matchup win odds.",
 )
 
-live_weather_override = (
-    bool(st.session_state.get("apply_live_weather", False)) and weather_available
+apply_live_weather = st.sidebar.checkbox(
+    "Inject live weather penalty into odds",
+    key="apply_live_weather",
+    disabled=not weather_available,
+    help=(
+        "Unavailable while live stadium weather cannot be fetched."
+        if not weather_available
+        else "Replaces manual Weather Severity with the live Open-Meteo stadium weather penalty."
+    ),
+)
+live_weather_override, _ = resolve_live_weather_state(
+    apply_live_weather,
+    weather_available,
+    live_weather,
+    0,
 )
 wea_val = st.sidebar.slider(
     "Weather Severity (0-10 scale)",
@@ -2112,8 +2120,11 @@ if has_matchup:
     else:
         st.sidebar.caption("🏠 No travel distance for this matchup (still adjusts playoff odds).")
 
-active_wea_val = (
-    live_weather["penalty"] if (live_weather_override and live_weather is not None) else wea_val
+live_weather_override, active_wea_val = resolve_live_weather_state(
+    apply_live_weather,
+    weather_available,
+    live_weather,
+    wea_val,
 )
 
 
@@ -2139,16 +2150,6 @@ current_adjusted_score = df_teams.loc[df_teams["abbr"] == selected_abbr, "adjust
 with st.sidebar.container(border=True):
     st.metric("🎯 Adjusted Playoff Odds", f"{current_adjusted_score}%")
 st.sidebar.markdown(f"### 🎯 Adjusted Playoff Odds: {current_adjusted_score}%")
-apply_live_weather = st.sidebar.checkbox(
-    "Inject live weather penalty into odds",
-    key="apply_live_weather",
-    disabled=not weather_available,
-    help=(
-        "Unavailable while live stadium weather cannot be fetched."
-        if not weather_available
-        else "Replaces manual Weather Severity with the live Open-Meteo stadium weather penalty."
-    ),
-)
 
 with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=True):
     if has_matchup:
@@ -2222,10 +2223,11 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
         raw_home_prob = max(0.01, min(0.99, raw_home_prob))
         home_log_odds = math.log(raw_home_prob / (1.0 - raw_home_prob))
 
-        active_wea_val = (
-            live_weather["penalty"]
-            if (apply_live_weather and weather_available and live_weather is not None)
-            else wea_val
+        _, active_wea_val = resolve_live_weather_state(
+            apply_live_weather,
+            weather_available,
+            live_weather,
+            wea_val,
         )
 
         dist_penalty = (
@@ -2421,6 +2423,7 @@ if not full_slate_df.empty:
             available_slate_weeks,
             key="slate_week",
             format_func=lambda w: f"Week {w}",
+            on_change=on_slate_week_change,
         )
     with f_col2:
         min_edge_choice = st.selectbox(
@@ -2610,7 +2613,12 @@ if has_matchup:
     raw_home_prob = max(0.01, min(0.99, raw_home_prob))
     home_log_odds = math.log(raw_home_prob / (1.0 - raw_home_prob))
 
-    active_wea_val = live_weather["penalty"] if apply_live_weather else wea_val
+    _, active_wea_val = resolve_live_weather_state(
+        apply_live_weather,
+        weather_available,
+        live_weather,
+        wea_val,
+    )
 
     dist_penalty = (
         (min(actual_away_flight, 3000) / 500.0) * 0.08 * (1.0 + trv_val * 0.15)
@@ -3130,8 +3138,7 @@ with tab_map:
         ):
             st.session_state["last_map_click_signature"] = click_signature
             clicked_team = resolve_clicked_team(map_data, df_teams)
-            if clicked_team and clicked_team != st.session_state.selected_team:
-                st.session_state.selected_team = clicked_team
+            if queue_map_team_selection(st.session_state, clicked_team):
                 st.rerun()
 
     # Row 1: Schedule, Travel & Weather | Market Discrepancy & Spread Edge
