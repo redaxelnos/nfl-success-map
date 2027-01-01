@@ -194,6 +194,7 @@ def build_slate_summary_html(
     published_lines: int,
     actionable_edges: int,
     theme: str = "light",
+    ats_badge: str | None = None,
 ) -> str:
     """Build theme-adaptive Weekly Slate summary HTML inside an ARIA status live region.
 
@@ -205,25 +206,40 @@ def build_slate_summary_html(
     light_tokens = SLATE_SUMMARY_TOKENS["light"]
     dark_tokens = SLATE_SUMMARY_TOKENS["dark"]
     active_tokens = SLATE_SUMMARY_TOKENS[normalized]
+    light_badge = SLATE_EDGE_CELL_TOKENS["light"]
+    dark_badge = SLATE_EDGE_CELL_TOKENS["dark"]
 
     total_str = html.escape(str(total_games))
     published_str = html.escape(str(published_lines))
     actionable_str = html.escape(str(actionable_edges))
+    badge_html = ""
+    if ats_badge:
+        badge_html = (
+            '&nbsp;&nbsp;<span class="a11y-slate-divider" aria-hidden="true">|</span>&nbsp;&nbsp;'
+            f'<span class="a11y-slate-badge">{html.escape(str(ats_badge))}</span>'
+        )
 
     return (
         "<style>"
         f".a11y-slate-summary{{font-size:0.85rem;margin:0.15rem 0 0.65rem 0;"
         f"font-variant-numeric:tabular-nums;color:var(--text-color,{active_tokens['muted']});}}"
+        ".a11y-slate-summary .a11y-slate-badge{padding:0.1rem 0.45rem;border-radius:0.25rem;font-weight:600;}"
         f".a11y-slate-summary.a11y-theme-light{{color:{light_tokens['muted']};}}"
         f".a11y-slate-summary.a11y-theme-light strong{{color:var(--text-color,{light_tokens['text']});}}"
         f".a11y-slate-summary.a11y-theme-light .a11y-slate-divider{{color:{light_tokens['divider']};}}"
+        f".a11y-slate-summary.a11y-theme-light .a11y-slate-badge{{"
+        f"background-color:{light_badge['actionable_bg']};color:{light_badge['actionable_fg']};}}"
         f".a11y-slate-summary.a11y-theme-dark{{color:{dark_tokens['muted']};}}"
         f".a11y-slate-summary.a11y-theme-dark strong{{color:var(--text-color,{dark_tokens['text']});}}"
         f".a11y-slate-summary.a11y-theme-dark .a11y-slate-divider{{color:{dark_tokens['divider']};}}"
+        f".a11y-slate-summary.a11y-theme-dark .a11y-slate-badge{{"
+        f"background-color:{dark_badge['actionable_bg']};color:{dark_badge['actionable_fg']};}}"
         "@media (prefers-color-scheme: dark){"
         f".a11y-slate-summary:not(.a11y-theme-light){{color:{dark_tokens['muted']};}}"
         f".a11y-slate-summary:not(.a11y-theme-light) strong{{color:var(--text-color,{dark_tokens['text']});}}"
         f".a11y-slate-summary:not(.a11y-theme-light) .a11y-slate-divider{{color:{dark_tokens['divider']};}}"
+        f".a11y-slate-summary:not(.a11y-theme-light) .a11y-slate-badge{{"
+        f"background-color:{dark_badge['actionable_bg']};color:{dark_badge['actionable_fg']};}}"
         "}"
         "</style>"
         f'<div class="a11y-slate-summary a11y-theme-{normalized}" '
@@ -233,6 +249,7 @@ def build_slate_summary_html(
         f"<strong>{published_str}</strong> Published Lines"
         f'&nbsp;&nbsp;<span class="a11y-slate-divider" aria-hidden="true">|</span>&nbsp;&nbsp;'
         f"<strong>{actionable_str}</strong> Actionable Edges (&gt;= 2.0 pts)"
+        f"{badge_html}"
         "</div>"
     )
 

@@ -321,6 +321,14 @@ def test_build_slate_summary_html_has_live_region_and_theme_fallbacks():
 
     assert "a11y-theme-dark" in dark_html
     assert "<strong>8</strong> Games on Slate" in dark_html
+    assert "a11y-slate-badge" not in light_html.split("</style>", 1)[1]
+
+    badged_html = a11y_helpers.build_slate_summary_html(
+        16, 14, 5, theme="dark", ats_badge="Season ATS: 24-12 <66.7%>"
+    )
+    assert '<span class="a11y-slate-badge">Season ATS: 24-12 &lt;66.7%&gt;</span>' in badged_html
+    assert a11y_helpers.SLATE_EDGE_CELL_TOKENS["dark"]["actionable_bg"] in badged_html
+    assert a11y_helpers.SLATE_EDGE_CELL_TOKENS["dark"]["actionable_fg"] in badged_html
 
 
 def test_style_slate_edge_cell_handles_actionable_na_and_themes():
