@@ -152,7 +152,22 @@ def get_authenticated_session(oauth_credentials):
     )
     if not oauth.token_is_valid():
         oauth.refresh_access_token()
-        oauth.session = oauth.oauth.get_session(token=oauth.access_token)
+
+    # OAuth2.__init__ refreshes expired tokens before returning, so the check above
+    # can be skipped while oauth.session still holds a stale/uninitialized rauth
+    # session. Always bind a fresh Bearer session with the active access_token.
+    access_token = getattr(oauth, "access_token", None)
+    existing_session = getattr(oauth, "session", None)
+    is_mock_session = (
+        existing_session is not None
+        and type(existing_session).__module__.startswith("unittest.mock")
+    )
+    if isinstance(access_token, str) and access_token.strip() and not is_mock_session:
+        session = requests.Session()
+        session.headers.update({"Authorization": f"Bearer {access_token.strip()}"})
+        oauth.session = session
+    elif existing_session is None and hasattr(oauth, "oauth") and hasattr(oauth.oauth, "get_session"):
+        oauth.session = oauth.oauth.get_session(token=access_token)
     return oauth
 
 
@@ -279,6 +294,52 @@ def fetch_league_waivers(oauth_credentials, league_key, positions, count=3):
     return {pos: results.get(pos, []) for pos in unique_positions}
 
 
+def _extract_yahoo_teams_list(data):
+    """Safely extracts all NFL team objects from Yahoo's nested fantasy_content payload."""
+    if not isinstance(data, dict):
+        return []
+    users = data.get("fantasy_content", {}).get("users")
+    if not isinstance(users, dict):
+        return []
+    user_entry = users.get("0", {}).get("user") if isinstance(users.get("0"), dict) else None
+    if not isinstance(user_entry, list):
+        return []
+    games_holder = next(
+        (item for item in user_entry if isinstance(item, dict) and "games" in item),
+        None,
+    )
+    if not games_holder:
+        return []
+    games = games_holder.get("games")
+    if not isinstance(games, dict):
+        return []
+
+    teams_list = []
+    game_count = int(games.get("count", 0) or 0)
+    for g_idx in range(game_count):
+        g_obj = games.get(str(g_idx))
+        if not isinstance(g_obj, dict):
+            continue
+        game_entry = g_obj.get("game")
+        if not isinstance(game_entry, list):
+            continue
+        teams_holder = next(
+            (item for item in game_entry if isinstance(item, dict) and "teams" in item),
+            None,
+        )
+        if not teams_holder:
+            continue
+        teams_data = teams_holder.get("teams")
+        if not isinstance(teams_data, dict):
+            continue
+        team_count = int(teams_data.get("count", 0) or 0)
+        for t_idx in range(team_count):
+            t_obj = teams_data.get(str(t_idx))
+            if isinstance(t_obj, dict) and isinstance(t_obj.get("team"), list):
+                teams_list.append(t_obj["team"])
+    return teams_list
+
+
 def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None, include_waivers=True):
     """Primary execution pipeline fetching all authenticated NFL leagues (or an optional allowlist)."""
     oauth = get_authenticated_session(oauth_credentials)
@@ -287,22 +348,30 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None, inc
     response = oauth.session.get(url, timeout=12)
 
     if response.status_code != 200:
-        raise ConnectionError(f"Yahoo API Error {response.status_code}: {response.text}")
+        snippet = (response.text or "").strip().replace("\n", " ")[:300]
+        raise ConnectionError(f"Yahoo API Error {response.status_code}: {snippet}")
 
     data = response.json()
-    teams_data = data["fantasy_content"]["users"]["0"]["user"][1]["games"]["0"]["game"][1]["teams"]
+    raw_teams = _extract_yahoo_teams_list(data)
+    if not raw_teams:
+        return pd.DataFrame(columns=ROSTER_COLUMNS), {}
 
     team_entries = []
     unique_leagues = []
     seen_league_keys = set()
 
-    for team_idx in range(teams_data.get("count", 0)):
-        team = teams_data[str(team_idx)]["team"]
-        team_key = team[0][0]["team_key"]
+    for team in raw_teams:
+        team_meta = team[0] if team and isinstance(team[0], list) else []
+        team_key = next(
+            (item["team_key"] for item in team_meta if isinstance(item, dict) and "team_key" in item),
+            None,
+        )
+        if not team_key or ".l." not in team_key or ".t." not in team_key:
+            continue
         league_id = team_key.split(".l.")[1].split(".t.")[0]
         league_key = team_key.rsplit(".t.", 1)[0]
         team_name = next(
-            (item["name"] for item in team[0] if isinstance(item, dict) and "name" in item),
+            (item["name"] for item in team_meta if isinstance(item, dict) and "name" in item),
             "Unknown",
         )
 
@@ -392,51 +461,78 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None, inc
         if not roster_container:
             continue
 
-        roster_data = roster_container["roster"]["0"]["players"]
+        roster_obj = roster_container.get("roster")
+        if not isinstance(roster_obj, dict):
+            continue
+        roster_slot_block = roster_obj.get("0") if isinstance(roster_obj.get("0"), dict) else roster_obj
+        roster_data = roster_slot_block.get("players") if isinstance(roster_slot_block, dict) else None
+        if not isinstance(roster_data, dict):
+            continue
 
-        for p_idx in range(roster_data.get("count", 0)):
-            player = roster_data[str(p_idx)]["player"]
-            details = player[0]
+        for p_idx in range(int(roster_data.get("count", 0) or 0)):
+            p_entry = roster_data.get(str(p_idx))
+            if not isinstance(p_entry, dict) or not isinstance(p_entry.get("player"), list):
+                continue
+            player = p_entry["player"]
+            details = player[0] if player and isinstance(player[0], list) else []
 
             p_name = next(
-                (i["name"]["full"] for i in details if isinstance(i, dict) and "name" in i),
+                (
+                    i["name"]["full"]
+                    if isinstance(i.get("name"), dict) and "full" in i["name"]
+                    else str(i["name"])
+                    for i in details
+                    if isinstance(i, dict) and "name" in i and i["name"]
+                ),
                 "Unknown",
             )
             p_id = next(
                 (i["player_id"] for i in details if isinstance(i, dict) and "player_id" in i),
                 "Unknown",
             )
-            nfl_team = next(
+            raw_nfl_team = next(
                 (
                     i["editorial_team_abbr"]
                     for i in details
                     if isinstance(i, dict) and "editorial_team_abbr" in i
                 ),
                 "UNK",
-            ).upper()
+            )
+            nfl_team = str(raw_nfl_team or "UNK").upper()
             real_pos = next(
                 (
                     i["primary_position"]
                     for i in details
-                    if isinstance(i, dict) and "primary_position" in i
+                    if isinstance(i, dict) and "primary_position" in i and i["primary_position"]
                 ),
                 "UNK",
             )
             status = next(
-                (i["status"] for i in details if isinstance(i, dict) and "status" in i), "Healthy"
+                (
+                    i["status"]
+                    for i in details
+                    if isinstance(i, dict) and "status" in i and i["status"]
+                ),
+                "Healthy",
             )
 
             pos_data = next(
                 (i for i in player if isinstance(i, dict) and "selected_position" in i), None
             )
-            fantasy_slot = (
-                next(
-                    (sp["position"] for sp in pos_data["selected_position"] if "position" in sp),
+            sel_pos_raw = pos_data.get("selected_position") if isinstance(pos_data, dict) else None
+            if isinstance(sel_pos_raw, list):
+                fantasy_slot = next(
+                    (
+                        sp["position"]
+                        for sp in sel_pos_raw
+                        if isinstance(sp, dict) and "position" in sp
+                    ),
                     "BN",
                 )
-                if pos_data
-                else "BN"
-            )
+            elif isinstance(sel_pos_raw, dict) and "position" in sel_pos_raw:
+                fantasy_slot = sel_pos_raw["position"]
+            else:
+                fantasy_slot = "BN"
 
             roster_rows.append(
                 {

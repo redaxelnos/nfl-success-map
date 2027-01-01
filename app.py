@@ -1437,10 +1437,16 @@ def load_live_rosters_and_meta():
         RuntimeError,
         LookupError,
         TypeError,
-    ):
+    ) as exc:
+        import traceback
+
+        traceback.print_exc()
+        detail = str(exc).strip().replace("\n", " ")[:240]
         return feed_error(
             (pd.DataFrame(), {}),
-            error_message="Yahoo Fantasy roster feed is temporarily unavailable.",
+            error_message=f"Yahoo Fantasy roster feed error ({type(exc).__name__}): {detail}"
+            if detail
+            else f"Yahoo Fantasy roster feed error ({type(exc).__name__}).",
             source=source,
         )
 
@@ -3509,7 +3515,7 @@ with tab_perf:
                     )
                 else:
                     audit_raw["result"] = audit_raw["live_result"]
-                audit_raw.drop(columns=["live_result"], inplace=True)
+                audit_raw = audit_raw.drop(columns=["live_result"])
 
             # Alert if weekly_predictions.csv completed results lag DEFAULT_WEEK - 1
             if max_completed_week < DEFAULT_WEEK - 1:
