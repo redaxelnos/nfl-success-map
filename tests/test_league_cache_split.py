@@ -21,14 +21,26 @@ def load_app_functions():
 
     wanted_funcs = {
         "load_team_data",
+        "_read_nflverse_parquet_with_csv_fallback",
+        "load_official_schedules",
         "load_league_injuries",
+        "load_league_injuries_status",
         "load_team_headlines",
         "load_team_news",
         "fetch_espn_scoreboard",
         "get_live_game_data",
         "get_locked_nfl_teams",
+        "_load_nflverse_weekly_stats",
     }
-    wanted_assigns = {"NFL_ABBR_MAP", "CURRENT_YEAR", "_now"}
+    wanted_assigns = {
+        "NFL_ABBR_MAP",
+        "CURRENT_YEAR",
+        "_now",
+        "NFLVERSE_SCHEDULE_COLUMNS",
+        "NFLVERSE_INJURY_COLUMNS",
+        "NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS",
+        "NFLVERSE_WEEKLY_STATS_CSV_COLUMNS",
+    }
 
     selected_nodes = []
     for node in tree.body:
@@ -196,7 +208,10 @@ def test_decorator_configuration():
                         return kw.value.value
         return None
 
+    assert get_cache_ttl(funcs["load_official_schedules"]) == 3600
     assert get_cache_ttl(funcs["load_league_injuries"]) == 3600
+    assert get_cache_ttl(funcs["load_league_injuries_status"]) == 3600
+    assert get_cache_ttl(funcs["_load_nflverse_weekly_stats"]) == 3600
     assert get_cache_ttl(funcs["load_team_headlines"]) == 3600
     assert get_cache_ttl(funcs["fetch_espn_scoreboard"]) == 30
 
@@ -206,13 +221,20 @@ def test_decorator_configuration():
 
 
 def test_32_team_sweep_injuries_csv_downloaded_once(app_ns):
-    """Calling load_team_news for all 32 teams downloads injuries_{year}.csv exactly once."""
+    """Calling load_team_news for all 32 teams downloads projected injuries_{year}.parquet once."""
     abbrs = app_ns["load_team_data"]()["abbr"].tolist()
     assert len(abbrs) == 32
 
     year = app_ns["CURRENT_YEAR"]
+    parquet_calls = []
     csv_urls = []
     headline_urls = []
+
+    def fake_read_parquet(url, *args, **kwargs):
+        parquet_calls.append((str(url), kwargs.get("columns")))
+        df = _sample_injuries_df()
+        cols = kwargs.get("columns")
+        return df[list(cols)].copy() if cols is not None else df
 
     def fake_read_csv(url, *args, **kwargs):
         csv_urls.append(str(url))
@@ -227,6 +249,7 @@ def test_32_team_sweep_injuries_csv_downloaded_once(app_ns):
         return resp
 
     with (
+        patch.object(pd, "read_parquet", side_effect=fake_read_parquet),
         patch.object(pd, "read_csv", side_effect=fake_read_csv),
         patch.object(requests, "get", side_effect=fake_get),
     ):
@@ -234,8 +257,10 @@ def test_32_team_sweep_injuries_csv_downloaded_once(app_ns):
             res = app_ns["load_team_news"](abbr, year)
             assert set(res.keys()) == {"injuries", "news"}
 
-    injury_csv_calls = [u for u in csv_urls if f"injuries_{year}.csv" in u]
-    assert len(injury_csv_calls) == 1
+    assert len(parquet_calls) == 1
+    assert f"injuries_{year}.parquet" in parquet_calls[0][0]
+    assert parquet_calls[0][1] == list(app_ns["NFLVERSE_INJURY_COLUMNS"])
+    assert csv_urls == []
     assert len(headline_urls) == 32
     assert any("/teams/WSH/news" in u for u in headline_urls)
     assert not any("/teams/WAS/news" in u for u in headline_urls)
@@ -283,7 +308,8 @@ def test_load_team_news_regression_normal_alias_and_failures(app_ns):
         return resp
 
     with (
-        patch.object(pd, "read_csv", return_value=_sample_injuries_df()),
+        patch.object(pd, "read_parquet", return_value=_sample_injuries_df()),
+        patch.object(pd, "read_csv", side_effect=AssertionError("Unexpected CSV fallback")),
         patch.object(requests, "get", side_effect=fake_get),
     ):
         kc = app_ns["load_team_news"]("KC", year)
@@ -309,9 +335,10 @@ def test_load_team_news_regression_normal_alias_and_failures(app_ns):
             "✅ No active impact injuries reported (or injury feed unavailable)."
         ]
 
-    # Network failure fallbacks
+    # Network failure fallbacks (both Parquet and CSV fail)
     st.cache_data.clear()
     with (
+        patch.object(pd, "read_parquet", side_effect=RuntimeError("parquet down")),
         patch.object(pd, "read_csv", side_effect=RuntimeError("csv down")),
         patch.object(requests, "get", side_effect=requests.RequestException("espn down")),
     ):
@@ -388,12 +415,12 @@ def test_cached_objects_not_mutated_and_cache_clear_refetches(app_ns):
     resp = MagicMock()
     resp.json.return_value = raw_payload
 
-    csv_count = 0
+    parquet_count = 0
     req_count = 0
 
-    def fake_read_csv(*args, **kwargs):
-        nonlocal csv_count
-        csv_count += 1
+    def fake_read_parquet(*args, **kwargs):
+        nonlocal parquet_count
+        parquet_count += 1
         return _sample_injuries_df()
 
     def fake_get(url, *args, **kwargs):
@@ -402,7 +429,8 @@ def test_cached_objects_not_mutated_and_cache_clear_refetches(app_ns):
         return resp
 
     with (
-        patch.object(pd, "read_csv", side_effect=fake_read_csv),
+        patch.object(pd, "read_parquet", side_effect=fake_read_parquet),
+        patch.object(pd, "read_csv", side_effect=AssertionError("Unexpected CSV fallback")),
         patch.object(requests, "get", side_effect=fake_get),
     ):
         cached_inj = app_ns["load_league_injuries"](year)
@@ -422,12 +450,206 @@ def test_cached_objects_not_mutated_and_cache_clear_refetches(app_ns):
         app_ns["get_locked_nfl_teams"](year, week)
         assert cached_sb == payload_snapshot
 
-        assert csv_count == 1
+        assert parquet_count == 1
         sb_before_clear = req_count
 
         # Force Real-Time Sync calls st.cache_data.clear()
         st.cache_data.clear()
         app_ns["load_team_news"]("KC", year)
         app_ns["get_live_game_data"]("KC", week)
-        assert csv_count == 2
+        assert parquet_count == 2
         assert req_count > sb_before_clear
+
+
+def test_nflverse_loaders_request_projected_parquet_with_exact_columns(app_ns):
+    """All nflverse loaders request projected Parquet assets with exact column allowlists."""
+    year = app_ns["CURRENT_YEAR"]
+    parquet_calls = []
+
+    sample_sched = pd.DataFrame(
+        [
+            {
+                "game_id": f"{year}_01_LA_WSH",
+                "season": year,
+                "game_type": "REG",
+                "week": 1,
+                "home_team": "WSH",
+                "away_team": "LA",
+                "result": 3.0,
+                "spread_line": -2.5,
+                "unused_col": "drop_me",
+            },
+            {
+                "game_id": f"{year}_19_KC_BUF",
+                "season": year,
+                "game_type": "POST",
+                "week": 19,
+                "home_team": "KC",
+                "away_team": "BUF",
+                "result": 7.0,
+                "spread_line": -1.5,
+                "unused_col": "drop_me",
+            },
+        ]
+    )
+    sample_weekly = pd.DataFrame(
+        [
+            {
+                "season_type": "REG",
+                "player_display_name": "Patrick Mahomes",
+                "fantasy_points_ppr": 24.5,
+                "team": "KC",
+                "position": "QB",
+                "week": 1,
+                "passing_yards": 310,
+            }
+        ]
+    )
+
+    def fake_read_parquet(url, *args, **kwargs):
+        cols = kwargs.get("columns")
+        parquet_calls.append((str(url), cols))
+        assert cols is not None, f"Missing column projection for {url}"
+        if "schedules/games.parquet" in str(url):
+            return sample_sched[list(cols)].copy()
+        if f"injuries/injuries_{year}.parquet" in str(url):
+            return _sample_injuries_df()[list(cols)].copy()
+        if f"stats_player/stats_player_week_{year}.parquet" in str(url):
+            return sample_weekly[list(cols)].copy()
+        raise AssertionError(f"Unexpected Parquet URL: {url}")
+
+    with (
+        patch.object(pd, "read_parquet", side_effect=fake_read_parquet),
+        patch.object(pd, "read_csv", side_effect=AssertionError("Unexpected CSV fallback")),
+    ):
+        sched_res = app_ns["load_official_schedules"](year)
+        inj_df = app_ns["load_league_injuries"](year)
+        inj_status = app_ns["load_league_injuries_status"](year)
+        weekly_df = app_ns["_load_nflverse_weekly_stats"](year)
+
+    assert sched_res["status"] == "ok"
+    assert list(sched_res["data"].columns) == list(app_ns["NFLVERSE_SCHEDULE_COLUMNS"])
+    assert len(sched_res["data"]) == 1
+    assert sched_res["data"].iloc[0]["home_team"] == "WAS"
+    assert sched_res["data"].iloc[0]["away_team"] == "LAR"
+
+    assert list(inj_df.columns) == list(app_ns["NFLVERSE_INJURY_COLUMNS"])
+    assert inj_status["status"] == "ok"
+    assert list(inj_status["data"].columns) == list(app_ns["NFLVERSE_INJURY_COLUMNS"])
+    assert list(weekly_df.columns) == list(app_ns["NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS"])
+
+    assert parquet_calls == [
+        (
+            "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.parquet",
+            list(app_ns["NFLVERSE_SCHEDULE_COLUMNS"]),
+        ),
+        (
+            f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.parquet",
+            list(app_ns["NFLVERSE_INJURY_COLUMNS"]),
+        ),
+        (
+            f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.parquet",
+            list(app_ns["NFLVERSE_INJURY_COLUMNS"]),
+        ),
+        (
+            f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{year}.parquet",
+            list(app_ns["NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS"]),
+        ),
+    ]
+
+
+def test_nflverse_loaders_fallback_to_filtered_csv_when_parquet_fails(app_ns):
+    """When Parquet fails, all loaders fall back to CSV with callable usecols projection."""
+    year = app_ns["CURRENT_YEAR"]
+    csv_calls = []
+
+    sample_sched = pd.DataFrame(
+        [
+            {
+                "game_id": f"{year}_01_BUF_KC",
+                "season": year,
+                "game_type": "REG",
+                "week": 1,
+                "home_team": "KC",
+                "away_team": "BUF",
+                "result": 3.0,
+                "spread_line": 2.5,
+                "gameday": f"{year}-09-08",
+                "home_score": 27,
+            }
+        ]
+    )
+    sample_inj = _sample_injuries_df().assign(gsis_id="00-001", extra_unused="x")
+    sample_weekly_legacy = pd.DataFrame(
+        [
+            {
+                "season_type": "REG",
+                "player_name": "P.Mahomes",
+                "fantasy_points": 21.0,
+                "recent_team": "KC",
+                "position": "QB",
+                "week": 1,
+                "passing_yards": 300,
+                "rushing_yards": 25,
+            }
+        ]
+    )
+
+    def _apply_usecols(df, usecols):
+        assert callable(usecols), "CSV fallback must pass a callable usecols filter"
+        return df[[c for c in df.columns if usecols(c)]].copy()
+
+    def fake_read_csv(url, *args, **kwargs):
+        url_str = str(url)
+        usecols = kwargs.get("usecols")
+        csv_calls.append((url_str, usecols))
+        if "nflverse-data/releases/download/schedules/games.csv" in url_str:
+            raise OSError("primary games.csv unavailable")
+        if "nfldata/master/data/games.csv" in url_str:
+            return _apply_usecols(sample_sched, usecols)
+        if f"injuries_{year}.csv" in url_str:
+            return _apply_usecols(sample_inj, usecols)
+        if f"stats_player_week_{year}.csv" in url_str:
+            raise OSError("current season weekly csv unavailable")
+        if f"stats_player_week_{year - 1}.csv" in url_str:
+            return _apply_usecols(sample_weekly_legacy, usecols)
+        raise AssertionError(f"Unexpected CSV URL: {url_str}")
+
+    with (
+        patch.object(pd, "read_parquet", side_effect=OSError("parquet 404")),
+        patch.object(pd, "read_csv", side_effect=fake_read_csv),
+    ):
+        sched_res = app_ns["load_official_schedules"](year)
+        inj_df = app_ns["load_league_injuries"](year)
+        inj_status = app_ns["load_league_injuries_status"](year)
+        weekly_df = app_ns["_load_nflverse_weekly_stats"](year)
+
+    assert sched_res["status"] == "ok"
+    assert set(sched_res["data"].columns) == set(app_ns["NFLVERSE_SCHEDULE_COLUMNS"])
+    assert "gameday" not in sched_res["data"].columns
+    assert "home_score" not in sched_res["data"].columns
+
+    assert set(inj_df.columns) == set(app_ns["NFLVERSE_INJURY_COLUMNS"])
+    assert "gsis_id" not in inj_df.columns
+    assert inj_status["status"] == "ok"
+    assert set(inj_status["data"].columns) == set(app_ns["NFLVERSE_INJURY_COLUMNS"])
+
+    # Legacy weekly CSV columns are preserved while unused stats columns are filtered out.
+    assert set(weekly_df.columns) == {
+        "season_type",
+        "player_name",
+        "fantasy_points",
+        "recent_team",
+        "position",
+        "week",
+    }
+    assert "passing_yards" not in weekly_df.columns
+    assert "rushing_yards" not in weekly_df.columns
+
+    # Verify fallback hit both games.csv URLs, injuries_{year}.csv, and year -> year-1 weekly CSVs.
+    called_urls = [u for u, _ in csv_calls]
+    assert any("nflverse-data/releases/download/schedules/games.csv" in u for u in called_urls)
+    assert any("nfldata/master/data/games.csv" in u for u in called_urls)
+    assert any(f"injuries_{year}.csv" in u for u in called_urls)
+    assert any(f"stats_player_week_{year}.csv" in u for u in called_urls)
+    assert any(f"stats_player_week_{year - 1}.csv" in u for u in called_urls)
