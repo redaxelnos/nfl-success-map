@@ -532,5 +532,5 @@ def test_requirements_txt_unchanged():
         "requests",
         "folium",
         "streamlit-folium",
-        "yfpy",
     }.issubset(pinned_packages)
+    assert "yfpy" not in pinned_packages

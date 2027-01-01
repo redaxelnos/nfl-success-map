@@ -40,5 +40,4 @@ dependencies = [
     "streamlit",
     "streamlit-folium",
     "yahoo_oauth",
-    "yfpy",
 ]
