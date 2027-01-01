@@ -44,18 +44,26 @@ from ats_audit import (
     summarize_team_ats,
 )
 from fantasy_roster import (
+    DEFAULT_SCORING_FORMAT,
     DEMO_LEAGUE_NAME,
     MANUAL_LEAGUE_NAME,
+    SCORING_FORMATS,
     VALID_HEALTH_STATUSES,
     VALID_SLOTS,
     add_manual_player,
+    adjust_fallback_ppg,
     apply_bulk_roster_import,
     build_demo_roster,
     build_manual_roster_df,
     build_player_catalog_from_weekly,
     build_sleeper_roster_df,
+    compute_scoring_points_series,
+    evaluate_bye_week_starters,
     get_demo_roster_entries,
+    get_eligible_slots_for_pos,
     get_fallback_player_catalog,
+    get_opponent_matchup_info,
+    normalize_scoring_format,
     parse_bulk_roster_input,
     remove_manual_player,
 )
@@ -991,6 +999,8 @@ NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS = (
     "season_type",
     "player_display_name",
     "fantasy_points_ppr",
+    "fantasy_points",
+    "receptions",
     "team",
     "position",
     "week",
@@ -1002,6 +1012,7 @@ NFLVERSE_WEEKLY_STATS_CSV_COLUMNS = frozenset(
         "player_name",
         "fantasy_points_ppr",
         "fantasy_points",
+        "receptions",
         "recent_team",
         "team",
         "position",
@@ -1718,6 +1729,12 @@ def _load_nflverse_weekly_stats(year):
     )
 
 
+@st.cache_data(ttl=3600)
+def load_real_ppg_baselines(year, scoring_format=DEFAULT_SCORING_FORMAT):
+    """Extracts live Fantasy PPG directly from nflverse's cached stats_player release."""
+    fmt = normalize_scoring_format(scoring_format)
+    weekly_df = _load_nflverse_weekly_stats(year)
+    if weekly_df.empty:
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_real_ppg_baselines(year):
     """Extracts live Fantasy PPG directly from nflverse's active stats_player release."""
@@ -1729,19 +1746,44 @@ def load_real_ppg_baselines(year):
     if "season_type" in df.columns:
         df = df[df["season_type"] == "REG"]
     name_col = "player_display_name" if "player_display_name" in df.columns else "player_name"
-    pts_col = "fantasy_points_ppr" if "fantasy_points_ppr" in df.columns else "fantasy_points"
-    if name_col in df.columns and pts_col in df.columns:
+    pts_series = compute_scoring_points_series(df, scoring_format=fmt)
+    if name_col in df.columns and pts_series is not None:
+        df["_scored_pts"] = pts_series
+        df = df.dropna(subset=["_scored_pts"])
+        if df.empty:
+            return {}
         df["clean_name"] = df[name_col].apply(clean_player_name)
         counts = df.groupby("clean_name").size()
         min_games = 3 if (counts >= 3).any() else 1
         valid = counts[counts >= min_games].index
         filtered = df[df["clean_name"].isin(valid)]
-        ppg_dict = filtered.groupby("clean_name")[pts_col].mean().to_dict()
+        ppg_dict = filtered.groupby("clean_name")["_scored_pts"].mean().to_dict()
         if ppg_dict:
             return ppg_dict
     return {}
 
 
+@st.cache_data(ttl=3600)
+def load_nflverse_player_catalog(year, scoring_format=DEFAULT_SCORING_FORMAT):
+    """Builds a searchable player catalog (plus 32 NFL team defenses) from nflverse weekly stats."""
+    fmt = normalize_scoring_format(scoring_format)
+    weekly_df = _load_nflverse_weekly_stats(year)
+    if weekly_df.empty:
+        return get_fallback_player_catalog(df_teams, scoring_format=fmt)
+    return build_player_catalog_from_weekly(
+        weekly_df, clean_player_name, df_teams=df_teams, scoring_format=fmt
+    )
+
+
+def get_opponent_def_rank(team_abbr, week, sched_df, team_data_dict, fallback_sched_df=None):
+    """Resolves opponent label, defensive rank, and explicit bye-week flag for a team and week."""
+    return get_opponent_matchup_info(
+        team_abbr,
+        week,
+        sched_df,
+        team_data_dict,
+        fallback_sched_df=fallback_sched_df,
+    )
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_nflverse_player_catalog(year):
     """Builds a searchable player catalog (plus 32 NFL team defenses) from nflverse weekly stats."""
@@ -1771,9 +1813,23 @@ def get_opponent_def_rank(team_abbr, week, sched_df, team_data_dict):
 
 
 def get_algorithmic_projection(
-    player, nfl_team, pos, status, ppg_dict, week, sched_df, team_data_dict
+    player,
+    nfl_team,
+    pos,
+    status,
+    ppg_dict,
+    week,
+    sched_df,
+    team_data_dict,
+    fallback_sched_df=None,
+    scoring_format=DEFAULT_SCORING_FORMAT,
 ):
     cleaned_player = clean_player_name(player)
+    matchup = get_opponent_def_rank(
+        nfl_team, week, sched_df, team_data_dict, fallback_sched_df=fallback_sched_df
+    )
+    if matchup["is_bye"] or status in ["O", "IR", "D", "IR-R", "PUP", "SUSP"]:
+        return 0.0
 
     if cleaned_player in ppg_dict:
         val = ppg_dict[cleaned_player]
@@ -1796,13 +1852,10 @@ def get_algorithmic_projection(
         ]
         if cleaned_player in elites:
             val += 7.0
+        val = adjust_fallback_ppg(val, pos, scoring_format=scoring_format)
 
-    opp_def_rank = get_opponent_def_rank(nfl_team.upper(), week, sched_df, team_data_dict)
-    matchup_shift = (opp_def_rank - 16) * 0.15
+    matchup_shift = (matchup["def_rank"] - 16) * 0.15
     val += matchup_shift
-
-    if status in ["O", "IR", "D", "IR-R", "PUP", "SUSP"]:
-        val = 0.0
 
     return max(0.0, round(val, 1))
 
@@ -4115,6 +4168,9 @@ if tab_fantasy is not None:
                 f"Live data was recently refreshed. Please wait {sync_cooldown_remaining}s before syncing again."
             )
 
+        if "fantasy_scoring_format" not in st.session_state:
+            st.session_state.fantasy_scoring_format = DEFAULT_SCORING_FORMAT
+
         nflverse_stats_res = _load_nflverse_weekly_stats(CURRENT_YEAR)
         if nflverse_stats_res.is_error:
             st.warning(
@@ -4135,6 +4191,10 @@ if tab_fantasy is not None:
             roster_res = feed_empty((pd.DataFrame(), {}), source="Yahoo Fantasy Rosters")
             live_roster_df, live_league_metadata = pd.DataFrame(), {}
 
+        # Initialize fantasy mode in session_state
+        if fantasy_authorized and not live_roster_df.empty:
+            default_fantasy_mode = "yahoo"
+        elif yahoo_creds_present or yahoo_auth_configured:
         # Initialize fantasy mode & manual roster in session_state
         if yahoo_creds_present or yahoo_auth_configured:
             default_fantasy_mode = "yahoo"
@@ -4143,11 +4203,6 @@ if tab_fantasy is not None:
 
         if "fantasy_roster_mode" not in st.session_state:
             st.session_state.fantasy_roster_mode = default_fantasy_mode
-        if "manual_roster_entries" not in st.session_state:
-            st.session_state.manual_roster_entries = get_demo_roster_entries(
-                ppg_dict=real_ppg_data,
-                player_catalog=player_catalog,
-            )
 
         def _set_fantasy_mode(target_mode):
             st.session_state.fantasy_roster_mode = target_mode
@@ -4165,6 +4220,64 @@ if tab_fantasy is not None:
             return "Live Yahoo Sync" if yahoo_creds_present else "Live Yahoo Sync · Setup"
 
         roster_mode_options = ["demo", "manual", "sleeper", "yahoo"]
+        col_mode_ctrl, col_scoring_ctrl = st.columns([2.0, 1.2])
+        with col_mode_ctrl:
+            if hasattr(st, "segmented_control"):
+                if "fantasy_mode_switcher" not in st.session_state:
+                    st.session_state.fantasy_mode_switcher = st.session_state.fantasy_roster_mode
+                picked_mode = st.segmented_control(
+                    "Roster Source Mode",
+                    options=roster_mode_options,
+                    format_func=_format_mode_label,
+                    label_visibility="collapsed",
+                    key="fantasy_mode_switcher",
+                )
+                if picked_mode is not None:
+                    st.session_state.fantasy_roster_mode = picked_mode
+            else:
+                st.session_state.fantasy_roster_mode = st.radio(
+                    "Roster Source Mode",
+                    options=roster_mode_options,
+                    index=roster_mode_options.index(st.session_state.fantasy_roster_mode),
+                    format_func=_format_mode_label,
+                    horizontal=True,
+                    label_visibility="collapsed",
+                )
+
+        with col_scoring_ctrl:
+            if hasattr(st, "segmented_control"):
+                if "fantasy_scoring_switcher" not in st.session_state:
+                    st.session_state.fantasy_scoring_switcher = (
+                        st.session_state.fantasy_scoring_format
+                    )
+                picked_scoring = st.segmented_control(
+                    "Scoring Format",
+                    options=list(SCORING_FORMATS),
+                    label_visibility="collapsed",
+                    key="fantasy_scoring_switcher",
+                )
+                if picked_scoring is not None:
+                    st.session_state.fantasy_scoring_format = picked_scoring
+            else:
+                st.session_state.fantasy_scoring_format = st.radio(
+                    "Scoring Format",
+                    options=list(SCORING_FORMATS),
+                    index=list(SCORING_FORMATS).index(st.session_state.fantasy_scoring_format),
+                    horizontal=True,
+                    label_visibility="collapsed",
+                )
+
+        active_scoring_format = normalize_scoring_format(st.session_state.fantasy_scoring_format)
+        real_ppg_data = load_real_ppg_baselines(CURRENT_YEAR, scoring_format=active_scoring_format)
+        player_catalog = load_nflverse_player_catalog(
+            CURRENT_YEAR, scoring_format=active_scoring_format
+        )
+
+        if "manual_roster_entries" not in st.session_state:
+            st.session_state.manual_roster_entries = get_demo_roster_entries(
+                ppg_dict=real_ppg_data,
+                player_catalog=player_catalog,
+                scoring_format=active_scoring_format,
         if hasattr(st, "segmented_control"):
             if "fantasy_mode_switcher" not in st.session_state:
                 st.session_state.fantasy_mode_switcher = st.session_state.fantasy_roster_mode
@@ -4197,12 +4310,13 @@ if tab_fantasy is not None:
             active_roster_df, active_league_metadata = build_demo_roster(
                 ppg_dict=real_ppg_data,
                 player_catalog=player_catalog,
+                scoring_format=active_scoring_format,
             )
             selected_league = DEMO_LEAGUE_NAME
             col_demo_info, col_demo_cta = st.columns([3.5, 1])
             with col_demo_info:
                 st.caption(
-                    "Instant zero-auth preview powered by live public **nflverse** PPR PPG baselines and matchup defensive rankings."
+                    f"Instant zero-auth preview powered by live public **nflverse** {active_scoring_format} PPG baselines and matchup defensive rankings."
                 )
             with col_demo_cta:
                 st.button(
@@ -4260,6 +4374,7 @@ if tab_fantasy is not None:
                         st.session_state.manual_roster_entries = get_demo_roster_entries(
                             ppg_dict=real_ppg_data,
                             player_catalog=player_catalog,
+                            scoring_format=active_scoring_format,
                         )
                         st.rerun()
 
@@ -4629,6 +4744,27 @@ if tab_fantasy is not None:
                 locked_nfl_teams if active_mode in ("yahoo", "sleeper") else set()
             )
 
+            fallback_sched_df = pd.DataFrame()
+            fallback_sched_path = "weekly_predictions.csv"
+            if os.path.exists(fallback_sched_path):
+                try:
+                    fallback_sched_df = load_weekly_predictions(
+                        fallback_sched_path, os.stat(fallback_sched_path).st_mtime_ns
+                    )
+                except Exception:  # noqa: BLE001
+                    fallback_sched_df = pd.DataFrame()
+
+            matchup_infos = league_roster["NFL_Team"].apply(
+                lambda team: get_opponent_def_rank(
+                    team,
+                    selected_week,
+                    official_schedule,
+                    team_dict,
+                    fallback_sched_df=fallback_sched_df,
+                )
+            )
+            league_roster["Opponent"] = matchup_infos.apply(lambda info: info["opponent"])
+            league_roster["Is_Bye"] = matchup_infos.apply(lambda info: bool(info["is_bye"]))
             league_roster["Matchup_Proj"] = league_roster.apply(
                 lambda r: get_algorithmic_projection(
                     r["Player"],
@@ -4639,6 +4775,8 @@ if tab_fantasy is not None:
                     selected_week,
                     official_schedule,
                     team_dict,
+                    fallback_sched_df=fallback_sched_df,
+                    scoring_format=active_scoring_format,
                 ),
                 axis=1,
             )
@@ -4654,6 +4792,7 @@ if tab_fantasy is not None:
             display_cols = [
                 "Fantasy_Slot",
                 "Player",
+                "Opponent",
                 "Matchup_Proj",
                 "Real_Pos",
                 "NFL_Team",
@@ -4662,6 +4801,7 @@ if tab_fantasy is not None:
             display_rename = {
                 "Fantasy_Slot": "Slot",
                 "Player": "Player",
+                "Opponent": "Opponent",
                 "Matchup_Proj": "Matchup Proj",
                 "Real_Pos": "Pos",
                 "NFL_Team": "Team",
@@ -4696,11 +4836,40 @@ if tab_fantasy is not None:
                     )
 
                 with col_directives:
+                    st.subheader(
+                        f"Algorithmic Decision Matrix & Directives (Week {selected_week} · {active_scoring_format})"
                     render_section_heading(
                         f"Algorithmic Decision Matrix & Directives (Week {selected_week})",
                         level=3,
                     )
                     directives_issued = False
+
+                    bye_alerts = evaluate_bye_week_starters(
+                        starters,
+                        bench,
+                        waiver_pool=waiver_pool,
+                        locked_teams=effective_locked_teams,
+                        week=selected_week,
+                        sched_df=official_schedule,
+                        team_data_dict=team_dict,
+                        fallback_sched_df=fallback_sched_df,
+                    )
+                    if bye_alerts:
+                        directives_issued = True
+                        for alert in bye_alerts:
+                            repl = alert["Replacement"]
+                            if repl is not None:
+                                st.error(
+                                    f"🚨 **URGENT: Bye-Week Starter Detected**\n\n"
+                                    f"- **Active Starter on Bye:** **{alert['Starter_Player']} ({alert['NFL_Team']})** is on **BYE** in your **{alert['Fantasy_Slot']}** slot (Matchup Proj: `0.0` pts).\n"
+                                    f"- **Recommended Swap:** Start **{repl['Player']} ({repl['NFL_Team']})** ({repl['Opponent']}, Matchup Proj: **{repl['Matchup_Proj']}** pts) from your bench immediately."
+                                )
+                            else:
+                                st.error(
+                                    f"🚨 **URGENT: Bye-Week Starter Detected**\n\n"
+                                    f"- **Active Starter on Bye:** **{alert['Starter_Player']} ({alert['NFL_Team']})** is on **BYE** in your **{alert['Fantasy_Slot']}** slot (Matchup Proj: `0.0` pts) with **0 active bench replacements**.\n"
+                                    f"- **Waiver Directive:** Add active waiver target {', '.join(alert['Waiver_Targets'])} before kickoff to avoid an automatic zero."
+                                )
 
                     max_ir = league_limits.get("IR", 1)
                     ir_occupied_players = league_roster[
@@ -4739,10 +4908,12 @@ if tab_fantasy is not None:
 
                     benched_skill = bench[
                         (bench["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"]))
+                        & (~bench["Is_Bye"])
                         & (bench["Matchup_Proj"] > 0)
                     ]
                     starters_skill = starters[
-                        starters["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"])
+                        (starters["Real_Pos"].isin(["QB", "RB", "WR", "TE", "K", "DEF"]))
+                        & (~starters["Is_Bye"])
                     ]
 
                     start_sit_moves = []
@@ -4751,21 +4922,7 @@ if tab_fantasy is not None:
                             continue
 
                         b_val = bench_p["Matchup_Proj"]
-
-                        if bench_p["Real_Pos"] == "QB":
-                            valid_slots = ["QB", "S-FLEX"]
-                        elif bench_p["Real_Pos"] == "RB":
-                            valid_slots = ["RB", "W/R/T", "W/R", "FLEX"]
-                        elif bench_p["Real_Pos"] == "WR":
-                            valid_slots = ["WR", "W/R/T", "W/R", "FLEX"]
-                        elif bench_p["Real_Pos"] == "TE":
-                            valid_slots = ["TE", "W/R/T", "FLEX"]
-                        elif bench_p["Real_Pos"] == "K":
-                            valid_slots = ["K"]
-                        elif bench_p["Real_Pos"] == "DEF":
-                            valid_slots = ["DEF"]
-                        else:
-                            valid_slots = []
+                        valid_slots = get_eligible_slots_for_pos(bench_p["Real_Pos"])
 
                         eligible_starters = starters_skill[
                             (starters_skill["Fantasy_Slot"].isin(valid_slots))
@@ -4810,7 +4967,9 @@ if tab_fantasy is not None:
                                 )
                                 seen_starters.add(move["Starter_Player"])
 
-                    injured_starters = starters[starters["Health_Status"].isin(["Q", "D", "O"])]
+                    injured_starters = starters[
+                        (starters["Health_Status"].isin(["Q", "D", "O"])) & (~starters["Is_Bye"])
+                    ]
                     if not injured_starters.empty:
                         directives_issued = True
                         unhedged_missing_positions = []
@@ -4834,7 +4993,7 @@ if tab_fantasy is not None:
                                 continue
 
                             pos = s["Real_Pos"]
-                            pos_bench = bench[bench["Real_Pos"] == pos]
+                            pos_bench = bench[(bench["Real_Pos"] == pos) & (~bench["Is_Bye"])]
 
                             pool = waiver_pool.get(pos, [])
                             waiver_recommendations = (
@@ -4844,6 +5003,10 @@ if tab_fantasy is not None:
                             )
 
                             if pos_bench.empty:
+                                st.warning(
+                                    f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**\n\n"
+                                    f"- **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 active backup {pos}s** rostered.\n"
+                                    f"- **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
                                 render_bulleted_alert(
                                     "warning",
                                     f"ACTION REQUIRED: Critical {pos} Fragility",

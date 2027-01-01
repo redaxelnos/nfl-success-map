@@ -544,6 +544,8 @@ def test_nflverse_loaders_request_projected_parquet_with_exact_columns(app_ns):
                 "season_type": "REG",
                 "player_display_name": "Patrick Mahomes",
                 "fantasy_points_ppr": 24.5,
+                "fantasy_points": 24.5,
+                "receptions": 0,
                 "team": "KC",
                 "position": "QB",
                 "week": 1,
