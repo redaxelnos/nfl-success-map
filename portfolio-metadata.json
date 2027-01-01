@@ -1,0 +1,14 @@
+{
+  "description": "Interactive Streamlit and Folium NFL matchup, travel, and machine-learning forecasting dashboard with weekly ATS audits and Sleeper/Yahoo fantasy roster intelligence.",
+  "topics": [
+    "python",
+    "streamlit",
+    "nfl",
+    "sports-analytics",
+    "machine-learning",
+    "folium"
+  ],
+  "homepage_url": "https://nfl-success-map-6jraysbtpjlwzniacjks39.streamlit.app/",
+  "entrypoint": "app.py",
+  "live_demo_status": "live"
+}
