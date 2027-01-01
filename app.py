@@ -27,6 +27,15 @@ from a11y_helpers import (
     render_accessible_map,
     render_hidden_analytics_iframe,
 )
+from ats_audit import (
+    build_edge_tier_table,
+    build_weekly_ats_trend,
+    deduplicate_predictions,
+    format_slate_ats_badge,
+    grade_predictions_ats,
+    summarize_ats_performance,
+    summarize_team_ats,
+)
 from fantasy_roster import (
     DEMO_LEAGUE_NAME,
     MANUAL_LEAGUE_NAME,
@@ -970,6 +979,13 @@ def load_cached_weekly_slate(csv_path, file_mtime, sched_df, season):
     """Build and cache the full-season weekly slate DataFrame."""
     preds_df = load_weekly_predictions_csv(csv_path, file_mtime)
     return build_weekly_slate_df(preds_df, sched_df, season)
+
+
+@st.cache_data(ttl=3600)
+def load_cached_ats_audit(csv_path, file_mtime, sched_df, season):
+    """Build and cache the normalized, ATS-graded prediction DataFrame."""
+    preds_df = load_weekly_predictions_csv(csv_path, file_mtime)
+    return grade_predictions_ats(preds_df, sched_df, season=season)
 
 
 @st.cache_data(ttl=3600)
@@ -2374,7 +2390,7 @@ st.header("Weekly Slate & Spread Edge Board")
 
 _predictions_path = "weekly_predictions.csv"
 _predictions_mtime = (
-    os.stat(_predictions_path).st_mtime if os.path.exists(_predictions_path) else 0.0
+    os.stat(_predictions_path).st_mtime_ns if os.path.exists(_predictions_path) else 0
 )
 full_slate_df = load_cached_weekly_slate(
     _predictions_path,
@@ -2382,6 +2398,14 @@ full_slate_df = load_cached_weekly_slate(
     official_schedule,
     CURRENT_YEAR,
 )
+season_ats_graded_df = load_cached_ats_audit(
+    _predictions_path,
+    _predictions_mtime,
+    official_schedule,
+    CURRENT_YEAR,
+)
+season_actionable_ats = summarize_ats_performance(season_ats_graded_df, min_edge=2.0)
+season_ats_badge = format_slate_ats_badge(season_actionable_ats)
 
 if not full_slate_df.empty:
     available_slate_weeks = list(range(1, 19))
@@ -2436,6 +2460,9 @@ if not full_slate_df.empty:
         f"<strong style='color: #31333F;'>{summary['published_lines']}</strong> Published Lines"
         f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
         f"<strong style='color: #31333F;'>{summary['actionable_edges']}</strong> Actionable Edges (&gt;= 2.0 pts)"
+        f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
+        f"<span style='background-color: #E6F4EA; color: #137333; padding: 0.1rem 0.45rem; border-radius: 0.25rem; font-weight: 600;'>"
+        f"{html_escape(season_ats_badge)}</span>"
         f"</div>",
         unsafe_allow_html=True,
     )
@@ -3397,9 +3424,8 @@ with tab_perf:
 
     if os.path.exists(ml_file):
         try:
-            audit_raw = pd.read_csv(ml_file)
-            audit_raw["home_team"] = audit_raw["home_team"].replace(NFL_ABBR_MAP)
-            audit_raw["away_team"] = audit_raw["away_team"].replace(NFL_ABBR_MAP)
+            _audit_mtime = os.stat(ml_file).st_mtime_ns
+            audit_raw = deduplicate_predictions(load_weekly_predictions_csv(ml_file, _audit_mtime))
             audit_raw["week"] = pd.to_numeric(audit_raw["week"], errors="coerce")
 
             # Compute staleness from weekly_predictions.csv BEFORE live schedule backfill
@@ -3408,6 +3434,11 @@ with tab_perf:
                 (audit_raw["season"] == CURRENT_YEAR) & (audit_raw["week"].notna())
             ]
             max_pred_week = int(curr_yr_preds["week"].max()) if not curr_yr_preds.empty else 0
+
+            # Cached ATS-graded predictions (includes live schedule result & line backfill)
+            ats_graded_df = load_cached_ats_audit(
+                ml_file, _audit_mtime, official_schedule, CURRENT_YEAR
+            )
 
             # Backfill live completed results from nflverse schedule up through current week
             if (
@@ -3458,14 +3489,13 @@ with tab_perf:
 
             # --- TAB 1: TEAM SPECIFIC AUDIT ---
             with tab_team:
-                t_games = audit_raw[
+                t_games = ats_graded_df[
                     (
-                        (audit_raw["home_team"] == selected_abbr)
-                        | (audit_raw["away_team"] == selected_abbr)
+                        (ats_graded_df["home_team"] == selected_abbr)
+                        | (ats_graded_df["away_team"] == selected_abbr)
                     )
-                    & (audit_raw["result"].notna())
-                    & (audit_raw["week"].notna())
-                    & (audit_raw["season"] == CURRENT_YEAR)
+                    & (ats_graded_df["result"].notna())
+                    & (ats_graded_df["week"].notna())
                 ].sort_values("week")
 
                 if not t_games.empty:
@@ -3491,18 +3521,17 @@ with tab_perf:
                             directional_wins.append(0)
 
                         vegas_proj = None
-                        if (
-                            not official_schedule.empty
-                            and "game_id" in official_schedule.columns
-                            and "game_id" in r
-                        ):
-                            match_sched = official_schedule[
-                                official_schedule["game_id"] == r["game_id"]
-                            ]
-                            if not match_sched.empty and "spread_line" in match_sched.columns:
-                                raw_spread = match_sched.iloc[0]["spread_line"]
-                                if pd.notna(raw_spread):
-                                    vegas_proj = float(raw_spread if is_h else -raw_spread)
+                        if pd.notna(r.get("home_market_margin")):
+                            vegas_proj = float(
+                                r["home_market_margin"] if is_h else -r["home_market_margin"]
+                            )
+
+                        abs_edge_val = r.get("abs_edge")
+                        spread_edge_str = (
+                            f"{float(abs_edge_val):.1f} pts" if pd.notna(abs_edge_val) else "N/A"
+                        )
+                        ats_pick_str = str(r.get("ats_pick_team", "N/A"))
+                        ats_res_str = str(r.get("ats_result", "N/A"))
 
                         audit_records.append(
                             {
@@ -3512,6 +3541,9 @@ with tab_perf:
                                 "Vegas Line (Reference)": round(vegas_proj, 1)
                                 if vegas_proj is not None
                                 else "N/A",
+                                "Spread Edge": spread_edge_str,
+                                "ATS Pick": ats_pick_str,
+                                "ATS Result": ats_res_str,
                             }
                         )
 
@@ -3522,8 +3554,9 @@ with tab_perf:
                         if directional_wins
                         else 0
                     )
+                    team_ats = summarize_team_ats(ats_graded_df, selected_abbr)
 
-                    c1, c2, c3 = st.columns(3)
+                    c1, c2, c3, c4, c5 = st.columns(5)
                     c1.metric("Games Audited", f"{len(model_errors)} Game(s)")
                     c2.metric(
                         "Mean Point Error",
@@ -3535,6 +3568,21 @@ with tab_perf:
                         f"{win_rate:.0f}%",
                         help="Percentage of games where the model picked the correct outright winner.",
                     )
+                    c4.metric(
+                        "ATS Record (W-L-P)",
+                        str(team_ats["record"]) if int(team_ats["graded_games"]) > 0 else "N/A",
+                        help="Against-the-spread record on completed games with published market lines (pushes and zero-edge games excluded from win %).",
+                    )
+                    team_ats_pct = team_ats["ats_win_pct"]
+                    c5.metric(
+                        "ATS Win Rate",
+                        f"{float(team_ats_pct):.1f}%" if team_ats_pct is not None else "N/A",
+                        delta=str(team_ats["sample_note"])
+                        if int(team_ats["decided_games"]) > 0
+                        else None,
+                        delta_color="off",
+                        help="Percentage of decided spread picks that covered (excludes pushes and zero-edge games).",
+                    )
 
                     st.markdown("**Model Expectation vs. Actual Reality**")
                     render_accessible_chart(
@@ -3543,7 +3591,8 @@ with tab_perf:
                         title=f"{st.session_state.selected_team}: Model Expectation vs. Actual Outcome",
                         summary=(
                             f"{st.session_state.selected_team} across {len(model_errors)} completed game(s): "
-                            f"mean point error ±{mean_model_err:.1f} pts, straight-up win/loss accuracy {win_rate:.0f}%."
+                            f"mean point error ±{mean_model_err:.1f} pts, straight-up win/loss accuracy {win_rate:.0f}%, "
+                            f"ATS record {team_ats['record']}."
                         ),
                         index_label="Week",
                         caption=build_audit_chart_caption(),
@@ -3583,11 +3632,106 @@ with tab_perf:
 
                     overall_mae = macro_games["abs_err"].mean()
                     overall_win = macro_games["correct"].mean() * 100.0
+                    league_ats = summarize_ats_performance(ats_graded_df, min_edge=0.0)
 
                     c1, c2, c3 = st.columns(3)
                     c1.metric("League Games Audited", f"{len(macro_games)} Game(s)")
                     c2.metric("League-Wide Mean Error", f"±{overall_mae:.1f} pts")
                     c3.metric("League-Wide Win/Loss Accuracy", f"{overall_win:.1f}%")
+
+                    st.markdown("---")
+                    st.markdown("**Against-the-Spread (ATS) & Market Benchmark Audit**")
+                    if int(league_ats["graded_games"]) > 0:
+                        ats_c1, ats_c2, ats_c3, ats_c4 = st.columns(4)
+                        ats_c1.metric(
+                            "Overall ATS Record",
+                            str(league_ats["record"]),
+                            help="Wins-Losses-Pushes against the closing/published spread across completed games.",
+                        )
+                        league_win_pct = league_ats["ats_win_pct"]
+                        ats_c2.metric(
+                            "ATS Win Rate",
+                            f"{float(league_win_pct):.1f}%"
+                            if league_win_pct is not None
+                            else "N/A",
+                            delta=f"{float(league_win_pct) - 52.38:+.1f}% vs 52.4% breakeven"
+                            if league_win_pct is not None
+                            else None,
+                            help="Excludes pushes and zero-edge games. 52.38% is breakeven at standard -110 odds.",
+                        )
+                        league_roi = league_ats["roi_pct"]
+                        ats_c3.metric(
+                            "Flat-Bet ROI (-110)",
+                            f"{float(league_roi):+.1f}%" if league_roi is not None else "N/A",
+                            delta=f"{float(league_ats['profit_units']):+.2f}u net"
+                            if league_roi is not None
+                            else None,
+                            help="Return on investment risking 1 unit per decided spread pick at -110 odds.",
+                        )
+                        m_mae = league_ats["model_mae"]
+                        mkt_mae = league_ats["market_mae"]
+                        mae_delta = league_ats["mae_delta"]
+                        ats_c4.metric(
+                            "Model MAE vs. Market MAE",
+                            f"{float(m_mae):.3f} vs {float(mkt_mae):.3f}"
+                            if m_mae is not None and mkt_mae is not None
+                            else "N/A",
+                            delta=f"{float(mae_delta):+.3f} pts vs Vegas"
+                            if mae_delta is not None
+                            else None,
+                            delta_color="inverse",
+                            help="Lower MAE is better; negative delta means the model had smaller average point error than Vegas.",
+                        )
+
+                        st.markdown("**ATS Performance by Spread Edge Tier**")
+                        tier_df = build_edge_tier_table(ats_graded_df)
+                        tier_display_cols = [
+                            "Edge Tier",
+                            "Games",
+                            "Record (W-L-P)",
+                            "ATS Win %",
+                            "Flat ROI (-110)",
+                            "Profit (u)",
+                            "Sample Note",
+                        ]
+                        st.dataframe(
+                            tier_df[tier_display_cols],
+                            width="stretch",
+                            hide_index=True,
+                        )
+                        st.caption(
+                            "Note: ATS win rates and flat-bet ROI (-110) exclude pushes and zero-edge games. "
+                            "Tiers with fewer than 30 decided games are flagged as small samples."
+                        )
+
+                        weekly_trend_df = build_weekly_ats_trend(ats_graded_df)
+                        if not weekly_trend_df.empty:
+                            st.markdown("**Weekly Cumulative ATS Profit (Flat 1u at -110)**")
+                            latest_wk = weekly_trend_df.index[-1]
+                            latest_profit = float(
+                                weekly_trend_df["Cumulative Profit (Units)"].iloc[-1]
+                            )
+                            latest_pct = weekly_trend_df["Cumulative ATS Win %"].iloc[-1]
+                            trend_summary = (
+                                f"Weekly cumulative ATS profit across {len(weekly_trend_df)} completed week(s) "
+                                f"through {latest_wk}: {latest_profit:+.2f} units at -110 "
+                                f"(cumulative ATS win rate {latest_pct:.1f}%)."
+                            )
+                            render_accessible_chart(
+                                "line",
+                                weekly_trend_df[["Cumulative Profit (Units)"]],
+                                title="Weekly Cumulative ATS Profit (Units at -110)",
+                                summary=trend_summary,
+                                index_label="Week",
+                                caption="Tracks cumulative flat-bet profit in units risking 1 unit per decided spread pick at -110 odds.",
+                                max_decimals=2,
+                                color=get_audit_bar_palette()[0],
+                            )
+                    else:
+                        st.info(
+                            "No graded ATS games are available yet. ATS record, ROI, Market MAE, and edge-tier "
+                            "metrics will populate once completed games with published market lines are recorded."
+                        )
 
                     st.markdown("---")
                     colA, colB = st.columns(2)
