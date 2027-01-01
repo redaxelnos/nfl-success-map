@@ -21,12 +21,16 @@ from a11y_helpers import (
     DEFAULT_MAP_ACCESSIBLE_TITLE,
     add_map_a11y_attributes,
     build_audit_chart_caption,
+    build_map_legend_html,
+    build_slate_summary_html,
     create_accessible_team_marker,
+    detect_streamlit_theme,
     get_audit_bar_palette,
     render_accessible_chart,
     render_accessible_map,
     render_bulleted_alert,
     render_hidden_analytics_iframe,
+    style_slate_edge_cell,
     render_labeled_progress,
     render_section_heading,
 )
@@ -2482,9 +2486,11 @@ if not full_slate_df.empty:
         team_search = st.text_input(
             "Filter by team",
             placeholder="Filter by team...",
-            label_visibility="collapsed",
+            label_visibility="visible",
             key="slate_team_search",
         )
+
+    active_theme = detect_streamlit_theme()
 
     filtered_slate = filter_weekly_slate(
         full_slate_df,
@@ -2497,16 +2503,13 @@ if not full_slate_df.empty:
     summary = compute_slate_summary(filtered_slate)
 
     st.markdown(
-        f"<div style='font-size: 0.85rem; color: #555867; margin: 0.15rem 0 0.65rem 0; font-variant-numeric: tabular-nums;'>"
-        f"<strong style='color: #31333F;'>{summary['total_games']}</strong> Games on Slate"
-        f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
-        f"<strong style='color: #31333F;'>{summary['published_lines']}</strong> Published Lines"
-        f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
-        f"<strong style='color: #31333F;'>{summary['actionable_edges']}</strong> Actionable Edges (&gt;= 2.0 pts)"
-        f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
-        f"<span style='background-color: #E6F4EA; color: #137333; padding: 0.1rem 0.45rem; border-radius: 0.25rem; font-weight: 600;'>"
-        f"{html_escape(season_ats_badge)}</span>"
-        f"</div>",
+        build_slate_summary_html(
+            total_games=summary["total_games"],
+            published_lines=summary["published_lines"],
+            actionable_edges=summary["actionable_edges"],
+            theme=active_theme,
+            ats_badge=season_ats_badge,
+        ),
         unsafe_allow_html=True,
     )
 
@@ -2519,17 +2522,7 @@ if not full_slate_df.empty:
         has_missing_edges = display_df["Spread Edge (pts)"].isna().any()
 
         def _highlight_actionable_edge(val):
-            if isinstance(val, str):
-                if val.endswith(" pts"):
-                    try:
-                        if float(val.replace(" pts", "")) >= 2.0:
-                            return "background-color: #E6F4EA; color: #137333; font-weight: 600;"
-                    except ValueError:
-                        return ""
-                return "color: #808495;"
-            if pd.notna(val) and float(val) >= 2.0:
-                return "background-color: #E6F4EA; color: #137333; font-weight: 600;"
-            return ""
+            return style_slate_edge_cell(val, theme=active_theme)
 
         formatters = {
             "Home Win %": lambda v: f"{v:.1f}%",
@@ -2729,6 +2722,21 @@ if has_matchup:
 # TOP-LEVEL TABBED NAVIGATION
 # =====================================================================
 tab_labels = ["Matchup Map", "Model Performance", "Fantasy Manager"]
+st.markdown("---")
+map_hdr_col, map_legend_col = st.columns([2, 3])
+with map_hdr_col:
+    st.header("Interactive NFL Landscape")
+with map_legend_col:
+    st.markdown(
+        build_map_legend_html(
+            selected_week=selected_week,
+            has_matchup=has_matchup,
+            travel_distance_miles=travel_distance_miles,
+            theme=detect_streamlit_theme(),
+        ),
+        unsafe_allow_html=True,
+    )
+
 
 _CREDENTIAL_QUERY_PARAMS = frozenset({"key", "api_key", "apikey", "access_token", "token"})
 
@@ -2967,23 +2975,13 @@ with tab_map:
     with map_hdr_col:
         render_section_heading("Interactive NFL Landscape", level=2)
     with map_legend_col:
-        legend_parts = [
-            "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;'>"
-            "<span style='width:10px;height:10px;border-radius:50%;background:#bb0027;display:inline-block;'></span>"
-            "Selected Franchise</span>",
-            "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;'>"
-            "<span style='width:10px;height:10px;border-radius:50%;background:#0f294a;display:inline-block;'></span>"
-            "Opponent / Venue</span>",
-        ]
-        if has_matchup and travel_distance_miles > 0:
-            legend_parts.append(
-                f"<span style='display:inline-flex;align-items:center;gap:6px;'>"
-                f"<span style='width:18px;border-top:2px dashed #0f294a;display:inline-block;'></span>"
-                f"Week {selected_week} Travel Arc ({travel_distance_miles:,.0f} mi)</span>"
-            )
         st.markdown(
-            f"<div style='display:flex;justify-content:flex-end;align-items:center;padding-top:10px;font-size:13px;color:#44474e;'>"
-            f"{''.join(legend_parts)}</div>",
+            build_map_legend_html(
+                selected_week=selected_week,
+                has_matchup=has_matchup,
+                travel_distance_miles=travel_distance_miles,
+                theme=detect_streamlit_theme(),
+            ),
             unsafe_allow_html=True,
         )
 
@@ -3561,7 +3559,7 @@ with tab_perf:
                         index_label="Week",
                         caption=build_audit_chart_caption(),
                         max_decimals=1,
-                        color=get_audit_bar_palette(),
+                        color=get_audit_bar_palette(detect_streamlit_theme()),
                         stack=False,
                     )
                     st.markdown("**Raw Margin Ledger**")
@@ -3689,7 +3687,7 @@ with tab_perf:
                                 index_label="Week",
                                 caption="Tracks cumulative flat-bet profit in units risking 1 unit per decided spread pick at -110 odds.",
                                 max_decimals=2,
-                                color=get_audit_bar_palette()[0],
+                                color=get_audit_bar_palette(detect_streamlit_theme())[0],
                             )
                     else:
                         st.info(
@@ -3878,7 +3876,7 @@ if tab_fantasy is not None:
                 "Roster Source Mode",
                 options=roster_mode_options,
                 format_func=_format_mode_label,
-                label_visibility="collapsed",
+                label_visibility="visible",
                 key="fantasy_mode_switcher",
             )
             if picked_mode is not None:
@@ -3890,7 +3888,7 @@ if tab_fantasy is not None:
                 index=roster_mode_options.index(st.session_state.fantasy_roster_mode),
                 format_func=_format_mode_label,
                 horizontal=True,
-                label_visibility="collapsed",
+                label_visibility="visible",
             )
 
         active_mode = st.session_state.fantasy_roster_mode
