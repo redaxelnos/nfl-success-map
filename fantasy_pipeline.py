@@ -2,9 +2,11 @@ import concurrent.futures
 import json
 import logging
 import os
+import urllib.parse
 from collections.abc import Mapping
 
 import pandas as pd
+import requests
 from yahoo_oauth import OAuth2
 
 logger = logging.getLogger(__name__)
@@ -450,3 +452,185 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None, inc
             )
 
     return pd.DataFrame(roster_rows, columns=ROSTER_COLUMNS), league_meta
+
+
+# =====================================================================
+# SLEEPER READ-ONLY PUBLIC API CLIENT (ZERO AUTHENTICATION)
+# =====================================================================
+
+SLEEPER_API_BASE_URL = "https://api.sleeper.app/v1"
+SLEEPER_TIMEOUT_SECONDS = 10
+
+SLEEPER_SLOT_MAP = {
+    "FLEX": "W/R/T",
+    "SUPER_FLEX": "S-FLEX",
+    "WRRB_FLEX": "W/R",
+    "REC_FLEX": "W/R/T",
+}
+
+SLEEPER_INJURY_MAP = {
+    "": "Healthy",
+    "HEALTHY": "Healthy",
+    "Q": "Q",
+    "QUESTIONABLE": "Q",
+    "D": "D",
+    "DOUBTFUL": "D",
+    "O": "O",
+    "OUT": "O",
+    "NA": "O",
+    "SUS": "O",
+    "SUSPENDED": "O",
+    "IR": "IR",
+    "PUP": "IR",
+    "COV": "IR",
+    "NIR": "IR",
+    "RESERVE": "IR",
+}
+
+
+class SleeperAPIError(Exception):
+    """Structured error raised when a Sleeper public API request fails."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _sleeper_get_json(path, timeout=SLEEPER_TIMEOUT_SECONDS):
+    """Executes a read-only GET request to Sleeper's public API with a strict <=10s timeout."""
+    effective_timeout = min(max(float(timeout), 0.1), float(SLEEPER_TIMEOUT_SECONDS))
+    url = f"{SLEEPER_API_BASE_URL}/{path.lstrip('/')}"
+    try:
+        response = requests.get(url, timeout=effective_timeout)
+    except requests.Timeout as exc:
+        raise SleeperAPIError(
+            "timeout",
+            "Sleeper API request timed out. Please try again in a moment.",
+        ) from exc
+    except requests.RequestException as exc:
+        raise SleeperAPIError(
+            "network_error",
+            f"Unable to reach Sleeper API: {exc}",
+        ) from exc
+
+    if response.status_code == 404:
+        raise SleeperAPIError("not_found", "Requested Sleeper resource was not found.")
+    if response.status_code != 200:
+        raise SleeperAPIError(
+            "http_error",
+            f"Sleeper API returned HTTP {response.status_code}.",
+        )
+
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise SleeperAPIError(
+            "invalid_json",
+            "Sleeper API returned an unreadable JSON payload.",
+        ) from exc
+
+
+def fetch_sleeper_user(username, timeout=SLEEPER_TIMEOUT_SECONDS):
+    """Fetches a public Sleeper user profile by username (or user_id)."""
+    cleaned = str(username or "").strip()
+    if not cleaned:
+        raise SleeperAPIError("invalid_input", "Please enter a Sleeper username.")
+    encoded = urllib.parse.quote(cleaned, safe="")
+    payload = _sleeper_get_json(f"user/{encoded}", timeout=timeout)
+    if not isinstance(payload, dict) or not payload.get("user_id"):
+        raise SleeperAPIError(
+            "not_found",
+            f"No Sleeper account found for username '{cleaned}'.",
+        )
+    return payload
+
+
+def fetch_sleeper_leagues(user_id, season, timeout=SLEEPER_TIMEOUT_SECONDS):
+    """Fetches all public NFL fantasy leagues for a Sleeper user_id and season."""
+    cleaned_uid = str(user_id or "").strip()
+    if not cleaned_uid:
+        raise SleeperAPIError("invalid_input", "Missing Sleeper user ID.")
+    encoded_uid = urllib.parse.quote(cleaned_uid, safe="")
+    payload = _sleeper_get_json(f"user/{encoded_uid}/leagues/nfl/{int(season)}", timeout=timeout)
+    if payload is None:
+        return []
+    if not isinstance(payload, list):
+        raise SleeperAPIError("invalid_json", "Unexpected league list format from Sleeper API.")
+    return [league for league in payload if isinstance(league, dict)]
+
+
+def fetch_sleeper_league_rosters(league_id, timeout=SLEEPER_TIMEOUT_SECONDS):
+    """Fetches all rosters in a Sleeper league."""
+    cleaned_lid = str(league_id or "").strip()
+    if not cleaned_lid:
+        raise SleeperAPIError("invalid_input", "Missing Sleeper league ID.")
+    encoded_lid = urllib.parse.quote(cleaned_lid, safe="")
+    payload = _sleeper_get_json(f"league/{encoded_lid}/rosters", timeout=timeout)
+    if payload is None:
+        return []
+    if not isinstance(payload, list):
+        raise SleeperAPIError("invalid_json", "Unexpected rosters format from Sleeper API.")
+    return [roster for roster in payload if isinstance(roster, dict)]
+
+
+def fetch_sleeper_league_users(league_id, timeout=SLEEPER_TIMEOUT_SECONDS):
+    """Fetches all league manager profiles in a Sleeper league."""
+    cleaned_lid = str(league_id or "").strip()
+    if not cleaned_lid:
+        raise SleeperAPIError("invalid_input", "Missing Sleeper league ID.")
+    encoded_lid = urllib.parse.quote(cleaned_lid, safe="")
+    payload = _sleeper_get_json(f"league/{encoded_lid}/users", timeout=timeout)
+    if payload is None:
+        return []
+    if not isinstance(payload, list):
+        raise SleeperAPIError("invalid_json", "Unexpected league users format from Sleeper API.")
+    return [user for user in payload if isinstance(user, dict)]
+
+
+def fetch_sleeper_players_directory(timeout=SLEEPER_TIMEOUT_SECONDS):
+    """Fetches the Sleeper NFL players directory keyed by Sleeper player_id."""
+    payload = _sleeper_get_json("players/nfl", timeout=timeout)
+    if not isinstance(payload, dict):
+        raise SleeperAPIError(
+            "invalid_json", "Unexpected players directory format from Sleeper API."
+        )
+    return payload
+
+
+def normalize_sleeper_injury_status(raw_status):
+    """Maps a Sleeper injury_status string to Healthy, Q, D, O, or IR."""
+    if raw_status is None:
+        return "Healthy"
+    key = str(raw_status).strip().upper()
+    return SLEEPER_INJURY_MAP.get(key, "Healthy")
+
+
+def extract_sleeper_league_settings(league_payload):
+    """Extracts normalized roster slot limits (including FLEX, SUPER_FLEX, BN, and IR) from a Sleeper league."""
+    if not isinstance(league_payload, dict):
+        return dict(DEFAULT_LEAGUE_SETTINGS)
+
+    roster_positions = league_payload.get("roster_positions") or []
+    limits = {}
+    for raw_pos in roster_positions:
+        pos = str(raw_pos or "").strip().upper()
+        if not pos:
+            continue
+        mapped = SLEEPER_SLOT_MAP.get(pos, pos)
+        limits[mapped] = limits.get(mapped, 0) + 1
+
+    raw_settings = league_payload.get("settings") or {}
+    if isinstance(raw_settings, dict) and "reserve_slots" in raw_settings:
+        try:
+            reserve_slots = max(0, int(raw_settings["reserve_slots"]))
+        except (TypeError, ValueError):
+            reserve_slots = 0
+        limits["IR"] = max(limits.get("IR", 0), reserve_slots)
+
+    if not limits:
+        return dict(DEFAULT_LEAGUE_SETTINGS)
+
+    limits.setdefault("IR", 0)
+    limits.setdefault("BN", 0)
+    return limits
