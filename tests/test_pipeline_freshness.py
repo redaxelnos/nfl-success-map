@@ -284,3 +284,39 @@ def test_update_workflow_actions_pinned_to_full_sha():
         assert sha_pattern.match(entry), (
             f"Workflow action '{entry}' in {wf_path.name} is not pinned to a 40-char commit SHA"
         )
+
+
+def test_update_workflow_uses_github_app_token_and_read_only_github_token():
+    import yaml
+
+    wf_path = REPO_ROOT / ".github" / "workflows" / "update.yml"
+    parsed_wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    update_job = parsed_wf["jobs"]["update"]
+
+    assert update_job["permissions"] == {"contents": "read"}
+
+    steps = update_job["steps"]
+    token_idx = next(
+        i
+        for i, step in enumerate(steps)
+        if str(step.get("uses", "")).startswith("actions/create-github-app-token@")
+    )
+    pr_idx = next(
+        i
+        for i, step in enumerate(steps)
+        if str(step.get("uses", "")).startswith("peter-evans/create-pull-request@")
+    )
+    assert token_idx < pr_idx
+
+    token_step = steps[token_idx]
+    assert token_step["id"] == "app-token"
+    assert token_step["with"]["client-id"] == "${{ vars.DATA_REFRESH_APP_ID }}"
+    assert token_step["with"]["private-key"] == "${{ secrets.DATA_REFRESH_APP_PRIVATE_KEY }}"
+    assert token_step["with"]["permission-contents"] == "write"
+    assert token_step["with"]["permission-pull-requests"] == "write"
+
+    pr_step = steps[pr_idx]
+    assert pr_step["uses"] == (
+        "peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77"
+    )
+    assert pr_step["with"]["token"] == "${{ steps.app-token.outputs.token }}"
