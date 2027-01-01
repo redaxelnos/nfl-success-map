@@ -1,5 +1,7 @@
 """Unit tests for dynamic Yahoo league sync, allowlist filtering, Demo Roster, and Manual Roster Builder."""
 
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -274,6 +276,267 @@ def test_build_player_catalog_from_weekly_includes_skill_and_defenses():
     assert "Tee Higgins" in names
     assert "Pittsburgh Steelers DEF" in names
     assert "Random Lineman" not in names
+
+
+def _build_waiver_players_payload(players):
+    players_dict = {"count": len(players)}
+    for idx, p in enumerate(players):
+        players_dict[str(idx)] = {
+            "player": [
+                [
+                    {"name": {"full": p["name"]}},
+                    {"editorial_team_abbr": p["team"]},
+                    {"primary_position": p["pos"]},
+                    {"status": p.get("status", "Healthy")},
+                ]
+            ]
+        }
+    return {"fantasy_content": {"league": [{}, {"players": players_dict}]}}
+
+
+def test_fetch_complete_fantasy_state_parallelizes_and_preserves_order_and_disambiguation():
+    """Bounded parallel per-league calls cut wall-clock latency while preserving deterministic output."""
+    roster_payload = _build_yahoo_roster_payload(
+        [
+            {
+                "team_key": "449.l.101.t.1",
+                "team_name": "Alpha Squad",
+                "players": [
+                    {"name": "Joe Burrow", "id": "1", "team": "cin", "pos": "QB", "slot": "QB"}
+                ],
+            },
+            {
+                "team_key": "449.l.202.t.2",
+                "team_name": "Beta Squad",
+                "players": [
+                    {"name": "CeeDee Lamb", "id": "2", "team": "dal", "pos": "WR", "slot": "WR"}
+                ],
+            },
+            {
+                "team_key": "449.l.303.t.3",
+                "team_name": "Gamma Squad",
+                "players": [
+                    {"name": "Breece Hall", "id": "3", "team": "nyj", "pos": "RB", "slot": "RB"}
+                ],
+            },
+        ]
+    )
+
+    per_request_delay = 0.04
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+    call_count = 0
+
+    def fake_get(url, timeout=10):
+        nonlocal active, peak_active, call_count
+        if "teams/roster" in url:
+            with lock:
+                call_count += 1
+            return _make_mock_response(roster_payload)
+
+        with lock:
+            call_count += 1
+            active += 1
+            peak_active = max(peak_active, active)
+        try:
+            time.sleep(per_request_delay)
+            if "449.l.101/settings" in url:
+                return _make_mock_response(
+                    _build_league_settings_payload("Shared Name", ir_count=2)
+                )
+            if "449.l.202/settings" in url:
+                return _make_mock_response(
+                    _build_league_settings_payload("Shared Name", ir_count=3)
+                )
+            if "449.l.303/settings" in url:
+                return _make_mock_response(
+                    _build_league_settings_payload("Third League", ir_count=1)
+                )
+            if "position=QB" in url:
+                return _make_mock_response(
+                    _build_waiver_players_payload(
+                        [{"name": "Backup QB", "team": "mia", "pos": "QB"}]
+                    )
+                )
+            return _make_mock_response(_build_waiver_players_payload([]))
+        finally:
+            with lock:
+                active -= 1
+
+    mock_oauth = MagicMock()
+    mock_oauth.session.get.side_effect = fake_get
+
+    start = time.monotonic()
+    with patch.object(fp, "get_authenticated_session", return_value=mock_oauth) as mock_auth:
+        df, meta = fp.fetch_complete_fantasy_state("oauth2.json", allowed_league_ids=[])
+    elapsed = time.monotonic() - start
+
+    # 1 roster + 3 leagues * 4 requests = 13 total requests; serial 12 * 0.04s = 0.48s
+    assert call_count == 13
+    mock_auth.assert_called_once_with("oauth2.json")
+    assert 2 <= peak_active <= fp.MAX_SYNC_WORKERS
+    assert elapsed < 12 * per_request_delay * 0.75
+
+    assert list(df.columns) == fp.ROSTER_COLUMNS
+    assert df["League"].tolist() == ["Shared Name", "Shared Name (202)", "Third League"]
+    assert list(meta.keys()) == ["Shared Name", "Shared Name (202)", "Third League"]
+    assert meta["Shared Name"]["league_key"] == "449.l.101"
+    assert meta["Shared Name"]["settings"]["IR"] == 2
+    assert meta["Shared Name (202)"]["league_key"] == "449.l.202"
+    assert meta["Shared Name (202)"]["settings"]["IR"] == 3
+    assert meta["Shared Name"]["waivers"]["QB"][0]["Player"] == "Backup QB"
+
+
+def test_fetch_complete_fantasy_state_include_waivers_false_issues_one_plus_l_requests():
+    """Passing include_waivers=False issues 1 + L requests and leaves waivers empty."""
+    roster_payload = _build_yahoo_roster_payload(
+        [
+            {
+                "team_key": "449.l.101.t.1",
+                "team_name": "Team 1",
+                "players": [
+                    {"name": "Joe Burrow", "id": "1", "team": "cin", "pos": "QB", "slot": "QB"}
+                ],
+            },
+            {
+                "team_key": "449.l.202.t.1",
+                "team_name": "Team 2",
+                "players": [
+                    {"name": "Josh Allen", "id": "2", "team": "buf", "pos": "QB", "slot": "QB"}
+                ],
+            },
+            {
+                "team_key": "449.l.303.t.1",
+                "team_name": "Team 3",
+                "players": [
+                    {"name": "Lamar Jackson", "id": "3", "team": "bal", "pos": "QB", "slot": "QB"}
+                ],
+            },
+        ]
+    )
+
+    requested_urls = []
+    lock = threading.Lock()
+
+    def fake_get(url, timeout=10):
+        with lock:
+            requested_urls.append(url)
+        if "teams/roster" in url:
+            return _make_mock_response(roster_payload)
+        return _make_mock_response(_build_league_settings_payload("Dynasty"))
+
+    mock_oauth = MagicMock()
+    mock_oauth.session.get.side_effect = fake_get
+
+    with patch.object(fp, "get_authenticated_session", return_value=mock_oauth):
+        df, meta = fp.fetch_complete_fantasy_state(
+            "oauth2.json", allowed_league_ids=[], include_waivers=False
+        )
+
+    assert len(requested_urls) == 1 + 3
+    assert all("players;status=A" not in u for u in requested_urls)
+    assert len(df) == 3
+    assert all(entry["waivers"] == {} for entry in meta.values())
+
+
+def test_fetch_league_waivers_authenticates_once_and_fetches_positions_in_parallel():
+    """fetch_league_waivers authenticates once, deduplicates positions, and fetches in parallel."""
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+    urls = []
+
+    def fake_get(url, timeout=10):
+        nonlocal active, peak_active
+        with lock:
+            urls.append(url)
+            active += 1
+            peak_active = max(peak_active, active)
+        try:
+            time.sleep(0.03)
+            if "position=QB" in url:
+                return _make_mock_response(
+                    _build_waiver_players_payload(
+                        [{"name": "Geno Smith", "team": "sea", "pos": "QB"}]
+                    )
+                )
+            if "position=WR" in url:
+                return _make_mock_response(
+                    _build_waiver_players_payload(
+                        [{"name": "Rashid Shaheed", "team": "no", "pos": "WR"}]
+                    )
+                )
+            return _make_mock_response(_build_waiver_players_payload([]))
+        finally:
+            with lock:
+                active -= 1
+
+    mock_oauth = MagicMock()
+    mock_oauth.session.get.side_effect = fake_get
+
+    with patch.object(fp, "get_authenticated_session", return_value=mock_oauth) as mock_auth:
+        waivers = fp.fetch_league_waivers(
+            "oauth2.json", "449.l.111222", ["QB", "WR", "QB"], count=3
+        )
+
+    mock_auth.assert_called_once_with("oauth2.json")
+    assert len(urls) == 2
+    assert peak_active == 2
+    assert list(waivers.keys()) == ["QB", "WR"]
+    assert waivers["QB"][0]["Player"] == "Geno Smith"
+    assert waivers["WR"][0]["Player"] == "Rashid Shaheed"
+
+    # Empty positions should short-circuit with zero auth or HTTP calls
+    with patch.object(fp, "get_authenticated_session", return_value=mock_oauth) as mock_auth_empty:
+        assert fp.fetch_league_waivers("oauth2.json", "449.l.111222", []) == {}
+    mock_auth_empty.assert_not_called()
+
+
+def test_fetch_complete_fantasy_state_worker_timeout_and_429_fallbacks():
+    """Timeouts or HTTP 429 errors in worker threads fall back to DEFAULT_LEAGUE_SETTINGS and []."""
+    roster_payload = _build_yahoo_roster_payload(
+        [
+            {
+                "team_key": "449.l.111.t.1",
+                "team_name": "Timeout Team",
+                "players": [
+                    {"name": "Joe Burrow", "id": "1", "team": "cin", "pos": "QB", "slot": "QB"}
+                ],
+            },
+            {
+                "team_key": "449.l.222.t.2",
+                "team_name": "Rate Limited Team",
+                "players": [
+                    {"name": "CeeDee Lamb", "id": "2", "team": "dal", "pos": "WR", "slot": "WR"}
+                ],
+            },
+        ]
+    )
+
+    def fake_get(url, timeout=10):
+        if "teams/roster" in url:
+            return _make_mock_response(roster_payload)
+        if "449.l.111/settings" in url:
+            raise TimeoutError("Read timed out")
+        if "449.l.222/settings" in url:
+            return _make_mock_response({"error": "rate_limited"}, status_code=429)
+        if "449.l.111/players" in url:
+            raise TimeoutError("Waiver timed out")
+        return _make_mock_response({"error": "rate_limited"}, status_code=429)
+
+    mock_oauth = MagicMock()
+    mock_oauth.session.get.side_effect = fake_get
+
+    with patch.object(fp, "get_authenticated_session", return_value=mock_oauth):
+        df, meta = fp.fetch_complete_fantasy_state("oauth2.json", allowed_league_ids=[])
+
+    assert len(df) == 2
+    assert list(meta.keys()) == ["League 111", "League 222"]
+    assert meta["League 111"]["settings"] == fp.DEFAULT_LEAGUE_SETTINGS
+    assert meta["League 222"]["settings"] == fp.DEFAULT_LEAGUE_SETTINGS
+    assert meta["League 111"]["waivers"] == {"QB": [], "RB": [], "WR": []}
+    assert meta["League 222"]["waivers"] == {"QB": [], "RB": [], "WR": []}
 
 
 # =====================================================================

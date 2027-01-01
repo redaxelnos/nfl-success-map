@@ -21,11 +21,18 @@ from a11y_helpers import (
     DEFAULT_MAP_ACCESSIBLE_TITLE,
     add_map_a11y_attributes,
     build_audit_chart_caption,
+    build_map_legend_html,
+    build_slate_summary_html,
     create_accessible_team_marker,
+    detect_streamlit_theme,
     get_audit_bar_palette,
     render_accessible_chart,
     render_accessible_map,
+    render_bulleted_alert,
     render_hidden_analytics_iframe,
+    style_slate_edge_cell,
+    render_labeled_progress,
+    render_section_heading,
 )
 from ats_audit import (
     build_edge_tier_table,
@@ -60,6 +67,10 @@ from feed_status import (
     feed_empty,
     feed_error,
     feed_ok,
+from nfl_utils import (
+    NFL_ABBR_MAP,
+    clean_abbr,
+    to_espn_abbr,
 )
 from forecast_state import (
     clamp_selected_week_for_bye,
@@ -85,6 +96,7 @@ try:
     from fantasy_pipeline import (
         SleeperAPIError,
         fetch_complete_fantasy_state,
+        fetch_league_waivers,
         fetch_sleeper_league_rosters,
         fetch_sleeper_league_users,
         fetch_sleeper_leagues,
@@ -95,6 +107,7 @@ try:
 except ImportError:
     SleeperAPIError = Exception
     fetch_complete_fantasy_state = None
+    fetch_league_waivers = None
     fetch_sleeper_user = None
     fetch_sleeper_leagues = None
     fetch_sleeper_league_rosters = None
@@ -327,523 +340,15 @@ def safe_int(val, default=0):
         return default
 
 
-def load_team_data():
-    base_data = [
-        {
-            "team": "Arizona Cardinals",
-            "abbr": "ARI",
-            "lat": 33.5276,
-            "lon": -112.2626,
-            "stadium": "State Farm Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Retractable Roof",
-            "capacity": 63400,
-            "Off": 18,
-            "Def": 22,
-            "SOS": ".536",
-            "TO": -2,
-            "BasePlayoff": 32.0,
-            "Rating": 1500,
-        },
-        {
-            "team": "Atlanta Falcons",
-            "abbr": "ATL",
-            "lat": 33.7554,
-            "lon": -84.4010,
-            "stadium": "Mercedes-Benz Stadium",
-            "surface": "FieldTurf CORE",
-            "roof": "Retractable Roof",
-            "capacity": 71000,
-            "Off": 14,
-            "Def": 16,
-            "SOS": ".519",
-            "TO": +1,
-            "BasePlayoff": 45.0,
-            "Rating": 1520,
-        },
-        {
-            "team": "Baltimore Ravens",
-            "abbr": "BAL",
-            "lat": 39.2779,
-            "lon": -76.6227,
-            "stadium": "M&T Bank Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 71008,
-            "Off": 2,
-            "Def": 3,
-            "SOS": ".529",
-            "TO": +7,
-            "BasePlayoff": 82.0,
-            "Rating": 1620,
-        },
-        {
-            "team": "Buffalo Bills",
-            "abbr": "BUF",
-            "lat": 42.7731,
-            "lon": -78.7922,
-            "stadium": "Highmark Stadium",
-            "surface": "Kentucky Bluegrass",
-            "roof": "Open / Canopy",
-            "capacity": 60108,
-            "Off": 3,
-            "Def": 8,
-            "SOS": ".467",
-            "TO": +5,
-            "BasePlayoff": 78.0,
-            "Rating": 1610,
-        },
-        {
-            "team": "Carolina Panthers",
-            "abbr": "CAR",
-            "lat": 35.2258,
-            "lon": -80.8528,
-            "stadium": "Bank of America Stadium",
-            "surface": "FieldTurf Vertex CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 74867,
-            "Off": 30,
-            "Def": 31,
-            "SOS": ".498",
-            "TO": -9,
-            "BasePlayoff": 18.0,
-            "Rating": 1470,
-        },
-        {
-            "team": "Chicago Bears",
-            "abbr": "CHI",
-            "lat": 41.8623,
-            "lon": -87.6167,
-            "stadium": "Soldier Field",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 61500,
-            "Off": 20,
-            "Def": 12,
-            "SOS": ".554",
-            "TO": 0,
-            "BasePlayoff": 40.0,
-            "Rating": 1510,
-        },
-        {
-            "team": "Cincinnati Bengals",
-            "abbr": "CIN",
-            "lat": 39.0955,
-            "lon": -84.5160,
-            "stadium": "Paycor Stadium",
-            "surface": "FieldTurf CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 65515,
-            "Off": 6,
-            "Def": 19,
-            "SOS": ".478",
-            "TO": +3,
-            "BasePlayoff": 68.0,
-            "Rating": 1580,
-        },
-        {
-            "team": "Cleveland Browns",
-            "abbr": "CLE",
-            "lat": 41.5061,
-            "lon": -81.6995,
-            "stadium": "Huntington Bank Field",
-            "surface": "Kentucky Bluegrass",
-            "roof": "Open / Outdoor",
-            "capacity": 67431,
-            "Off": 22,
-            "Def": 4,
-            "SOS": ".536",
-            "TO": -4,
-            "BasePlayoff": 48.0,
-            "Rating": 1530,
-        },
-        {
-            "team": "Dallas Cowboys",
-            "abbr": "DAL",
-            "lat": 32.7473,
-            "lon": -97.0945,
-            "stadium": "AT&T Stadium",
-            "surface": "Matrix Helix Turf",
-            "roof": "Retractable Roof",
-            "capacity": 80000,
-            "Off": 5,
-            "Def": 11,
-            "SOS": ".522",
-            "TO": +4,
-            "BasePlayoff": 72.0,
-            "Rating": 1590,
-        },
-        {
-            "team": "Denver Broncos",
-            "abbr": "DEN",
-            "lat": 39.7439,
-            "lon": -105.0201,
-            "stadium": "Empower Field at Mile High",
-            "surface": "Kentucky Bluegrass",
-            "roof": "Open / Outdoor",
-            "capacity": 76125,
-            "Off": 24,
-            "Def": 15,
-            "SOS": ".502",
-            "TO": -1,
-            "BasePlayoff": 35.0,
-            "Rating": 1505,
-        },
-        {
-            "team": "Detroit Lions",
-            "abbr": "DET",
-            "lat": 42.3400,
-            "lon": -83.0456,
-            "stadium": "Ford Field",
-            "surface": "FieldTurf CORE",
-            "roof": "Fixed Dome",
-            "capacity": 65000,
-            "Off": 1,
-            "Def": 10,
-            "SOS": ".510",
-            "TO": +6,
-            "BasePlayoff": 75.0,
-            "Rating": 1600,
-        },
-        {
-            "team": "Green Bay Packers",
-            "abbr": "GB",
-            "lat": 44.5013,
-            "lon": -88.0622,
-            "stadium": "Lambeau Field",
-            "surface": "SISGrass Hybrid",
-            "roof": "Open / Outdoor",
-            "capacity": 81441,
-            "Off": 8,
-            "Def": 13,
-            "SOS": ".533",
-            "TO": +3,
-            "BasePlayoff": 70.0,
-            "Rating": 1585,
-        },
-        {
-            "team": "Houston Texans",
-            "abbr": "HOU",
-            "lat": 29.6847,
-            "lon": -95.4107,
-            "stadium": "NRG Stadium",
-            "surface": "Matrix Helix Turf",
-            "roof": "Retractable Roof",
-            "capacity": 72220,
-            "Off": 9,
-            "Def": 9,
-            "SOS": ".481",
-            "TO": +5,
-            "BasePlayoff": 65.0,
-            "Rating": 1575,
-        },
-        {
-            "team": "Indianapolis Colts",
-            "abbr": "IND",
-            "lat": 39.7601,
-            "lon": -86.1639,
-            "stadium": "Lucas Oil Stadium",
-            "surface": "Shaw Sports Turf",
-            "roof": "Retractable Roof",
-            "capacity": 67000,
-            "Off": 17,
-            "Def": 21,
-            "SOS": ".457",
-            "TO": -1,
-            "BasePlayoff": 42.0,
-            "Rating": 1515,
-        },
-        {
-            "team": "Jacksonville Jaguars",
-            "abbr": "JAX",
-            "lat": 30.3239,
-            "lon": -81.6373,
-            "stadium": "EverBank Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 67814,
-            "Off": 16,
-            "Def": 20,
-            "SOS": ".478",
-            "TO": 0,
-            "BasePlayoff": 46.0,
-            "Rating": 1525,
-        },
-        {
-            "team": "Kansas City Chiefs",
-            "abbr": "KC",
-            "lat": 39.0489,
-            "lon": -94.4839,
-            "stadium": "GEHA Field at Arrowhead",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 76416,
-            "Off": 4,
-            "Def": 2,
-            "SOS": ".488",
-            "TO": +8,
-            "BasePlayoff": 92.0,
-            "Rating": 1650,
-        },
-        {
-            "team": "Las Vegas Raiders",
-            "abbr": "LV",
-            "lat": 36.0909,
-            "lon": -115.1833,
-            "stadium": "Allegiant Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Fixed Dome",
-            "capacity": 65000,
-            "Off": 27,
-            "Def": 14,
-            "SOS": ".540",
-            "TO": -3,
-            "BasePlayoff": 28.0,
-            "Rating": 1495,
-        },
-        {
-            "team": "Los Angeles Chargers",
-            "abbr": "LAC",
-            "lat": 33.9250,
-            "lon": -118.2850,
-            "stadium": "SoFi Stadium",
-            "surface": "Matrix Helix Turf",
-            "roof": "Fixed Translucent Canopy",
-            "capacity": 70240,
-            "Off": 15,
-            "Def": 7,
-            "SOS": ".467",
-            "TO": +2,
-            "BasePlayoff": 55.0,
-            "Rating": 1550,
-        },
-        {
-            "team": "Los Angeles Rams",
-            "abbr": "LAR",
-            "lat": 33.9800,
-            "lon": -118.3900,
-            "stadium": "SoFi Stadium",
-            "surface": "Matrix Helix Turf",
-            "roof": "Fixed Translucent Canopy",
-            "capacity": 70240,
-            "Off": 7,
-            "Def": 18,
-            "SOS": ".505",
-            "TO": +1,
-            "BasePlayoff": 62.0,
-            "Rating": 1565,
-        },
-        {
-            "team": "Miami Dolphins",
-            "abbr": "MIA",
-            "lat": 25.9580,
-            "lon": -80.2389,
-            "stadium": "Hard Rock Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Canopy",
-            "capacity": 65326,
-            "Off": 10,
-            "Def": 17,
-            "SOS": ".419",
-            "TO": +2,
-            "BasePlayoff": 64.0,
-            "Rating": 1570,
-        },
-        {
-            "team": "Minnesota Vikings",
-            "abbr": "MIN",
-            "lat": 44.9738,
-            "lon": -93.2575,
-            "stadium": "U.S. Bank Stadium",
-            "surface": "Act Global Turf",
-            "roof": "Fixed Translucent Roof",
-            "capacity": 66860,
-            "Off": 19,
-            "Def": 16,
-            "SOS": ".474",
-            "TO": 0,
-            "BasePlayoff": 48.0,
-            "Rating": 1535,
-        },
-        {
-            "team": "New England Patriots",
-            "abbr": "NE",
-            "lat": 42.0909,
-            "lon": -71.2643,
-            "stadium": "Gillette Stadium",
-            "surface": "FieldTurf CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 65878,
-            "Off": 31,
-            "Def": 25,
-            "SOS": ".471",
-            "TO": -6,
-            "BasePlayoff": 22.0,
-            "Rating": 1480,
-        },
-        {
-            "team": "New Orleans Saints",
-            "abbr": "NO",
-            "lat": 29.9511,
-            "lon": -90.0812,
-            "stadium": "Caesars Superdome",
-            "surface": "FieldTurf Revolution",
-            "roof": "Fixed Dome",
-            "capacity": 73208,
-            "Off": 13,
-            "Def": 23,
-            "SOS": ".505",
-            "TO": +1,
-            "BasePlayoff": 44.0,
-            "Rating": 1520,
-        },
-        {
-            "team": "New York Giants",
-            "abbr": "NYG",
-            "lat": 40.8350,
-            "lon": -74.1200,
-            "stadium": "MetLife Stadium",
-            "surface": "FieldTurf CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 82500,
-            "Off": 28,
-            "Def": 26,
-            "SOS": ".554",
-            "TO": -5,
-            "BasePlayoff": 25.0,
-            "Rating": 1485,
-        },
-        {
-            "team": "New York Jets",
-            "abbr": "NYJ",
-            "lat": 40.7920,
-            "lon": -74.0300,
-            "stadium": "MetLife Stadium",
-            "surface": "FieldTurf CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 82500,
-            "Off": 21,
-            "Def": 5,
-            "SOS": ".495",
-            "TO": +2,
-            "BasePlayoff": 52.0,
-            "Rating": 1540,
-        },
-        {
-            "team": "Philadelphia Eagles",
-            "abbr": "PHI",
-            "lat": 39.9008,
-            "lon": -75.1675,
-            "stadium": "Lincoln Financial Field",
-            "surface": "GrassMaster Hybrid",
-            "roof": "Open / Outdoor",
-            "capacity": 69796,
-            "Off": 11,
-            "Def": 6,
-            "SOS": ".453",
-            "TO": +4,
-            "BasePlayoff": 73.0,
-            "Rating": 1590,
-        },
-        {
-            "team": "Pittsburgh Steelers",
-            "abbr": "PIT",
-            "lat": 40.4468,
-            "lon": -80.0158,
-            "stadium": "Acrisure Stadium",
-            "surface": "Kentucky Bluegrass",
-            "roof": "Open / Outdoor",
-            "capacity": 68400,
-            "Off": 23,
-            "Def": 1,
-            "SOS": ".502",
-            "TO": +6,
-            "BasePlayoff": 58.0,
-            "Rating": 1555,
-        },
-        {
-            "team": "San Francisco 49ers",
-            "abbr": "SF",
-            "lat": 37.4033,
-            "lon": -121.9694,
-            "stadium": "Levi's Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 68500,
-            "Off": 2,
-            "Def": 5,
-            "SOS": ".564",
-            "TO": +7,
-            "BasePlayoff": 85.0,
-            "Rating": 1630,
-        },
-        {
-            "team": "Seattle Seahawks",
-            "abbr": "SEA",
-            "lat": 47.5952,
-            "lon": -122.3316,
-            "stadium": "Lumen Field",
-            "surface": "FieldTurf CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 68740,
-            "Off": 12,
-            "Def": 24,
-            "SOS": ".498",
-            "TO": 0,
-            "BasePlayoff": 53.0,
-            "Rating": 1545,
-        },
-        {
-            "team": "Tampa Bay Buccaneers",
-            "abbr": "TB",
-            "lat": 27.9759,
-            "lon": -82.5033,
-            "stadium": "Raymond James Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 69218,
-            "Off": 17,
-            "Def": 22,
-            "SOS": ".502",
-            "TO": +2,
-            "BasePlayoff": 47.0,
-            "Rating": 1530,
-        },
-        {
-            "team": "Tennessee Titans",
-            "abbr": "TEN",
-            "lat": 36.1665,
-            "lon": -86.7713,
-            "stadium": "Nissan Stadium",
-            "surface": "Matrix Helix Turf",
-            "roof": "Open / Outdoor",
-            "capacity": 69143,
-            "Off": 29,
-            "Def": 27,
-            "SOS": ".522",
-            "TO": -4,
-            "BasePlayoff": 26.0,
-            "Rating": 1490,
-        },
-        {
-            "team": "Washington Commanders",
-            "abbr": "WAS",
-            "lat": 38.9076,
-            "lon": -76.8645,
-            "stadium": "Northwest Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 67617,
-            "Off": 25,
-            "Def": 28,
-            "SOS": ".436",
-            "TO": -2,
-            "BasePlayoff": 38.0,
-            "Rating": 1510,
-        },
-    ]
-    df = pd.DataFrame(base_data)
+def _get_file_mtime_ns(path):
+    """Return file mtime in nanoseconds, or None if the file does not exist."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
 
+
+def load_team_data():
     rank_file = "team_rankings.csv"
     if os.path.exists(rank_file):
         try:
@@ -879,14 +384,580 @@ def load_team_data():
             pd.errors.EmptyDataError,
         ):
             df = df.copy()
+    try:
+        file_mtime = os.stat(rank_file).st_mtime_ns
+    except OSError:
+        file_mtime = None
 
-    df["logo_url"] = df["abbr"].apply(
-        lambda x: f"https://a.espncdn.com/i/teamlogos/nfl/500/{x.lower()}.png"
-    )
-    df["ticket_link"] = df["team"].apply(
-        lambda x: f"https://www.ticketmaster.com/search?q={x.replace(' ', '+')}+tickets"
-    )
-    return df
+    cached_loader = getattr(load_team_data, "_cached_loader", None)
+    if cached_loader is None:
+
+        @st.cache_data(show_spinner=False)
+        def _load_team_data_cached(rank_file, file_mtime):
+            base_data = [
+                {
+                    "team": "Arizona Cardinals",
+                    "abbr": "ARI",
+                    "lat": 33.5276,
+                    "lon": -112.2626,
+                    "stadium": "State Farm Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Retractable Roof",
+                    "capacity": 63400,
+                    "Off": 18,
+                    "Def": 22,
+                    "SOS": ".536",
+                    "TO": -2,
+                    "BasePlayoff": 32.0,
+                    "Rating": 1500,
+                },
+                {
+                    "team": "Atlanta Falcons",
+                    "abbr": "ATL",
+                    "lat": 33.7554,
+                    "lon": -84.4010,
+                    "stadium": "Mercedes-Benz Stadium",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Retractable Roof",
+                    "capacity": 71000,
+                    "Off": 14,
+                    "Def": 16,
+                    "SOS": ".519",
+                    "TO": +1,
+                    "BasePlayoff": 45.0,
+                    "Rating": 1520,
+                },
+                {
+                    "team": "Baltimore Ravens",
+                    "abbr": "BAL",
+                    "lat": 39.2779,
+                    "lon": -76.6227,
+                    "stadium": "M&T Bank Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 71008,
+                    "Off": 2,
+                    "Def": 3,
+                    "SOS": ".529",
+                    "TO": +7,
+                    "BasePlayoff": 82.0,
+                    "Rating": 1620,
+                },
+                {
+                    "team": "Buffalo Bills",
+                    "abbr": "BUF",
+                    "lat": 42.7731,
+                    "lon": -78.7922,
+                    "stadium": "Highmark Stadium",
+                    "surface": "Kentucky Bluegrass",
+                    "roof": "Open / Canopy",
+                    "capacity": 60108,
+                    "Off": 3,
+                    "Def": 8,
+                    "SOS": ".467",
+                    "TO": +5,
+                    "BasePlayoff": 78.0,
+                    "Rating": 1610,
+                },
+                {
+                    "team": "Carolina Panthers",
+                    "abbr": "CAR",
+                    "lat": 35.2258,
+                    "lon": -80.8528,
+                    "stadium": "Bank of America Stadium",
+                    "surface": "FieldTurf Vertex CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 74867,
+                    "Off": 30,
+                    "Def": 31,
+                    "SOS": ".498",
+                    "TO": -9,
+                    "BasePlayoff": 18.0,
+                    "Rating": 1470,
+                },
+                {
+                    "team": "Chicago Bears",
+                    "abbr": "CHI",
+                    "lat": 41.8623,
+                    "lon": -87.6167,
+                    "stadium": "Soldier Field",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 61500,
+                    "Off": 20,
+                    "Def": 12,
+                    "SOS": ".554",
+                    "TO": 0,
+                    "BasePlayoff": 40.0,
+                    "Rating": 1510,
+                },
+                {
+                    "team": "Cincinnati Bengals",
+                    "abbr": "CIN",
+                    "lat": 39.0955,
+                    "lon": -84.5160,
+                    "stadium": "Paycor Stadium",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 65515,
+                    "Off": 6,
+                    "Def": 19,
+                    "SOS": ".478",
+                    "TO": +3,
+                    "BasePlayoff": 68.0,
+                    "Rating": 1580,
+                },
+                {
+                    "team": "Cleveland Browns",
+                    "abbr": "CLE",
+                    "lat": 41.5061,
+                    "lon": -81.6995,
+                    "stadium": "Huntington Bank Field",
+                    "surface": "Kentucky Bluegrass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 67431,
+                    "Off": 22,
+                    "Def": 4,
+                    "SOS": ".536",
+                    "TO": -4,
+                    "BasePlayoff": 48.0,
+                    "Rating": 1530,
+                },
+                {
+                    "team": "Dallas Cowboys",
+                    "abbr": "DAL",
+                    "lat": 32.7473,
+                    "lon": -97.0945,
+                    "stadium": "AT&T Stadium",
+                    "surface": "Matrix Helix Turf",
+                    "roof": "Retractable Roof",
+                    "capacity": 80000,
+                    "Off": 5,
+                    "Def": 11,
+                    "SOS": ".522",
+                    "TO": +4,
+                    "BasePlayoff": 72.0,
+                    "Rating": 1590,
+                },
+                {
+                    "team": "Denver Broncos",
+                    "abbr": "DEN",
+                    "lat": 39.7439,
+                    "lon": -105.0201,
+                    "stadium": "Empower Field at Mile High",
+                    "surface": "Kentucky Bluegrass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 76125,
+                    "Off": 24,
+                    "Def": 15,
+                    "SOS": ".502",
+                    "TO": -1,
+                    "BasePlayoff": 35.0,
+                    "Rating": 1505,
+                },
+                {
+                    "team": "Detroit Lions",
+                    "abbr": "DET",
+                    "lat": 42.3400,
+                    "lon": -83.0456,
+                    "stadium": "Ford Field",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Fixed Dome",
+                    "capacity": 65000,
+                    "Off": 1,
+                    "Def": 10,
+                    "SOS": ".510",
+                    "TO": +6,
+                    "BasePlayoff": 75.0,
+                    "Rating": 1600,
+                },
+                {
+                    "team": "Green Bay Packers",
+                    "abbr": "GB",
+                    "lat": 44.5013,
+                    "lon": -88.0622,
+                    "stadium": "Lambeau Field",
+                    "surface": "SISGrass Hybrid",
+                    "roof": "Open / Outdoor",
+                    "capacity": 81441,
+                    "Off": 8,
+                    "Def": 13,
+                    "SOS": ".533",
+                    "TO": +3,
+                    "BasePlayoff": 70.0,
+                    "Rating": 1585,
+                },
+                {
+                    "team": "Houston Texans",
+                    "abbr": "HOU",
+                    "lat": 29.6847,
+                    "lon": -95.4107,
+                    "stadium": "NRG Stadium",
+                    "surface": "Matrix Helix Turf",
+                    "roof": "Retractable Roof",
+                    "capacity": 72220,
+                    "Off": 9,
+                    "Def": 9,
+                    "SOS": ".481",
+                    "TO": +5,
+                    "BasePlayoff": 65.0,
+                    "Rating": 1575,
+                },
+                {
+                    "team": "Indianapolis Colts",
+                    "abbr": "IND",
+                    "lat": 39.7601,
+                    "lon": -86.1639,
+                    "stadium": "Lucas Oil Stadium",
+                    "surface": "Shaw Sports Turf",
+                    "roof": "Retractable Roof",
+                    "capacity": 67000,
+                    "Off": 17,
+                    "Def": 21,
+                    "SOS": ".457",
+                    "TO": -1,
+                    "BasePlayoff": 42.0,
+                    "Rating": 1515,
+                },
+                {
+                    "team": "Jacksonville Jaguars",
+                    "abbr": "JAX",
+                    "lat": 30.3239,
+                    "lon": -81.6373,
+                    "stadium": "EverBank Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 67814,
+                    "Off": 16,
+                    "Def": 20,
+                    "SOS": ".478",
+                    "TO": 0,
+                    "BasePlayoff": 46.0,
+                    "Rating": 1525,
+                },
+                {
+                    "team": "Kansas City Chiefs",
+                    "abbr": "KC",
+                    "lat": 39.0489,
+                    "lon": -94.4839,
+                    "stadium": "GEHA Field at Arrowhead",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 76416,
+                    "Off": 4,
+                    "Def": 2,
+                    "SOS": ".488",
+                    "TO": +8,
+                    "BasePlayoff": 92.0,
+                    "Rating": 1650,
+                },
+                {
+                    "team": "Las Vegas Raiders",
+                    "abbr": "LV",
+                    "lat": 36.0909,
+                    "lon": -115.1833,
+                    "stadium": "Allegiant Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Fixed Dome",
+                    "capacity": 65000,
+                    "Off": 27,
+                    "Def": 14,
+                    "SOS": ".540",
+                    "TO": -3,
+                    "BasePlayoff": 28.0,
+                    "Rating": 1495,
+                },
+                {
+                    "team": "Los Angeles Chargers",
+                    "abbr": "LAC",
+                    "lat": 33.9250,
+                    "lon": -118.2850,
+                    "stadium": "SoFi Stadium",
+                    "surface": "Matrix Helix Turf",
+                    "roof": "Fixed Translucent Canopy",
+                    "capacity": 70240,
+                    "Off": 15,
+                    "Def": 7,
+                    "SOS": ".467",
+                    "TO": +2,
+                    "BasePlayoff": 55.0,
+                    "Rating": 1550,
+                },
+                {
+                    "team": "Los Angeles Rams",
+                    "abbr": "LAR",
+                    "lat": 33.9800,
+                    "lon": -118.3900,
+                    "stadium": "SoFi Stadium",
+                    "surface": "Matrix Helix Turf",
+                    "roof": "Fixed Translucent Canopy",
+                    "capacity": 70240,
+                    "Off": 7,
+                    "Def": 18,
+                    "SOS": ".505",
+                    "TO": +1,
+                    "BasePlayoff": 62.0,
+                    "Rating": 1565,
+                },
+                {
+                    "team": "Miami Dolphins",
+                    "abbr": "MIA",
+                    "lat": 25.9580,
+                    "lon": -80.2389,
+                    "stadium": "Hard Rock Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Canopy",
+                    "capacity": 65326,
+                    "Off": 10,
+                    "Def": 17,
+                    "SOS": ".419",
+                    "TO": +2,
+                    "BasePlayoff": 64.0,
+                    "Rating": 1570,
+                },
+                {
+                    "team": "Minnesota Vikings",
+                    "abbr": "MIN",
+                    "lat": 44.9738,
+                    "lon": -93.2575,
+                    "stadium": "U.S. Bank Stadium",
+                    "surface": "Act Global Turf",
+                    "roof": "Fixed Translucent Roof",
+                    "capacity": 66860,
+                    "Off": 19,
+                    "Def": 16,
+                    "SOS": ".474",
+                    "TO": 0,
+                    "BasePlayoff": 48.0,
+                    "Rating": 1535,
+                },
+                {
+                    "team": "New England Patriots",
+                    "abbr": "NE",
+                    "lat": 42.0909,
+                    "lon": -71.2643,
+                    "stadium": "Gillette Stadium",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 65878,
+                    "Off": 31,
+                    "Def": 25,
+                    "SOS": ".471",
+                    "TO": -6,
+                    "BasePlayoff": 22.0,
+                    "Rating": 1480,
+                },
+                {
+                    "team": "New Orleans Saints",
+                    "abbr": "NO",
+                    "lat": 29.9511,
+                    "lon": -90.0812,
+                    "stadium": "Caesars Superdome",
+                    "surface": "FieldTurf Revolution",
+                    "roof": "Fixed Dome",
+                    "capacity": 73208,
+                    "Off": 13,
+                    "Def": 23,
+                    "SOS": ".505",
+                    "TO": +1,
+                    "BasePlayoff": 44.0,
+                    "Rating": 1520,
+                },
+                {
+                    "team": "New York Giants",
+                    "abbr": "NYG",
+                    "lat": 40.8350,
+                    "lon": -74.1200,
+                    "stadium": "MetLife Stadium",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 82500,
+                    "Off": 28,
+                    "Def": 26,
+                    "SOS": ".554",
+                    "TO": -5,
+                    "BasePlayoff": 25.0,
+                    "Rating": 1485,
+                },
+                {
+                    "team": "New York Jets",
+                    "abbr": "NYJ",
+                    "lat": 40.7920,
+                    "lon": -74.0300,
+                    "stadium": "MetLife Stadium",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 82500,
+                    "Off": 21,
+                    "Def": 5,
+                    "SOS": ".495",
+                    "TO": +2,
+                    "BasePlayoff": 52.0,
+                    "Rating": 1540,
+                },
+                {
+                    "team": "Philadelphia Eagles",
+                    "abbr": "PHI",
+                    "lat": 39.9008,
+                    "lon": -75.1675,
+                    "stadium": "Lincoln Financial Field",
+                    "surface": "GrassMaster Hybrid",
+                    "roof": "Open / Outdoor",
+                    "capacity": 69796,
+                    "Off": 11,
+                    "Def": 6,
+                    "SOS": ".453",
+                    "TO": +4,
+                    "BasePlayoff": 73.0,
+                    "Rating": 1590,
+                },
+                {
+                    "team": "Pittsburgh Steelers",
+                    "abbr": "PIT",
+                    "lat": 40.4468,
+                    "lon": -80.0158,
+                    "stadium": "Acrisure Stadium",
+                    "surface": "Kentucky Bluegrass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 68400,
+                    "Off": 23,
+                    "Def": 1,
+                    "SOS": ".502",
+                    "TO": +6,
+                    "BasePlayoff": 58.0,
+                    "Rating": 1555,
+                },
+                {
+                    "team": "San Francisco 49ers",
+                    "abbr": "SF",
+                    "lat": 37.4033,
+                    "lon": -121.9694,
+                    "stadium": "Levi's Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 68500,
+                    "Off": 2,
+                    "Def": 5,
+                    "SOS": ".564",
+                    "TO": +7,
+                    "BasePlayoff": 85.0,
+                    "Rating": 1630,
+                },
+                {
+                    "team": "Seattle Seahawks",
+                    "abbr": "SEA",
+                    "lat": 47.5952,
+                    "lon": -122.3316,
+                    "stadium": "Lumen Field",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 68740,
+                    "Off": 12,
+                    "Def": 24,
+                    "SOS": ".498",
+                    "TO": 0,
+                    "BasePlayoff": 53.0,
+                    "Rating": 1545,
+                },
+                {
+                    "team": "Tampa Bay Buccaneers",
+                    "abbr": "TB",
+                    "lat": 27.9759,
+                    "lon": -82.5033,
+                    "stadium": "Raymond James Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 69218,
+                    "Off": 17,
+                    "Def": 22,
+                    "SOS": ".502",
+                    "TO": +2,
+                    "BasePlayoff": 47.0,
+                    "Rating": 1530,
+                },
+                {
+                    "team": "Tennessee Titans",
+                    "abbr": "TEN",
+                    "lat": 36.1665,
+                    "lon": -86.7713,
+                    "stadium": "Nissan Stadium",
+                    "surface": "Matrix Helix Turf",
+                    "roof": "Open / Outdoor",
+                    "capacity": 69143,
+                    "Off": 29,
+                    "Def": 27,
+                    "SOS": ".522",
+                    "TO": -4,
+                    "BasePlayoff": 26.0,
+                    "Rating": 1490,
+                },
+                {
+                    "team": "Washington Commanders",
+                    "abbr": "WAS",
+                    "lat": 38.9076,
+                    "lon": -76.8645,
+                    "stadium": "Northwest Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 67617,
+                    "Off": 25,
+                    "Def": 28,
+                    "SOS": ".436",
+                    "TO": -2,
+                    "BasePlayoff": 38.0,
+                    "Rating": 1510,
+                },
+            ]
+            df = pd.DataFrame(base_data)
+
+            if file_mtime is not None and os.path.exists(rank_file):
+                try:
+                    rank_df = pd.read_csv(rank_file)
+                    if "abbr" in rank_df.columns:
+                        rank_df = clean_abbr(rank_df, ["abbr"]).drop_duplicates(
+                            subset=["abbr"], keep="last"
+                        )
+                        update_cols = [
+                            c
+                            for c in ["Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"]
+                            if c in rank_df.columns
+                        ]
+                        merged = pd.merge(
+                            df,
+                            rank_df[["abbr", *update_cols]],
+                            on="abbr",
+                            how="left",
+                            suffixes=("", "_new"),
+                        )
+                        for col in update_cols:
+                            new_col = f"{col}_new"
+                            if new_col in merged.columns:
+                                merged[col] = merged[new_col].combine_first(merged[col])
+                                merged = merged.drop(columns=[new_col])
+                        df = merged
+                except (
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    AttributeError,
+                    RuntimeError,
+                    LookupError,
+                ) as exc:
+                    _ = exc
+
+            df["logo_url"] = df["abbr"].apply(
+                lambda x: f"https://a.espncdn.com/i/teamlogos/nfl/500/{x.lower()}.png"
+            )
+            df["ticket_link"] = df["team"].apply(
+                lambda x: f"https://www.ticketmaster.com/search?q={x.replace(' ', '+')}+tickets"
+            )
+            return df
+
+        load_team_data._cached_loader = _load_team_data_cached
+        cached_loader = _load_team_data_cached
+
+    return cached_loader(rank_file, file_mtime)
 
 
 df_teams = load_team_data()
@@ -894,19 +965,93 @@ team_dict = df_teams.set_index("abbr").to_dict("index")
 
 
 # =====================================================================
-# DIRECT NFLVERSE CSV LOADERS (Bypasses archived nfl_data_py package)
+# DIRECT NFLVERSE LOADERS (Projected Parquet with CSV usecols fallback)
 # =====================================================================
+NFLVERSE_SCHEDULE_COLUMNS = (
+    "game_id",
+    "season",
+    "game_type",
+    "week",
+    "home_team",
+    "away_team",
+    "result",
+    "spread_line",
+)
+NFLVERSE_INJURY_COLUMNS = (
+    "team",
+    "week",
+    "full_name",
+    "position",
+    "report_status",
+    "practice_status",
+    "report_primary_injury",
+    "practice_primary_injury",
+)
+NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS = (
+    "season_type",
+    "player_display_name",
+    "fantasy_points_ppr",
+    "team",
+    "position",
+    "week",
+)
+NFLVERSE_WEEKLY_STATS_CSV_COLUMNS = frozenset(
+    {
+        "season_type",
+        "player_display_name",
+        "player_name",
+        "fantasy_points_ppr",
+        "fantasy_points",
+        "recent_team",
+        "team",
+        "position",
+        "week",
+    }
+)
+
+
+def _read_nflverse_parquet_with_csv_fallback(
+    parquet_url,
+    csv_url,
+    parquet_cols,
+    csv_allowed_cols=None,
+):
+    """Loads a projected nflverse Parquet asset first, falling back to filtered CSV on error."""
+    allowed_csv = frozenset(parquet_cols if csv_allowed_cols is None else csv_allowed_cols)
+    try:
+        return pd.read_parquet(parquet_url, columns=list(parquet_cols))
+    except Exception:  # noqa: BLE001
+        return pd.read_csv(csv_url, usecols=lambda c: c in allowed_csv, low_memory=False)
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_official_schedules(year):
     source = "nflverse Official Schedule"
     urls = [
         "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv",
         "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv",
+    allowed_cols = frozenset(NFLVERSE_SCHEDULE_COLUMNS)
+    sources = [
+        (
+            "parquet",
+            "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.parquet",
+        ),
+        (
+            "csv",
+            "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv",
+        ),
+        (
+            "csv",
+            "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv",
+        ),
     ]
     any_fetch_succeeded = False
-    for url in urls:
+    for fmt, url in sources:
         try:
-            sched_df = fetch_csv_from_url(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
+            if fmt == "parquet":
+                sched_df = pd.read_parquet(url, columns=list(NFLVERSE_SCHEDULE_COLUMNS))
+            else:
+                sched_df = pd.read_csv(url, usecols=lambda c: c in allowed_cols, low_memory=False)
             any_fetch_succeeded = True
             reg_df = sched_df[
                 (sched_df["season"] == year) & (sched_df["game_type"] == "REG")
@@ -923,6 +1068,8 @@ def load_official_schedules(year):
             pd.errors.ParserError,
             pd.errors.EmptyDataError,
         ):
+                return {"status": "ok", "data": reg_df, "error": None}
+        except Exception:  # noqa: BLE001, S112
             continue
     if any_fetch_succeeded:
         return feed_empty(pd.DataFrame(), source=source)
@@ -955,7 +1102,23 @@ DEFAULT_WEEK = get_default_nfl_week(official_schedule)
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_weekly_predictions_csv(csv_path, file_mtime):
     """Load weekly_predictions.csv once per file modification time."""
-    if not os.path.exists(csv_path):
+    if file_mtime is None or not os.path.exists(csv_path):
+        return pd.DataFrame()
+    return pd.read_csv(csv_path)
+
+
+@st.cache_data(show_spinner=False)
+def load_model_metrics_csv(csv_path, file_mtime):
+    """Load model_metrics.csv once per file modification time."""
+    if file_mtime is None or not os.path.exists(csv_path):
+        return pd.DataFrame()
+    return pd.read_csv(csv_path)
+
+
+@st.cache_data(show_spinner=False)
+def load_feature_weights_csv(csv_path, file_mtime):
+    """Load feature_weights.csv once per file modification time."""
+    if file_mtime is None or not os.path.exists(csv_path):
         return pd.DataFrame()
     return pd.read_csv(csv_path)
 
@@ -981,6 +1144,13 @@ def load_league_injuries(year):
     try:
         inj_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
         injuries = fetch_csv_from_url(inj_url, timeout=HTTP_TIMEOUT_SECONDS)
+        parquet_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.parquet"
+        csv_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
+        injuries = _read_nflverse_parquet_with_csv_fallback(
+            parquet_url,
+            csv_url,
+            NFLVERSE_INJURY_COLUMNS,
+        )
         injuries = clean_abbr(injuries, ["team"])
         if injuries.empty:
             return feed_empty(pd.DataFrame(), source=source)
@@ -1005,6 +1175,31 @@ def load_league_injuries(year):
 def load_team_headlines(team_abbr):
     """Per-team ESPN headlines loader with raise_for_status() and FeedResult."""
     source = "ESPN Team Headlines"
+def load_league_injuries_status(year):
+    """League-level cached injuries loader with projected Parquet and CSV fallback."""
+    try:
+        parquet_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.parquet"
+        csv_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
+        injuries = _read_nflverse_parquet_with_csv_fallback(
+            parquet_url,
+            csv_url,
+            NFLVERSE_INJURY_COLUMNS,
+        )
+        injuries = clean_abbr(injuries, ["team"])
+        if injuries.empty:
+            return {"status": "empty", "data": pd.DataFrame(), "error": None}
+        return {"status": "ok", "data": injuries, "error": None}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, LookupError):
+        return {
+            "status": "error",
+            "data": pd.DataFrame(),
+            "error": "Injury report feed is currently unavailable.",
+        }
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_team_headlines_status(team_abbr):
+    """Per-team ESPN headlines loader with explicit timeout and structured status."""
     try:
         espn_abbr = to_espn_abbr(team_abbr)
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{espn_abbr}/news"
@@ -1164,8 +1359,10 @@ def get_live_stadium_weather(lat, lon, roof_type):
         )
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def load_weekly_predictions(path, mtime):
+    if mtime is None or not os.path.exists(path):
+        return pd.DataFrame()
     df = pd.read_csv(path)
     return clean_abbr(df, ["home_team", "away_team"])
 
@@ -1284,6 +1481,9 @@ def load_live_rosters_and_meta():
         if isinstance(roster_df, pd.DataFrame) and not roster_df.empty:
             return feed_ok((roster_df, meta), source=source)
         return feed_empty((pd.DataFrame(), meta if isinstance(meta, dict) else {}), source=source)
+        return fetch_complete_fantasy_state(
+            credentials, allowed_league_ids=allowlist or None, include_waivers=False
+        )
     except (
         requests.RequestException,
         OSError,
@@ -1299,6 +1499,28 @@ def load_live_rosters_and_meta():
             error_message="Yahoo Fantasy roster feed is temporarily unavailable.",
             source=source,
         )
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_league_waivers(league_key, positions):
+    if fetch_league_waivers is None or not league_key or not positions:
+        return {}
+    credentials = get_yahoo_oauth_credentials()
+    if not credentials:
+        return {}
+    try:
+        return fetch_league_waivers(credentials, league_key, list(positions), count=3)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        RuntimeError,
+        LookupError,
+        requests.RequestException,
+    ):
+        return {}
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -1464,6 +1686,17 @@ def _load_nflverse_weekly_stats(year):
             url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
             weekly_df = fetch_csv_from_url(url, timeout=HTTP_TIMEOUT_SECONDS)
             any_fetch_succeeded = True
+    """Loads projected nflverse weekly player stats Parquet (with CSV fallback) for active or prior season."""
+    for yr in [year, year - 1]:
+        try:
+            parquet_url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.parquet"
+            csv_url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
+            weekly_df = _read_nflverse_parquet_with_csv_fallback(
+                parquet_url,
+                csv_url,
+                NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS,
+                csv_allowed_cols=NFLVERSE_WEEKLY_STATS_CSV_COLUMNS,
+            )
             if not weekly_df.empty:
                 return feed_ok(weekly_df, source=source)
         except (
@@ -1697,7 +1930,7 @@ def on_slate_week_change():
     sync_week_from_slate(st.session_state)
 
 
-st.sidebar.header("Matchup & Vitals Hub")
+render_section_heading("Matchup & Vitals Hub", level=2, sidebar=True)
 st.sidebar.caption("Schedule, Travel & Odds")
 
 team_df_row = df_teams[df_teams["team"] == st.session_state.selected_team].iloc[0]
@@ -2052,6 +2285,17 @@ current_adjusted_score = df_teams.loc[df_teams["abbr"] == selected_abbr, "adjust
 ]
 with st.sidebar.container(border=True):
     st.metric("🎯 Adjusted Playoff Odds", f"{current_adjusted_score}%")
+apply_live_weather = st.sidebar.checkbox(
+    "Inject live weather penalty into odds",
+    key="apply_live_weather",
+    disabled=not weather_available,
+    help=(
+        "Unavailable while live stadium weather cannot be fetched."
+        if not weather_available
+        else "Replaces manual Weather Severity with the live Open-Meteo stadium weather penalty."
+    ),
+)
+
 st.sidebar.markdown(f"### 🎯 Adjusted Playoff Odds: {current_adjusted_score}%")
 st.sidebar.download_button(
     label="⬇️ Export Adjusted Rankings (CSV)",
@@ -2103,9 +2347,10 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
         raw_home_prob = 0.50
         game_match = pd.DataFrame()
 
-        if os.path.exists(ml_file):
+        ml_mtime = _get_file_mtime_ns(ml_file)
+        if ml_mtime is not None:
             try:
-                ml_df = load_weekly_predictions(ml_file, os.stat(ml_file).st_mtime_ns)
+                ml_df = load_weekly_predictions(ml_file, ml_mtime)
                 game_match = ml_df[
                     (ml_df["week"] == selected_week)
                     & (ml_df["home_team"] == home_abbr)
@@ -2329,7 +2574,7 @@ else:
 # WEEKLY SLATE & SPREAD EDGE BOARD
 # =====================================================================
 st.markdown("---")
-st.header("Weekly Slate & Spread Edge Board")
+render_section_heading("Weekly Slate & Spread Edge Board", level=2)
 
 _predictions_path = "weekly_predictions.csv"
 _predictions_mtime = (
@@ -2383,9 +2628,11 @@ if not full_slate_df.empty:
         team_search = st.text_input(
             "Filter by team",
             placeholder="Filter by team...",
-            label_visibility="collapsed",
+            label_visibility="visible",
             key="slate_team_search",
         )
+
+    active_theme = detect_streamlit_theme()
 
     filtered_slate = filter_weekly_slate(
         full_slate_df,
@@ -2422,6 +2669,16 @@ if not full_slate_df.empty:
             width="stretch",
             key="download_weekly_slate_csv",
         )
+    st.markdown(
+        build_slate_summary_html(
+            total_games=summary["total_games"],
+            published_lines=summary["published_lines"],
+            actionable_edges=summary["actionable_edges"],
+            theme=active_theme,
+            ats_badge=season_ats_badge,
+        ),
+        unsafe_allow_html=True,
+    )
 
     if filtered_slate.empty:
         st.info(
@@ -2432,17 +2689,7 @@ if not full_slate_df.empty:
         has_missing_edges = display_df["Spread Edge (pts)"].isna().any()
 
         def _highlight_actionable_edge(val):
-            if isinstance(val, str):
-                if val.endswith(" pts"):
-                    try:
-                        if float(val.replace(" pts", "")) >= 2.0:
-                            return "background-color: #E6F4EA; color: #137333; font-weight: 600;"
-                    except ValueError:
-                        return ""
-                return "color: #808495;"
-            if pd.notna(val) and float(val) >= 2.0:
-                return "background-color: #E6F4EA; color: #137333; font-weight: 600;"
-            return ""
+            return style_slate_edge_cell(val, theme=active_theme)
 
         formatters = {
             "Home Win %": lambda v: f"{v:.1f}%",
@@ -2533,11 +2780,10 @@ if has_matchup:
     raw_home_prob = 0.50
     game_match = pd.DataFrame()
 
-    if os.path.exists(ml_file):
+    ml_mtime = _get_file_mtime_ns(ml_file)
+    if ml_mtime is not None:
         try:
-            ml_df = pd.read_csv(ml_file)
-            ml_df["home_team"] = ml_df["home_team"].replace(NFL_ABBR_MAP)
-            ml_df["away_team"] = ml_df["away_team"].replace(NFL_ABBR_MAP)
+            ml_df = load_weekly_predictions(ml_file, ml_mtime)
             game_match = ml_df[
                 (ml_df["week"] == selected_week)
                 & (ml_df["home_team"] == home_abbr)
@@ -2565,6 +2811,10 @@ if has_matchup:
     raw_home_prob = max(0.01, min(0.99, raw_home_prob))
     home_log_odds = math.log(raw_home_prob / (1.0 - raw_home_prob))
 
+    active_wea_val = (
+        live_weather["penalty"]
+        if (apply_live_weather and weather_available and live_weather is not None)
+        else wea_val
     _, active_wea_val = resolve_live_weather_state(
         apply_live_weather,
         weather_available,
@@ -2639,9 +2889,10 @@ acc, brier, ll = 65.4, 0.215, 0.612
 latest_run_date = None
 stale_days = None
 m_df = pd.DataFrame()
-if os.path.exists(metrics_file):
+metrics_mtime = _get_file_mtime_ns(metrics_file)
+if metrics_mtime is not None:
     try:
-        m_df = pd.read_csv(metrics_file)
+        m_df = load_model_metrics_csv(metrics_file, metrics_mtime)
         if not m_df.empty:
             if "date" in m_df.columns:
                 parsed_dates = pd.to_datetime(m_df["date"], errors="coerce")
@@ -2738,23 +2989,13 @@ map_hdr_col, map_legend_col = st.columns([2, 3])
 with map_hdr_col:
     st.header("Interactive NFL Landscape")
 with map_legend_col:
-    legend_parts = [
-        "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;'>"
-        "<span style='width:10px;height:10px;border-radius:50%;background:#bb0027;display:inline-block;'></span>"
-        "Selected Franchise</span>",
-        "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;'>"
-        "<span style='width:10px;height:10px;border-radius:50%;background:#0f294a;display:inline-block;'></span>"
-        "Opponent / Venue</span>",
-    ]
-    if has_matchup and travel_distance_miles > 0:
-        legend_parts.append(
-            f"<span style='display:inline-flex;align-items:center;gap:6px;'>"
-            f"<span style='width:18px;border-top:2px dashed #0f294a;display:inline-block;'></span>"
-            f"Week {selected_week} Travel Arc ({travel_distance_miles:,.0f} mi)</span>"
-        )
     st.markdown(
-        f"<div style='display:flex;justify-content:flex-end;align-items:center;padding-top:10px;font-size:13px;color:#44474e;'>"
-        f"{''.join(legend_parts)}</div>",
+        build_map_legend_html(
+            selected_week=selected_week,
+            has_matchup=has_matchup,
+            travel_distance_miles=travel_distance_miles,
+            theme=detect_streamlit_theme(),
+        ),
         unsafe_allow_html=True,
     )
 
@@ -2800,6 +3041,7 @@ tab_perf = top_tabs[1]
 tab_fantasy = top_tabs[2]
 
 
+@st.cache_resource(max_entries=32, show_spinner=False)
 def build_nfl_map(
     team_markers_tuple,
     active_team=None,
@@ -2985,25 +3227,15 @@ def build_nfl_map(
 with tab_map:
     map_hdr_col, map_legend_col = st.columns([2, 3])
     with map_hdr_col:
-        st.subheader("Interactive NFL Landscape")
+        render_section_heading("Interactive NFL Landscape", level=2)
     with map_legend_col:
-        legend_parts = [
-            "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;'>"
-            "<span style='width:10px;height:10px;border-radius:50%;background:#bb0027;display:inline-block;'></span>"
-            "Selected Franchise</span>",
-            "<span style='display:inline-flex;align-items:center;gap:6px;margin-right:14px;'>"
-            "<span style='width:10px;height:10px;border-radius:50%;background:#0f294a;display:inline-block;'></span>"
-            "Opponent / Venue</span>",
-        ]
-        if has_matchup and travel_distance_miles > 0:
-            legend_parts.append(
-                f"<span style='display:inline-flex;align-items:center;gap:6px;'>"
-                f"<span style='width:18px;border-top:2px dashed #0f294a;display:inline-block;'></span>"
-                f"Week {selected_week} Travel Arc ({travel_distance_miles:,.0f} mi)</span>"
-            )
         st.markdown(
-            f"<div style='display:flex;justify-content:flex-end;align-items:center;padding-top:10px;font-size:13px;color:#44474e;'>"
-            f"{''.join(legend_parts)}</div>",
+            build_map_legend_html(
+                selected_week=selected_week,
+                has_matchup=has_matchup,
+                travel_distance_miles=travel_distance_miles,
+                theme=detect_streamlit_theme(),
+            ),
             unsafe_allow_html=True,
         )
 
@@ -3100,6 +3332,7 @@ with tab_map:
 
                 lw = matchup_ctx["live_weather"]
                 if weather_available and lw is not None:
+                if lw is not None:
                     st.markdown(
                         f"**🌤️ Live Stadium Weather:** `{lw['temp']}°F | {lw['wind']} mph wind | {lw['condition']}`"
                     )
@@ -3107,6 +3340,7 @@ with tab_map:
                     st.warning(
                         f"🌤️ **Live Stadium Weather Unavailable ({weather_res.source}):** {weather_res.error_message}"
                     )
+                    st.caption("🌤️ Live stadium weather unavailable.")
 
                 if matchup_ctx["away_usual_surface"] != matchup_ctx[
                     "dest_surface"
@@ -3135,7 +3369,7 @@ with tab_map:
                 st.metric(
                     label="Adjusted Matchup Win Likelihood", value=f"{matchup_ctx['win_prob']}%"
                 )
-                st.progress(
+                render_labeled_progress(
                     safe_progress_val(matchup_ctx["win_prob"]),
                     text=f"Adjusted matchup win likelihood: {matchup_ctx['win_prob']}%",
                 )
@@ -3254,9 +3488,9 @@ with tab_map:
                 st.caption(f"Clock: {tab_live_data['clock']}")
                 current_wp = tab_live_data["wp"] if tab_live_data["wp"] is not None else win_prob
                 st.metric(label="In-Game Live Win Probability", value=f"{current_wp}%")
-                st.progress(
+                render_labeled_progress(
                     safe_progress_val(current_wp),
-                    text=f"In-game live win probability: {current_wp}%",
+                    text=f"In-game win probability: {current_wp}%",
                 )
                 if tab_live_data.get("possession"):
                     st.caption(f"Last Play: {tab_live_data['possession']}")
@@ -3274,7 +3508,7 @@ with tab_map:
                 else:
                     st.info(f"⏳ **Upcoming Matchup:** vs. {opp_name}")
                 st.metric(label="Projected Pre-Game Win Likelihood", value=f"{win_prob}%")
-                st.progress(
+                render_labeled_progress(
                     safe_progress_val(win_prob),
                     text=f"Projected pre-game win likelihood: {win_prob}%",
                 )
@@ -3326,15 +3560,28 @@ with tab_map:
 with tab_perf:
     metrics_file = "model_metrics.csv"
     acc, brier, ll = 65.4, 0.215, 0.612
+    latest_run_date = None
+    stale_days = None
     m_df = pd.DataFrame()
-    if os.path.exists(metrics_file):
+    metrics_mtime = _get_file_mtime_ns(metrics_file)
+    if metrics_mtime is not None:
         try:
-            m_df = pd.read_csv(metrics_file)
+            m_df = load_model_metrics_csv(metrics_file, metrics_mtime)
             if not m_df.empty:
-                latest_m = m_df.iloc[-1]
-                acc = round(latest_m["accuracy"] * 100.0, 1)
-                brier = round(latest_m["brier_score"], 3)
-                ll = round(latest_m["log_loss"], 3)
+                if "date" in m_df.columns:
+                    parsed_dates = pd.to_datetime(m_df["date"], errors="coerce")
+                    valid_dates = parsed_dates.dropna()
+                    if not valid_dates.empty:
+                        latest_idx = valid_dates.idxmax()
+                        latest_m = m_df.loc[latest_idx]
+                        latest_run_date = valid_dates.loc[latest_idx].date()
+                    else:
+                        latest_m = m_df.iloc[-1]
+                else:
+                    latest_m = m_df.iloc[-1]
+                acc = round(float(latest_m["accuracy"]) * 100.0, 1)
+                brier = round(float(latest_m["brier_score"]), 3)
+                ll = round(float(latest_m["log_loss"]), 3)
         except (
             OSError,
             ValueError,
@@ -3345,10 +3592,38 @@ with tab_perf:
         ):
             acc = None
 
+    if os.path.exists("data_manifest.json"):
+        try:
+            with open("data_manifest.json", encoding="utf-8") as mf:
+                manifest_data = json.load(mf)
+            raw_ts = manifest_data.get("last_run_utc")
+            if raw_ts:
+                latest_run_date = datetime.datetime.fromisoformat(
+                    str(raw_ts).replace("Z", "+00:00")
+                ).date()
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RuntimeError,
+            LookupError,
+        ) as exc:
+            _ = exc
+
+    if latest_run_date is not None:
+        stale_days = (datetime.date.today() - latest_run_date).days
+
     freshness_label = get_pipeline_freshness_label("data_manifest.json", m_df)
 
-    st.subheader("📊 Algorithmic Performance (Out-of-Time Backtested)")
+    render_section_heading("📊 Algorithmic Performance (Out-of-Time Backtested)", level=2)
     st.caption(f"Pipeline Status: **{freshness_label}**")
+    if stale_days is not None and stale_days > STALE_METRICS_DAYS and latest_run_date is not None:
+        st.info(
+            f"Model metrics were last recorded on **{latest_run_date.isoformat()}** "
+            f"({stale_days} days ago) and may be stale until the next pipeline run."
+        )
 
     col1, col2, col3 = st.columns(3)
     col1.metric(
@@ -3390,14 +3665,14 @@ with tab_perf:
             )
 
     st.markdown("---")
-    st.header("🎯 Model Calibration & Accuracy Audit")
+    render_section_heading("🎯 Model Calibration & Accuracy Audit", level=2)
 
     ml_file = "weekly_predictions.csv"
 
-    if os.path.exists(ml_file):
+    ml_mtime = _get_file_mtime_ns(ml_file)
+    if ml_mtime is not None:
         try:
-            _audit_mtime = os.stat(ml_file).st_mtime_ns
-            audit_raw = deduplicate_predictions(load_weekly_predictions_csv(ml_file, _audit_mtime))
+            audit_raw = deduplicate_predictions(load_weekly_predictions_csv(ml_file, ml_mtime))
             audit_raw["week"] = pd.to_numeric(audit_raw["week"], errors="coerce")
 
             # Compute staleness from weekly_predictions.csv BEFORE live schedule backfill
@@ -3409,7 +3684,7 @@ with tab_perf:
 
             # Cached ATS-graded predictions (includes live schedule result & line backfill)
             ats_graded_df = load_cached_ats_audit(
-                ml_file, _audit_mtime, official_schedule, CURRENT_YEAR
+                ml_file, ml_mtime, official_schedule, CURRENT_YEAR
             )
 
             # Backfill live completed results from nflverse schedule up through current week
@@ -3569,7 +3844,7 @@ with tab_perf:
                         index_label="Week",
                         caption=build_audit_chart_caption(),
                         max_decimals=1,
-                        color=get_audit_bar_palette(),
+                        color=get_audit_bar_palette(detect_streamlit_theme()),
                         stack=False,
                     )
                     st.markdown("**Raw Margin Ledger**")
@@ -3697,7 +3972,7 @@ with tab_perf:
                                 index_label="Week",
                                 caption="Tracks cumulative flat-bet profit in units risking 1 unit per decided spread pick at -110 odds.",
                                 max_decimals=2,
-                                color=get_audit_bar_palette()[0],
+                                color=get_audit_bar_palette(detect_streamlit_theme())[0],
                             )
                     else:
                         st.info(
@@ -3742,8 +4017,12 @@ with tab_perf:
                     "Every week, the algorithm retrains itself on the newest data. This chart extracts the actual mathematical weights (coefficients) from the AI's Ridge regression brain. As the season progresses, you will literally watch it dynamically shift priority between these variables based on what is actually winning football games."
                 )
 
-                if os.path.exists("feature_weights.csv"):
-                    weights_df = pd.read_csv("feature_weights.csv").set_index("Feature")
+                weights_file = "feature_weights.csv"
+                weights_mtime = _get_file_mtime_ns(weights_file)
+                if weights_mtime is not None:
+                    weights_df = load_feature_weights_csv(weights_file, weights_mtime).set_index(
+                        "Feature"
+                    )
                     top_feature = weights_df.iloc[:, 0].idxmax() if not weights_df.empty else "N/A"
                     top_weight = weights_df.iloc[:, 0].max() if not weights_df.empty else 0.0
                     render_accessible_chart(
@@ -3808,7 +4087,9 @@ if tab_fantasy is not None:
         sync_cooldown_remaining = None
         col_head, col_sync = st.columns([3.5, 1])
         with col_head:
-            st.header("⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit")
+            render_section_heading(
+                "⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit", level=2
+            )
         with col_sync:
             st.write("")
             if st.button("🔄 Force Real-Time Sync", width="stretch"):
@@ -3816,6 +4097,7 @@ if tab_fantasy is not None:
                 if allowed:
                     with st.spinner("Refreshing live fantasy and scoreboard caches..."):
                         load_live_rosters_and_meta.clear()
+                        load_league_waivers.clear()
                         load_sleeper_user_leagues.clear()
                         load_sleeper_league_data.clear()
                         fetch_espn_scoreboard.clear()
@@ -3854,9 +4136,7 @@ if tab_fantasy is not None:
             live_roster_df, live_league_metadata = pd.DataFrame(), {}
 
         # Initialize fantasy mode & manual roster in session_state
-        if fantasy_authorized and not live_roster_df.empty:
-            default_fantasy_mode = "yahoo"
-        elif yahoo_creds_present or yahoo_auth_configured:
+        if yahoo_creds_present or yahoo_auth_configured:
             default_fantasy_mode = "yahoo"
         else:
             default_fantasy_mode = "demo"
@@ -3882,7 +4162,7 @@ if tab_fantasy is not None:
                 return "Sleeper Sync"
             if not fantasy_authorized:
                 return "Live Yahoo Sync · Locked"
-            return "Live Yahoo Sync" if not live_roster_df.empty else "Live Yahoo Sync · Setup"
+            return "Live Yahoo Sync" if yahoo_creds_present else "Live Yahoo Sync · Setup"
 
         roster_mode_options = ["demo", "manual", "sleeper", "yahoo"]
         if hasattr(st, "segmented_control"):
@@ -3892,7 +4172,7 @@ if tab_fantasy is not None:
                 "Roster Source Mode",
                 options=roster_mode_options,
                 format_func=_format_mode_label,
-                label_visibility="collapsed",
+                label_visibility="visible",
                 key="fantasy_mode_switcher",
             )
             if picked_mode is not None:
@@ -3904,7 +4184,7 @@ if tab_fantasy is not None:
                 index=roster_mode_options.index(st.session_state.fantasy_roster_mode),
                 format_func=_format_mode_label,
                 horizontal=True,
-                label_visibility="collapsed",
+                label_visibility="visible",
             )
 
         active_mode = st.session_state.fantasy_roster_mode
@@ -4250,6 +4530,8 @@ if tab_fantasy is not None:
 
                 if roster_res.is_error:
                     st.warning(f"⚠️ **{roster_res.source} Unavailable:** {roster_res.error_message}")
+                fantasy_authorized = True
+                live_roster_df, live_league_metadata = load_live_rosters_and_meta()
 
                 if not live_roster_df.empty:
                     active_roster_df = live_roster_df
@@ -4414,7 +4696,10 @@ if tab_fantasy is not None:
                     )
 
                 with col_directives:
-                    st.subheader(f"Algorithmic Decision Matrix & Directives (Week {selected_week})")
+                    render_section_heading(
+                        f"Algorithmic Decision Matrix & Directives (Week {selected_week})",
+                        level=3,
+                    )
                     directives_issued = False
 
                     max_ir = league_limits.get("IR", 1)
@@ -4431,17 +4716,25 @@ if tab_fantasy is not None:
                         directives_issued = True
                         for _, ir_p in ir_eligible_on_bench.iterrows():
                             if ir_occupied_count >= max_ir:
-                                st.error(
-                                    f"⛔ **STRUCTURAL BOTTLENECK: IR Overflow**\n\n"
-                                    f"- **Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).\n"
-                                    f"- **Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).\n"
-                                    f"- **Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition."
+                                render_bulleted_alert(
+                                    "error",
+                                    "STRUCTURAL BOTTLENECK: IR Overflow",
+                                    [
+                                        f"**Asset:** **{ir_p['Player']}** carries an active **{ir_p['Health_Status']}** designation but is burning a regular bench spot (`BN`).",
+                                        f"**Cause:** Dynamic league capacity is maxed at **{max_ir} IR slot(s)** (Occupied by: {', '.join(ir_occupied_players)}).",
+                                        "**Action Required:** Monitor active IR players. Unblock this slot as soon as a player clears protocol to generate a free waiver acquisition.",
+                                    ],
+                                    icon="⛔",
                                 )
                             else:
-                                st.info(
-                                    f"💡 **OPTIMIZATION: Open IR Slot Available**\n\n"
-                                    f"- **Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.\n"
-                                    f"- **Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff."
+                                render_bulleted_alert(
+                                    "info",
+                                    "OPTIMIZATION: Open IR Slot Available",
+                                    [
+                                        f"**Action:** Shift **{ir_p['Player']}** to your vacant IR slot immediately.",
+                                        "**Result:** Unlocks 1 free roster spot for a speculative skill-position stash prior to kickoff.",
+                                    ],
+                                    icon="💡",
                                 )
 
                     benched_skill = bench[
@@ -4505,17 +4798,37 @@ if tab_fantasy is not None:
 
                         for move in start_sit_moves:
                             if move["Starter_Player"] not in seen_starters:
-                                st.error(
-                                    f"🚨 **SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected**\n\n"
-                                    f"- **Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.\n"
-                                    f"- **Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.\n"
-                                    f"- **Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points."
+                                render_bulleted_alert(
+                                    "error",
+                                    "SUBOPTIMAL DEPLOYMENT: Matchup/Sit Error Detected",
+                                    [
+                                        f"**Benched Asset:** **{move['Bench_Player']}** (Matchup Proj: {move['Bench_Val']} pts) is trapped on your bench.",
+                                        f"**Active Vulnerability:** **{move['Starter_Player']}** (Matchup Proj: {move['Starter_Val']} pts) is currently starting in the **{move['Slot']}** slot.",
+                                        f"**Directive:** Based on defensive matchup variances, bench {move['Starter_Player']} and activate {move['Bench_Player']} immediately to recover **{round(move['Bench_Val'] - move['Starter_Val'], 1)}** projected points.",
+                                    ],
+                                    icon="🚨",
                                 )
                                 seen_starters.add(move["Starter_Player"])
 
                     injured_starters = starters[starters["Health_Status"].isin(["Q", "D", "O"])]
                     if not injured_starters.empty:
                         directives_issued = True
+                        unhedged_missing_positions = []
+                        for _, s in injured_starters.iterrows():
+                            if s["NFL_Team"] in effective_locked_teams:
+                                continue
+                            pos = s["Real_Pos"]
+                            if bench[bench["Real_Pos"] == pos].empty and pos not in waiver_pool:
+                                unhedged_missing_positions.append(pos)
+
+                        league_key = current_meta.get("league_key")
+                        if active_mode == "yahoo" and league_key and unhedged_missing_positions:
+                            fetched_waivers = load_league_waivers(
+                                league_key, tuple(sorted(set(unhedged_missing_positions)))
+                            )
+                            if fetched_waivers:
+                                waiver_pool = {**waiver_pool, **fetched_waivers}
+
                         for _, s in injured_starters.iterrows():
                             if s["NFL_Team"] in effective_locked_teams:
                                 continue
@@ -4531,10 +4844,14 @@ if tab_fantasy is not None:
                             )
 
                             if pos_bench.empty:
-                                st.warning(
-                                    f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**\n\n"
-                                    f"- **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.\n"
-                                    f"- **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
+                                render_bulleted_alert(
+                                    "warning",
+                                    f"ACTION REQUIRED: Critical {pos} Fragility",
+                                    [
+                                        f"**Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.",
+                                        f"**Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning.",
+                                    ],
+                                    icon="🚨",
                                 )
                             else:
                                 healthy_backup = pos_bench[pos_bench["Health_Status"] == "Healthy"]
@@ -4543,10 +4860,14 @@ if tab_fantasy is not None:
                                     if not healthy_backup.empty
                                     else pos_bench.iloc[0]["Player"]
                                 )
-                                st.info(
-                                    f"⚠️ **LINEUP ALERT: Pre-Game Contingency Swap**\n\n"
-                                    f"- **Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.\n"
-                                    f"- **In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs."
+                                render_bulleted_alert(
+                                    "info",
+                                    "LINEUP ALERT: Pre-Game Contingency Swap",
+                                    [
+                                        f"**Starter:** **{s['Player']} ({s['NFL_Team']})** is **{s['Health_Status']}**.",
+                                        f"**In-House Protocol:** Roster holds redundancy via **{backup_name}**. Prepare to swap into starting lineup if game-time scratch occurs.",
+                                    ],
+                                    icon="⚠️",
                                 )
 
                     kickers_on_bench = bench[bench["Real_Pos"] == "K"]
