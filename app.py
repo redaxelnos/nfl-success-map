@@ -364,567 +364,590 @@ def safe_int(val, default=0):
         return default
 
 
+def _get_file_mtime_ns(path):
+    """Return file mtime in nanoseconds, or None if the file does not exist."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
 def load_team_data():
-    base_data = [
-        {
-            "team": "Arizona Cardinals",
-            "abbr": "ARI",
-            "lat": 33.5276,
-            "lon": -112.2626,
-            "stadium": "State Farm Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Retractable Roof",
-            "capacity": 63400,
-            "Off": 18,
-            "Def": 22,
-            "SOS": ".536",
-            "TO": -2,
-            "BasePlayoff": 32.0,
-            "Rating": 1500,
-        },
-        {
-            "team": "Atlanta Falcons",
-            "abbr": "ATL",
-            "lat": 33.7554,
-            "lon": -84.4010,
-            "stadium": "Mercedes-Benz Stadium",
-            "surface": "FieldTurf CORE",
-            "roof": "Retractable Roof",
-            "capacity": 71000,
-            "Off": 14,
-            "Def": 16,
-            "SOS": ".519",
-            "TO": +1,
-            "BasePlayoff": 45.0,
-            "Rating": 1520,
-        },
-        {
-            "team": "Baltimore Ravens",
-            "abbr": "BAL",
-            "lat": 39.2779,
-            "lon": -76.6227,
-            "stadium": "M&T Bank Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 71008,
-            "Off": 2,
-            "Def": 3,
-            "SOS": ".529",
-            "TO": +7,
-            "BasePlayoff": 82.0,
-            "Rating": 1620,
-        },
-        {
-            "team": "Buffalo Bills",
-            "abbr": "BUF",
-            "lat": 42.7731,
-            "lon": -78.7922,
-            "stadium": "Highmark Stadium",
-            "surface": "Kentucky Bluegrass",
-            "roof": "Open / Canopy",
-            "capacity": 60108,
-            "Off": 3,
-            "Def": 8,
-            "SOS": ".467",
-            "TO": +5,
-            "BasePlayoff": 78.0,
-            "Rating": 1610,
-        },
-        {
-            "team": "Carolina Panthers",
-            "abbr": "CAR",
-            "lat": 35.2258,
-            "lon": -80.8528,
-            "stadium": "Bank of America Stadium",
-            "surface": "FieldTurf Vertex CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 74867,
-            "Off": 30,
-            "Def": 31,
-            "SOS": ".498",
-            "TO": -9,
-            "BasePlayoff": 18.0,
-            "Rating": 1470,
-        },
-        {
-            "team": "Chicago Bears",
-            "abbr": "CHI",
-            "lat": 41.8623,
-            "lon": -87.6167,
-            "stadium": "Soldier Field",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 61500,
-            "Off": 20,
-            "Def": 12,
-            "SOS": ".554",
-            "TO": 0,
-            "BasePlayoff": 40.0,
-            "Rating": 1510,
-        },
-        {
-            "team": "Cincinnati Bengals",
-            "abbr": "CIN",
-            "lat": 39.0955,
-            "lon": -84.5160,
-            "stadium": "Paycor Stadium",
-            "surface": "FieldTurf CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 65515,
-            "Off": 6,
-            "Def": 19,
-            "SOS": ".478",
-            "TO": +3,
-            "BasePlayoff": 68.0,
-            "Rating": 1580,
-        },
-        {
-            "team": "Cleveland Browns",
-            "abbr": "CLE",
-            "lat": 41.5061,
-            "lon": -81.6995,
-            "stadium": "Huntington Bank Field",
-            "surface": "Kentucky Bluegrass",
-            "roof": "Open / Outdoor",
-            "capacity": 67431,
-            "Off": 22,
-            "Def": 4,
-            "SOS": ".536",
-            "TO": -4,
-            "BasePlayoff": 48.0,
-            "Rating": 1530,
-        },
-        {
-            "team": "Dallas Cowboys",
-            "abbr": "DAL",
-            "lat": 32.7473,
-            "lon": -97.0945,
-            "stadium": "AT&T Stadium",
-            "surface": "Matrix Helix Turf",
-            "roof": "Retractable Roof",
-            "capacity": 80000,
-            "Off": 5,
-            "Def": 11,
-            "SOS": ".522",
-            "TO": +4,
-            "BasePlayoff": 72.0,
-            "Rating": 1590,
-        },
-        {
-            "team": "Denver Broncos",
-            "abbr": "DEN",
-            "lat": 39.7439,
-            "lon": -105.0201,
-            "stadium": "Empower Field at Mile High",
-            "surface": "Kentucky Bluegrass",
-            "roof": "Open / Outdoor",
-            "capacity": 76125,
-            "Off": 24,
-            "Def": 15,
-            "SOS": ".502",
-            "TO": -1,
-            "BasePlayoff": 35.0,
-            "Rating": 1505,
-        },
-        {
-            "team": "Detroit Lions",
-            "abbr": "DET",
-            "lat": 42.3400,
-            "lon": -83.0456,
-            "stadium": "Ford Field",
-            "surface": "FieldTurf CORE",
-            "roof": "Fixed Dome",
-            "capacity": 65000,
-            "Off": 1,
-            "Def": 10,
-            "SOS": ".510",
-            "TO": +6,
-            "BasePlayoff": 75.0,
-            "Rating": 1600,
-        },
-        {
-            "team": "Green Bay Packers",
-            "abbr": "GB",
-            "lat": 44.5013,
-            "lon": -88.0622,
-            "stadium": "Lambeau Field",
-            "surface": "SISGrass Hybrid",
-            "roof": "Open / Outdoor",
-            "capacity": 81441,
-            "Off": 8,
-            "Def": 13,
-            "SOS": ".533",
-            "TO": +3,
-            "BasePlayoff": 70.0,
-            "Rating": 1585,
-        },
-        {
-            "team": "Houston Texans",
-            "abbr": "HOU",
-            "lat": 29.6847,
-            "lon": -95.4107,
-            "stadium": "NRG Stadium",
-            "surface": "Matrix Helix Turf",
-            "roof": "Retractable Roof",
-            "capacity": 72220,
-            "Off": 9,
-            "Def": 9,
-            "SOS": ".481",
-            "TO": +5,
-            "BasePlayoff": 65.0,
-            "Rating": 1575,
-        },
-        {
-            "team": "Indianapolis Colts",
-            "abbr": "IND",
-            "lat": 39.7601,
-            "lon": -86.1639,
-            "stadium": "Lucas Oil Stadium",
-            "surface": "Shaw Sports Turf",
-            "roof": "Retractable Roof",
-            "capacity": 67000,
-            "Off": 17,
-            "Def": 21,
-            "SOS": ".457",
-            "TO": -1,
-            "BasePlayoff": 42.0,
-            "Rating": 1515,
-        },
-        {
-            "team": "Jacksonville Jaguars",
-            "abbr": "JAX",
-            "lat": 30.3239,
-            "lon": -81.6373,
-            "stadium": "EverBank Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 67814,
-            "Off": 16,
-            "Def": 20,
-            "SOS": ".478",
-            "TO": 0,
-            "BasePlayoff": 46.0,
-            "Rating": 1525,
-        },
-        {
-            "team": "Kansas City Chiefs",
-            "abbr": "KC",
-            "lat": 39.0489,
-            "lon": -94.4839,
-            "stadium": "GEHA Field at Arrowhead",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 76416,
-            "Off": 4,
-            "Def": 2,
-            "SOS": ".488",
-            "TO": +8,
-            "BasePlayoff": 92.0,
-            "Rating": 1650,
-        },
-        {
-            "team": "Las Vegas Raiders",
-            "abbr": "LV",
-            "lat": 36.0909,
-            "lon": -115.1833,
-            "stadium": "Allegiant Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Fixed Dome",
-            "capacity": 65000,
-            "Off": 27,
-            "Def": 14,
-            "SOS": ".540",
-            "TO": -3,
-            "BasePlayoff": 28.0,
-            "Rating": 1495,
-        },
-        {
-            "team": "Los Angeles Chargers",
-            "abbr": "LAC",
-            "lat": 33.9250,
-            "lon": -118.2850,
-            "stadium": "SoFi Stadium",
-            "surface": "Matrix Helix Turf",
-            "roof": "Fixed Translucent Canopy",
-            "capacity": 70240,
-            "Off": 15,
-            "Def": 7,
-            "SOS": ".467",
-            "TO": +2,
-            "BasePlayoff": 55.0,
-            "Rating": 1550,
-        },
-        {
-            "team": "Los Angeles Rams",
-            "abbr": "LAR",
-            "lat": 33.9800,
-            "lon": -118.3900,
-            "stadium": "SoFi Stadium",
-            "surface": "Matrix Helix Turf",
-            "roof": "Fixed Translucent Canopy",
-            "capacity": 70240,
-            "Off": 7,
-            "Def": 18,
-            "SOS": ".505",
-            "TO": +1,
-            "BasePlayoff": 62.0,
-            "Rating": 1565,
-        },
-        {
-            "team": "Miami Dolphins",
-            "abbr": "MIA",
-            "lat": 25.9580,
-            "lon": -80.2389,
-            "stadium": "Hard Rock Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Canopy",
-            "capacity": 65326,
-            "Off": 10,
-            "Def": 17,
-            "SOS": ".419",
-            "TO": +2,
-            "BasePlayoff": 64.0,
-            "Rating": 1570,
-        },
-        {
-            "team": "Minnesota Vikings",
-            "abbr": "MIN",
-            "lat": 44.9738,
-            "lon": -93.2575,
-            "stadium": "U.S. Bank Stadium",
-            "surface": "Act Global Turf",
-            "roof": "Fixed Translucent Roof",
-            "capacity": 66860,
-            "Off": 19,
-            "Def": 16,
-            "SOS": ".474",
-            "TO": 0,
-            "BasePlayoff": 48.0,
-            "Rating": 1535,
-        },
-        {
-            "team": "New England Patriots",
-            "abbr": "NE",
-            "lat": 42.0909,
-            "lon": -71.2643,
-            "stadium": "Gillette Stadium",
-            "surface": "FieldTurf CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 65878,
-            "Off": 31,
-            "Def": 25,
-            "SOS": ".471",
-            "TO": -6,
-            "BasePlayoff": 22.0,
-            "Rating": 1480,
-        },
-        {
-            "team": "New Orleans Saints",
-            "abbr": "NO",
-            "lat": 29.9511,
-            "lon": -90.0812,
-            "stadium": "Caesars Superdome",
-            "surface": "FieldTurf Revolution",
-            "roof": "Fixed Dome",
-            "capacity": 73208,
-            "Off": 13,
-            "Def": 23,
-            "SOS": ".505",
-            "TO": +1,
-            "BasePlayoff": 44.0,
-            "Rating": 1520,
-        },
-        {
-            "team": "New York Giants",
-            "abbr": "NYG",
-            "lat": 40.8350,
-            "lon": -74.1200,
-            "stadium": "MetLife Stadium",
-            "surface": "FieldTurf CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 82500,
-            "Off": 28,
-            "Def": 26,
-            "SOS": ".554",
-            "TO": -5,
-            "BasePlayoff": 25.0,
-            "Rating": 1485,
-        },
-        {
-            "team": "New York Jets",
-            "abbr": "NYJ",
-            "lat": 40.7920,
-            "lon": -74.0300,
-            "stadium": "MetLife Stadium",
-            "surface": "FieldTurf CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 82500,
-            "Off": 21,
-            "Def": 5,
-            "SOS": ".495",
-            "TO": +2,
-            "BasePlayoff": 52.0,
-            "Rating": 1540,
-        },
-        {
-            "team": "Philadelphia Eagles",
-            "abbr": "PHI",
-            "lat": 39.9008,
-            "lon": -75.1675,
-            "stadium": "Lincoln Financial Field",
-            "surface": "GrassMaster Hybrid",
-            "roof": "Open / Outdoor",
-            "capacity": 69796,
-            "Off": 11,
-            "Def": 6,
-            "SOS": ".453",
-            "TO": +4,
-            "BasePlayoff": 73.0,
-            "Rating": 1590,
-        },
-        {
-            "team": "Pittsburgh Steelers",
-            "abbr": "PIT",
-            "lat": 40.4468,
-            "lon": -80.0158,
-            "stadium": "Acrisure Stadium",
-            "surface": "Kentucky Bluegrass",
-            "roof": "Open / Outdoor",
-            "capacity": 68400,
-            "Off": 23,
-            "Def": 1,
-            "SOS": ".502",
-            "TO": +6,
-            "BasePlayoff": 58.0,
-            "Rating": 1555,
-        },
-        {
-            "team": "San Francisco 49ers",
-            "abbr": "SF",
-            "lat": 37.4033,
-            "lon": -121.9694,
-            "stadium": "Levi's Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 68500,
-            "Off": 2,
-            "Def": 5,
-            "SOS": ".564",
-            "TO": +7,
-            "BasePlayoff": 85.0,
-            "Rating": 1630,
-        },
-        {
-            "team": "Seattle Seahawks",
-            "abbr": "SEA",
-            "lat": 47.5952,
-            "lon": -122.3316,
-            "stadium": "Lumen Field",
-            "surface": "FieldTurf CORE",
-            "roof": "Open / Outdoor",
-            "capacity": 68740,
-            "Off": 12,
-            "Def": 24,
-            "SOS": ".498",
-            "TO": 0,
-            "BasePlayoff": 53.0,
-            "Rating": 1545,
-        },
-        {
-            "team": "Tampa Bay Buccaneers",
-            "abbr": "TB",
-            "lat": 27.9759,
-            "lon": -82.5033,
-            "stadium": "Raymond James Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 69218,
-            "Off": 17,
-            "Def": 22,
-            "SOS": ".502",
-            "TO": +2,
-            "BasePlayoff": 47.0,
-            "Rating": 1530,
-        },
-        {
-            "team": "Tennessee Titans",
-            "abbr": "TEN",
-            "lat": 36.1665,
-            "lon": -86.7713,
-            "stadium": "Nissan Stadium",
-            "surface": "Matrix Helix Turf",
-            "roof": "Open / Outdoor",
-            "capacity": 69143,
-            "Off": 29,
-            "Def": 27,
-            "SOS": ".522",
-            "TO": -4,
-            "BasePlayoff": 26.0,
-            "Rating": 1490,
-        },
-        {
-            "team": "Washington Commanders",
-            "abbr": "WAS",
-            "lat": 38.9076,
-            "lon": -76.8645,
-            "stadium": "Northwest Stadium",
-            "surface": "Bermuda Grass",
-            "roof": "Open / Outdoor",
-            "capacity": 67617,
-            "Off": 25,
-            "Def": 28,
-            "SOS": ".436",
-            "TO": -2,
-            "BasePlayoff": 38.0,
-            "Rating": 1510,
-        },
-    ]
-    df = pd.DataFrame(base_data)
-
     rank_file = "team_rankings.csv"
-    if os.path.exists(rank_file):
-        try:
-            rank_df = pd.read_csv(rank_file)
-            if "abbr" in rank_df.columns:
-                rank_df = clean_abbr(rank_df, ["abbr"]).drop_duplicates(
-                    subset=["abbr"], keep="last"
-                )
-                update_cols = [
-                    c
-                    for c in ["Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"]
-                    if c in rank_df.columns
-                ]
-                merged = pd.merge(
-                    df,
-                    rank_df[["abbr", *update_cols]],
-                    on="abbr",
-                    how="left",
-                    suffixes=("", "_new"),
-                )
-                for col in update_cols:
-                    new_col = f"{col}_new"
-                    if new_col in merged.columns:
-                        merged[col] = merged[new_col].combine_first(merged[col])
-                        merged.drop(columns=[new_col], inplace=True)
-                df = merged
-        except (
-            OSError,
-            ValueError,
-            TypeError,
-            KeyError,
-            AttributeError,
-            RuntimeError,
-            LookupError,
-        ) as exc:
-            _ = exc
+    try:
+        file_mtime = os.stat(rank_file).st_mtime_ns
+    except OSError:
+        file_mtime = None
 
-    df["logo_url"] = df["abbr"].apply(
-        lambda x: f"https://a.espncdn.com/i/teamlogos/nfl/500/{x.lower()}.png"
-    )
-    df["ticket_link"] = df["team"].apply(
-        lambda x: f"https://www.ticketmaster.com/search?q={x.replace(' ', '+')}+tickets"
-    )
-    return df
+    cached_loader = getattr(load_team_data, "_cached_loader", None)
+    if cached_loader is None:
+
+        @st.cache_data(show_spinner=False)
+        def _load_team_data_cached(rank_file, file_mtime):
+            base_data = [
+                {
+                    "team": "Arizona Cardinals",
+                    "abbr": "ARI",
+                    "lat": 33.5276,
+                    "lon": -112.2626,
+                    "stadium": "State Farm Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Retractable Roof",
+                    "capacity": 63400,
+                    "Off": 18,
+                    "Def": 22,
+                    "SOS": ".536",
+                    "TO": -2,
+                    "BasePlayoff": 32.0,
+                    "Rating": 1500,
+                },
+                {
+                    "team": "Atlanta Falcons",
+                    "abbr": "ATL",
+                    "lat": 33.7554,
+                    "lon": -84.4010,
+                    "stadium": "Mercedes-Benz Stadium",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Retractable Roof",
+                    "capacity": 71000,
+                    "Off": 14,
+                    "Def": 16,
+                    "SOS": ".519",
+                    "TO": +1,
+                    "BasePlayoff": 45.0,
+                    "Rating": 1520,
+                },
+                {
+                    "team": "Baltimore Ravens",
+                    "abbr": "BAL",
+                    "lat": 39.2779,
+                    "lon": -76.6227,
+                    "stadium": "M&T Bank Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 71008,
+                    "Off": 2,
+                    "Def": 3,
+                    "SOS": ".529",
+                    "TO": +7,
+                    "BasePlayoff": 82.0,
+                    "Rating": 1620,
+                },
+                {
+                    "team": "Buffalo Bills",
+                    "abbr": "BUF",
+                    "lat": 42.7731,
+                    "lon": -78.7922,
+                    "stadium": "Highmark Stadium",
+                    "surface": "Kentucky Bluegrass",
+                    "roof": "Open / Canopy",
+                    "capacity": 60108,
+                    "Off": 3,
+                    "Def": 8,
+                    "SOS": ".467",
+                    "TO": +5,
+                    "BasePlayoff": 78.0,
+                    "Rating": 1610,
+                },
+                {
+                    "team": "Carolina Panthers",
+                    "abbr": "CAR",
+                    "lat": 35.2258,
+                    "lon": -80.8528,
+                    "stadium": "Bank of America Stadium",
+                    "surface": "FieldTurf Vertex CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 74867,
+                    "Off": 30,
+                    "Def": 31,
+                    "SOS": ".498",
+                    "TO": -9,
+                    "BasePlayoff": 18.0,
+                    "Rating": 1470,
+                },
+                {
+                    "team": "Chicago Bears",
+                    "abbr": "CHI",
+                    "lat": 41.8623,
+                    "lon": -87.6167,
+                    "stadium": "Soldier Field",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 61500,
+                    "Off": 20,
+                    "Def": 12,
+                    "SOS": ".554",
+                    "TO": 0,
+                    "BasePlayoff": 40.0,
+                    "Rating": 1510,
+                },
+                {
+                    "team": "Cincinnati Bengals",
+                    "abbr": "CIN",
+                    "lat": 39.0955,
+                    "lon": -84.5160,
+                    "stadium": "Paycor Stadium",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 65515,
+                    "Off": 6,
+                    "Def": 19,
+                    "SOS": ".478",
+                    "TO": +3,
+                    "BasePlayoff": 68.0,
+                    "Rating": 1580,
+                },
+                {
+                    "team": "Cleveland Browns",
+                    "abbr": "CLE",
+                    "lat": 41.5061,
+                    "lon": -81.6995,
+                    "stadium": "Huntington Bank Field",
+                    "surface": "Kentucky Bluegrass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 67431,
+                    "Off": 22,
+                    "Def": 4,
+                    "SOS": ".536",
+                    "TO": -4,
+                    "BasePlayoff": 48.0,
+                    "Rating": 1530,
+                },
+                {
+                    "team": "Dallas Cowboys",
+                    "abbr": "DAL",
+                    "lat": 32.7473,
+                    "lon": -97.0945,
+                    "stadium": "AT&T Stadium",
+                    "surface": "Matrix Helix Turf",
+                    "roof": "Retractable Roof",
+                    "capacity": 80000,
+                    "Off": 5,
+                    "Def": 11,
+                    "SOS": ".522",
+                    "TO": +4,
+                    "BasePlayoff": 72.0,
+                    "Rating": 1590,
+                },
+                {
+                    "team": "Denver Broncos",
+                    "abbr": "DEN",
+                    "lat": 39.7439,
+                    "lon": -105.0201,
+                    "stadium": "Empower Field at Mile High",
+                    "surface": "Kentucky Bluegrass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 76125,
+                    "Off": 24,
+                    "Def": 15,
+                    "SOS": ".502",
+                    "TO": -1,
+                    "BasePlayoff": 35.0,
+                    "Rating": 1505,
+                },
+                {
+                    "team": "Detroit Lions",
+                    "abbr": "DET",
+                    "lat": 42.3400,
+                    "lon": -83.0456,
+                    "stadium": "Ford Field",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Fixed Dome",
+                    "capacity": 65000,
+                    "Off": 1,
+                    "Def": 10,
+                    "SOS": ".510",
+                    "TO": +6,
+                    "BasePlayoff": 75.0,
+                    "Rating": 1600,
+                },
+                {
+                    "team": "Green Bay Packers",
+                    "abbr": "GB",
+                    "lat": 44.5013,
+                    "lon": -88.0622,
+                    "stadium": "Lambeau Field",
+                    "surface": "SISGrass Hybrid",
+                    "roof": "Open / Outdoor",
+                    "capacity": 81441,
+                    "Off": 8,
+                    "Def": 13,
+                    "SOS": ".533",
+                    "TO": +3,
+                    "BasePlayoff": 70.0,
+                    "Rating": 1585,
+                },
+                {
+                    "team": "Houston Texans",
+                    "abbr": "HOU",
+                    "lat": 29.6847,
+                    "lon": -95.4107,
+                    "stadium": "NRG Stadium",
+                    "surface": "Matrix Helix Turf",
+                    "roof": "Retractable Roof",
+                    "capacity": 72220,
+                    "Off": 9,
+                    "Def": 9,
+                    "SOS": ".481",
+                    "TO": +5,
+                    "BasePlayoff": 65.0,
+                    "Rating": 1575,
+                },
+                {
+                    "team": "Indianapolis Colts",
+                    "abbr": "IND",
+                    "lat": 39.7601,
+                    "lon": -86.1639,
+                    "stadium": "Lucas Oil Stadium",
+                    "surface": "Shaw Sports Turf",
+                    "roof": "Retractable Roof",
+                    "capacity": 67000,
+                    "Off": 17,
+                    "Def": 21,
+                    "SOS": ".457",
+                    "TO": -1,
+                    "BasePlayoff": 42.0,
+                    "Rating": 1515,
+                },
+                {
+                    "team": "Jacksonville Jaguars",
+                    "abbr": "JAX",
+                    "lat": 30.3239,
+                    "lon": -81.6373,
+                    "stadium": "EverBank Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 67814,
+                    "Off": 16,
+                    "Def": 20,
+                    "SOS": ".478",
+                    "TO": 0,
+                    "BasePlayoff": 46.0,
+                    "Rating": 1525,
+                },
+                {
+                    "team": "Kansas City Chiefs",
+                    "abbr": "KC",
+                    "lat": 39.0489,
+                    "lon": -94.4839,
+                    "stadium": "GEHA Field at Arrowhead",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 76416,
+                    "Off": 4,
+                    "Def": 2,
+                    "SOS": ".488",
+                    "TO": +8,
+                    "BasePlayoff": 92.0,
+                    "Rating": 1650,
+                },
+                {
+                    "team": "Las Vegas Raiders",
+                    "abbr": "LV",
+                    "lat": 36.0909,
+                    "lon": -115.1833,
+                    "stadium": "Allegiant Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Fixed Dome",
+                    "capacity": 65000,
+                    "Off": 27,
+                    "Def": 14,
+                    "SOS": ".540",
+                    "TO": -3,
+                    "BasePlayoff": 28.0,
+                    "Rating": 1495,
+                },
+                {
+                    "team": "Los Angeles Chargers",
+                    "abbr": "LAC",
+                    "lat": 33.9250,
+                    "lon": -118.2850,
+                    "stadium": "SoFi Stadium",
+                    "surface": "Matrix Helix Turf",
+                    "roof": "Fixed Translucent Canopy",
+                    "capacity": 70240,
+                    "Off": 15,
+                    "Def": 7,
+                    "SOS": ".467",
+                    "TO": +2,
+                    "BasePlayoff": 55.0,
+                    "Rating": 1550,
+                },
+                {
+                    "team": "Los Angeles Rams",
+                    "abbr": "LAR",
+                    "lat": 33.9800,
+                    "lon": -118.3900,
+                    "stadium": "SoFi Stadium",
+                    "surface": "Matrix Helix Turf",
+                    "roof": "Fixed Translucent Canopy",
+                    "capacity": 70240,
+                    "Off": 7,
+                    "Def": 18,
+                    "SOS": ".505",
+                    "TO": +1,
+                    "BasePlayoff": 62.0,
+                    "Rating": 1565,
+                },
+                {
+                    "team": "Miami Dolphins",
+                    "abbr": "MIA",
+                    "lat": 25.9580,
+                    "lon": -80.2389,
+                    "stadium": "Hard Rock Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Canopy",
+                    "capacity": 65326,
+                    "Off": 10,
+                    "Def": 17,
+                    "SOS": ".419",
+                    "TO": +2,
+                    "BasePlayoff": 64.0,
+                    "Rating": 1570,
+                },
+                {
+                    "team": "Minnesota Vikings",
+                    "abbr": "MIN",
+                    "lat": 44.9738,
+                    "lon": -93.2575,
+                    "stadium": "U.S. Bank Stadium",
+                    "surface": "Act Global Turf",
+                    "roof": "Fixed Translucent Roof",
+                    "capacity": 66860,
+                    "Off": 19,
+                    "Def": 16,
+                    "SOS": ".474",
+                    "TO": 0,
+                    "BasePlayoff": 48.0,
+                    "Rating": 1535,
+                },
+                {
+                    "team": "New England Patriots",
+                    "abbr": "NE",
+                    "lat": 42.0909,
+                    "lon": -71.2643,
+                    "stadium": "Gillette Stadium",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 65878,
+                    "Off": 31,
+                    "Def": 25,
+                    "SOS": ".471",
+                    "TO": -6,
+                    "BasePlayoff": 22.0,
+                    "Rating": 1480,
+                },
+                {
+                    "team": "New Orleans Saints",
+                    "abbr": "NO",
+                    "lat": 29.9511,
+                    "lon": -90.0812,
+                    "stadium": "Caesars Superdome",
+                    "surface": "FieldTurf Revolution",
+                    "roof": "Fixed Dome",
+                    "capacity": 73208,
+                    "Off": 13,
+                    "Def": 23,
+                    "SOS": ".505",
+                    "TO": +1,
+                    "BasePlayoff": 44.0,
+                    "Rating": 1520,
+                },
+                {
+                    "team": "New York Giants",
+                    "abbr": "NYG",
+                    "lat": 40.8350,
+                    "lon": -74.1200,
+                    "stadium": "MetLife Stadium",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 82500,
+                    "Off": 28,
+                    "Def": 26,
+                    "SOS": ".554",
+                    "TO": -5,
+                    "BasePlayoff": 25.0,
+                    "Rating": 1485,
+                },
+                {
+                    "team": "New York Jets",
+                    "abbr": "NYJ",
+                    "lat": 40.7920,
+                    "lon": -74.0300,
+                    "stadium": "MetLife Stadium",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 82500,
+                    "Off": 21,
+                    "Def": 5,
+                    "SOS": ".495",
+                    "TO": +2,
+                    "BasePlayoff": 52.0,
+                    "Rating": 1540,
+                },
+                {
+                    "team": "Philadelphia Eagles",
+                    "abbr": "PHI",
+                    "lat": 39.9008,
+                    "lon": -75.1675,
+                    "stadium": "Lincoln Financial Field",
+                    "surface": "GrassMaster Hybrid",
+                    "roof": "Open / Outdoor",
+                    "capacity": 69796,
+                    "Off": 11,
+                    "Def": 6,
+                    "SOS": ".453",
+                    "TO": +4,
+                    "BasePlayoff": 73.0,
+                    "Rating": 1590,
+                },
+                {
+                    "team": "Pittsburgh Steelers",
+                    "abbr": "PIT",
+                    "lat": 40.4468,
+                    "lon": -80.0158,
+                    "stadium": "Acrisure Stadium",
+                    "surface": "Kentucky Bluegrass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 68400,
+                    "Off": 23,
+                    "Def": 1,
+                    "SOS": ".502",
+                    "TO": +6,
+                    "BasePlayoff": 58.0,
+                    "Rating": 1555,
+                },
+                {
+                    "team": "San Francisco 49ers",
+                    "abbr": "SF",
+                    "lat": 37.4033,
+                    "lon": -121.9694,
+                    "stadium": "Levi's Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 68500,
+                    "Off": 2,
+                    "Def": 5,
+                    "SOS": ".564",
+                    "TO": +7,
+                    "BasePlayoff": 85.0,
+                    "Rating": 1630,
+                },
+                {
+                    "team": "Seattle Seahawks",
+                    "abbr": "SEA",
+                    "lat": 47.5952,
+                    "lon": -122.3316,
+                    "stadium": "Lumen Field",
+                    "surface": "FieldTurf CORE",
+                    "roof": "Open / Outdoor",
+                    "capacity": 68740,
+                    "Off": 12,
+                    "Def": 24,
+                    "SOS": ".498",
+                    "TO": 0,
+                    "BasePlayoff": 53.0,
+                    "Rating": 1545,
+                },
+                {
+                    "team": "Tampa Bay Buccaneers",
+                    "abbr": "TB",
+                    "lat": 27.9759,
+                    "lon": -82.5033,
+                    "stadium": "Raymond James Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 69218,
+                    "Off": 17,
+                    "Def": 22,
+                    "SOS": ".502",
+                    "TO": +2,
+                    "BasePlayoff": 47.0,
+                    "Rating": 1530,
+                },
+                {
+                    "team": "Tennessee Titans",
+                    "abbr": "TEN",
+                    "lat": 36.1665,
+                    "lon": -86.7713,
+                    "stadium": "Nissan Stadium",
+                    "surface": "Matrix Helix Turf",
+                    "roof": "Open / Outdoor",
+                    "capacity": 69143,
+                    "Off": 29,
+                    "Def": 27,
+                    "SOS": ".522",
+                    "TO": -4,
+                    "BasePlayoff": 26.0,
+                    "Rating": 1490,
+                },
+                {
+                    "team": "Washington Commanders",
+                    "abbr": "WAS",
+                    "lat": 38.9076,
+                    "lon": -76.8645,
+                    "stadium": "Northwest Stadium",
+                    "surface": "Bermuda Grass",
+                    "roof": "Open / Outdoor",
+                    "capacity": 67617,
+                    "Off": 25,
+                    "Def": 28,
+                    "SOS": ".436",
+                    "TO": -2,
+                    "BasePlayoff": 38.0,
+                    "Rating": 1510,
+                },
+            ]
+            df = pd.DataFrame(base_data)
+
+            if file_mtime is not None and os.path.exists(rank_file):
+                try:
+                    rank_df = pd.read_csv(rank_file)
+                    if "abbr" in rank_df.columns:
+                        rank_df = clean_abbr(rank_df, ["abbr"]).drop_duplicates(
+                            subset=["abbr"], keep="last"
+                        )
+                        update_cols = [
+                            c
+                            for c in ["Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"]
+                            if c in rank_df.columns
+                        ]
+                        merged = pd.merge(
+                            df,
+                            rank_df[["abbr", *update_cols]],
+                            on="abbr",
+                            how="left",
+                            suffixes=("", "_new"),
+                        )
+                        for col in update_cols:
+                            new_col = f"{col}_new"
+                            if new_col in merged.columns:
+                                merged[col] = merged[new_col].combine_first(merged[col])
+                                merged = merged.drop(columns=[new_col])
+                        df = merged
+                except (
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    AttributeError,
+                    RuntimeError,
+                    LookupError,
+                ) as exc:
+                    _ = exc
+
+            df["logo_url"] = df["abbr"].apply(
+                lambda x: f"https://a.espncdn.com/i/teamlogos/nfl/500/{x.lower()}.png"
+            )
+            df["ticket_link"] = df["team"].apply(
+                lambda x: f"https://www.ticketmaster.com/search?q={x.replace(' ', '+')}+tickets"
+            )
+            return df
+
+        load_team_data._cached_loader = _load_team_data_cached
+        cached_loader = _load_team_data_cached
+
+    return cached_loader(rank_file, file_mtime)
 
 
 df_teams = load_team_data()
@@ -1053,10 +1076,25 @@ DEFAULT_WEEK = get_default_nfl_week(official_schedule)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-@st.cache_data(ttl=3600)
 def load_weekly_predictions_csv(csv_path, file_mtime):
     """Load weekly_predictions.csv once per file modification time."""
-    if not os.path.exists(csv_path):
+    if file_mtime is None or not os.path.exists(csv_path):
+        return pd.DataFrame()
+    return pd.read_csv(csv_path)
+
+
+@st.cache_data(show_spinner=False)
+def load_model_metrics_csv(csv_path, file_mtime):
+    """Load model_metrics.csv once per file modification time."""
+    if file_mtime is None or not os.path.exists(csv_path):
+        return pd.DataFrame()
+    return pd.read_csv(csv_path)
+
+
+@st.cache_data(show_spinner=False)
+def load_feature_weights_csv(csv_path, file_mtime):
+    """Load feature_weights.csv once per file modification time."""
+    if file_mtime is None or not os.path.exists(csv_path):
         return pd.DataFrame()
     return pd.read_csv(csv_path)
 
@@ -1365,8 +1403,10 @@ def get_live_stadium_weather(lat, lon, roof_type):
         }
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def load_weekly_predictions(path, mtime):
+    if mtime is None or not os.path.exists(path):
+        return pd.DataFrame()
     df = pd.read_csv(path)
     return clean_abbr(df, ["home_team", "away_team"])
 
@@ -2260,9 +2300,10 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
         raw_home_prob = 0.50
         game_match = pd.DataFrame()
 
-        if os.path.exists(ml_file):
+        ml_mtime = _get_file_mtime_ns(ml_file)
+        if ml_mtime is not None:
             try:
-                ml_df = load_weekly_predictions(ml_file, os.stat(ml_file).st_mtime_ns)
+                ml_df = load_weekly_predictions(ml_file, ml_mtime)
                 game_match = ml_df[
                     (ml_df["week"] == selected_week)
                     & (ml_df["home_team"] == home_abbr)
@@ -2639,11 +2680,10 @@ if has_matchup:
     raw_home_prob = 0.50
     game_match = pd.DataFrame()
 
-    if os.path.exists(ml_file):
+    ml_mtime = _get_file_mtime_ns(ml_file)
+    if ml_mtime is not None:
         try:
-            ml_df = pd.read_csv(ml_file)
-            ml_df["home_team"] = ml_df["home_team"].replace(NFL_ABBR_MAP)
-            ml_df["away_team"] = ml_df["away_team"].replace(NFL_ABBR_MAP)
+            ml_df = load_weekly_predictions(ml_file, ml_mtime)
             game_match = ml_df[
                 (ml_df["week"] == selected_week)
                 & (ml_df["home_team"] == home_abbr)
@@ -2744,6 +2784,112 @@ if has_matchup:
         }
     )
 
+st.markdown("---")
+metrics_file = "model_metrics.csv"
+acc, brier, ll = 65.4, 0.215, 0.612
+latest_run_date = None
+stale_days = None
+m_df = pd.DataFrame()
+metrics_mtime = _get_file_mtime_ns(metrics_file)
+if metrics_mtime is not None:
+    try:
+        m_df = load_model_metrics_csv(metrics_file, metrics_mtime)
+        if not m_df.empty:
+            if "date" in m_df.columns:
+                parsed_dates = pd.to_datetime(m_df["date"], errors="coerce")
+                valid_dates = parsed_dates.dropna()
+                if not valid_dates.empty:
+                    latest_idx = valid_dates.idxmax()
+                    latest_m = m_df.loc[latest_idx]
+                    latest_run_date = valid_dates.loc[latest_idx].date()
+                else:
+                    latest_m = m_df.iloc[-1]
+            else:
+                latest_m = m_df.iloc[-1]
+            acc = round(float(latest_m["accuracy"]) * 100.0, 1)
+            brier = round(float(latest_m["brier_score"]), 3)
+            ll = round(float(latest_m["log_loss"]), 3)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        RuntimeError,
+        LookupError,
+    ) as exc:
+        _ = exc
+
+if os.path.exists("data_manifest.json"):
+    try:
+        with open("data_manifest.json", "r", encoding="utf-8") as mf:
+            manifest_data = json.load(mf)
+        raw_ts = manifest_data.get("last_run_utc")
+        if raw_ts:
+            latest_run_date = datetime.datetime.fromisoformat(
+                str(raw_ts).replace("Z", "+00:00")
+            ).date()
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        RuntimeError,
+        LookupError,
+    ) as exc:
+        _ = exc
+
+if latest_run_date is not None:
+    stale_days = (datetime.date.today() - latest_run_date).days
+
+freshness_label = get_pipeline_freshness_label("data_manifest.json", m_df)
+
+st.header("📊 Algorithmic Performance (Out-of-Time Backtested)")
+st.caption(f"Pipeline Status: **{freshness_label}**")
+if stale_days is not None and stale_days > STALE_METRICS_DAYS and latest_run_date is not None:
+    st.info(
+        f"Model metrics were last recorded on **{latest_run_date.isoformat()}** "
+        f"({stale_days} days ago) and may be stale until the next pipeline run."
+    )
+
+col1, col2, col3 = st.columns(3)
+col1.metric(
+    "Historical Win/Loss Accuracy",
+    f"{acc}%",
+    help="Walk-forward accuracy on strictly unseen historical games.",
+)
+col2.metric(
+    "Brier Score",
+    f"{brier}",
+    help="Measures probabilistic accuracy (0.0 is perfect, 0.250 is coin flip).",
+)
+col3.metric("Log Loss", f"{ll}", help="Penalizes extreme misconfidence.")
+
+if not m_df.empty and "date" in m_df.columns and len(m_df) > 1:
+    tab1, tab2 = st.tabs(["📉 Calibration Over Time (Log Loss & Brier)", "🎯 Accuracy Over Time"])
+    with tab1:
+        cal_df = m_df.set_index("date")[["log_loss", "brier_score"]].rename(
+            columns={"log_loss": "Log Loss", "brier_score": "Brier Score"}
+        )
+        render_accessible_chart(
+            "line",
+            cal_df,
+            title="Calibration Over Time (Log Loss and Brier Score)",
+            index_label="Date",
+            max_decimals=3,
+        )
+    with tab2:
+        m_df["Accuracy %"] = m_df["accuracy"] * 100.0
+        acc_df = m_df.set_index("date")[["Accuracy %"]]
+        render_accessible_chart(
+            "line",
+            acc_df,
+            title="Historical Win/Loss Accuracy Over Time (%)",
+            index_label="Date",
+            max_decimals=1,
+        )
+
 # =====================================================================
 # TOP-LEVEL TABBED NAVIGATION
 # =====================================================================
@@ -2814,6 +2960,7 @@ tab_perf = top_tabs[1]
 tab_fantasy = top_tabs[2]
 
 
+@st.cache_resource(max_entries=32, show_spinner=False)
 def build_nfl_map(
     team_markers_tuple,
     active_team=None,
@@ -3304,9 +3451,10 @@ with tab_perf:
     latest_run_date = None
     stale_days = None
     m_df = pd.DataFrame()
-    if os.path.exists(metrics_file):
+    metrics_mtime = _get_file_mtime_ns(metrics_file)
+    if metrics_mtime is not None:
         try:
-            m_df = pd.read_csv(metrics_file)
+            m_df = load_model_metrics_csv(metrics_file, metrics_mtime)
             if not m_df.empty:
                 if "date" in m_df.columns:
                     parsed_dates = pd.to_datetime(m_df["date"], errors="coerce")
@@ -3410,10 +3558,10 @@ with tab_perf:
 
     ml_file = "weekly_predictions.csv"
 
-    if os.path.exists(ml_file):
+    ml_mtime = _get_file_mtime_ns(ml_file)
+    if ml_mtime is not None:
         try:
-            _audit_mtime = os.stat(ml_file).st_mtime_ns
-            audit_raw = deduplicate_predictions(load_weekly_predictions_csv(ml_file, _audit_mtime))
+            audit_raw = deduplicate_predictions(load_weekly_predictions_csv(ml_file, ml_mtime))
             audit_raw["week"] = pd.to_numeric(audit_raw["week"], errors="coerce")
 
             # Compute staleness from weekly_predictions.csv BEFORE live schedule backfill
@@ -3425,7 +3573,7 @@ with tab_perf:
 
             # Cached ATS-graded predictions (includes live schedule result & line backfill)
             ats_graded_df = load_cached_ats_audit(
-                ml_file, _audit_mtime, official_schedule, CURRENT_YEAR
+                ml_file, ml_mtime, official_schedule, CURRENT_YEAR
             )
 
             # Backfill live completed results from nflverse schedule up through current week
@@ -3758,8 +3906,12 @@ with tab_perf:
                     "Every week, the algorithm retrains itself on the newest data. This chart extracts the actual mathematical weights (coefficients) from the AI's Ridge regression brain. As the season progresses, you will literally watch it dynamically shift priority between these variables based on what is actually winning football games."
                 )
 
-                if os.path.exists("feature_weights.csv"):
-                    weights_df = pd.read_csv("feature_weights.csv").set_index("Feature")
+                weights_file = "feature_weights.csv"
+                weights_mtime = _get_file_mtime_ns(weights_file)
+                if weights_mtime is not None:
+                    weights_df = load_feature_weights_csv(weights_file, weights_mtime).set_index(
+                        "Feature"
+                    )
                     top_feature = weights_df.iloc[:, 0].idxmax() if not weights_df.empty else "N/A"
                     top_weight = weights_df.iloc[:, 0].max() if not weights_df.empty else 0.0
                     render_accessible_chart(
