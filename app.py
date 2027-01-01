@@ -75,10 +75,6 @@ from feed_status import (
     feed_empty,
     feed_error,
     feed_ok,
-from nfl_utils import (
-    NFL_ABBR_MAP,
-    clean_abbr,
-    to_espn_abbr,
 )
 from forecast_state import (
     clamp_selected_week_for_bye,
@@ -91,7 +87,11 @@ from forecast_state import (
     sync_week_from_sidebar,
     sync_week_from_slate,
 )
-from nfl_utils import NFL_ABBR_MAP, clean_abbr, to_espn_abbr
+from nfl_utils import (
+    NFL_ABBR_MAP,
+    clean_abbr,
+    to_espn_abbr,
+)
 from slate_board import (
     DISPLAY_COLUMNS,
     MIN_EDGE_OPTIONS,
@@ -358,44 +358,7 @@ def _get_file_mtime_ns(path):
 
 def load_team_data():
     rank_file = "team_rankings.csv"
-    if os.path.exists(rank_file):
-        try:
-            rank_df = pd.read_csv(rank_file)
-            if "abbr" in rank_df.columns:
-                rank_df = clean_abbr(rank_df, ["abbr"]).drop_duplicates(
-                    subset=["abbr"], keep="last"
-                )
-                update_cols = [
-                    c
-                    for c in ["Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"]
-                    if c in rank_df.columns
-                ]
-                merged = pd.merge(
-                    df,
-                    rank_df[["abbr", *update_cols]],
-                    on="abbr",
-                    how="left",
-                    suffixes=("", "_new"),
-                )
-                for col in update_cols:
-                    new_col = f"{col}_new"
-                    if new_col in merged.columns:
-                        merged[col] = merged[new_col].combine_first(merged[col])
-                        merged.drop(columns=[new_col], inplace=True)
-                df = merged
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ):
-            df = df.copy()
-    try:
-        file_mtime = os.stat(rank_file).st_mtime_ns
-    except OSError:
-        file_mtime = None
+    file_mtime = _get_file_mtime_ns(rank_file)
 
     cached_loader = getattr(load_team_data, "_cached_loader", None)
     if cached_loader is None:
@@ -1032,15 +995,18 @@ def _read_nflverse_parquet_with_csv_fallback(
     try:
         return pd.read_parquet(parquet_url, columns=list(parquet_cols))
     except Exception:  # noqa: BLE001
-        return pd.read_csv(csv_url, usecols=lambda c: c in allowed_csv, low_memory=False)
+        resp = requests.get(csv_url, timeout=HTTP_TIMEOUT_SECONDS)
+        resp.raise_for_status()
+        return pd.read_csv(
+            io.StringIO(resp.text),
+            usecols=lambda c: c in allowed_csv,
+            low_memory=False,
+        )
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_official_schedules(year):
     source = "nflverse Official Schedule"
-    urls = [
-        "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv",
-        "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv",
     allowed_cols = frozenset(NFLVERSE_SCHEDULE_COLUMNS)
     sources = [
         (
@@ -1062,7 +1028,13 @@ def load_official_schedules(year):
             if fmt == "parquet":
                 sched_df = pd.read_parquet(url, columns=list(NFLVERSE_SCHEDULE_COLUMNS))
             else:
-                sched_df = pd.read_csv(url, usecols=lambda c: c in allowed_cols, low_memory=False)
+                resp = requests.get(url, timeout=HTTP_TIMEOUT_SECONDS)
+                resp.raise_for_status()
+                sched_df = pd.read_csv(
+                    io.StringIO(resp.text),
+                    usecols=lambda c: c in allowed_cols,
+                    low_memory=False,
+                )
             any_fetch_succeeded = True
             reg_df = sched_df[
                 (sched_df["season"] == year) & (sched_df["game_type"] == "REG")
@@ -1070,16 +1042,6 @@ def load_official_schedules(year):
             if not reg_df.empty:
                 reg_df = clean_abbr(reg_df, ["home_team", "away_team"])
                 return feed_ok(reg_df, source=source)
-        except (
-            requests.RequestException,
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ):
-                return {"status": "ok", "data": reg_df, "error": None}
         except Exception:  # noqa: BLE001, S112
             continue
     if any_fetch_succeeded:
@@ -1150,11 +1112,9 @@ def load_cached_ats_audit(csv_path, file_mtime, sched_df, season):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_league_injuries(year):
-    """League-level cached injuries loader with explicit HTTP timeout and FeedResult."""
+    """League-level cached injuries loader with projected Parquet, CSV fallback, and FeedResult."""
     source = "nflverse Injury Report"
     try:
-        inj_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
-        injuries = fetch_csv_from_url(inj_url, timeout=HTTP_TIMEOUT_SECONDS)
         parquet_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.parquet"
         csv_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
         injuries = _read_nflverse_parquet_with_csv_fallback(
@@ -1186,31 +1146,6 @@ def load_league_injuries(year):
 def load_team_headlines(team_abbr):
     """Per-team ESPN headlines loader with raise_for_status() and FeedResult."""
     source = "ESPN Team Headlines"
-def load_league_injuries_status(year):
-    """League-level cached injuries loader with projected Parquet and CSV fallback."""
-    try:
-        parquet_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.parquet"
-        csv_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
-        injuries = _read_nflverse_parquet_with_csv_fallback(
-            parquet_url,
-            csv_url,
-            NFLVERSE_INJURY_COLUMNS,
-        )
-        injuries = clean_abbr(injuries, ["team"])
-        if injuries.empty:
-            return {"status": "empty", "data": pd.DataFrame(), "error": None}
-        return {"status": "ok", "data": injuries, "error": None}
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, LookupError):
-        return {
-            "status": "error",
-            "data": pd.DataFrame(),
-            "error": "Injury report feed is currently unavailable.",
-        }
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_team_headlines_status(team_abbr):
-    """Per-team ESPN headlines loader with explicit timeout and structured status."""
     try:
         espn_abbr = to_espn_abbr(team_abbr)
         url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{espn_abbr}/news"
@@ -1486,15 +1421,13 @@ def load_live_rosters_and_meta():
         return feed_empty((pd.DataFrame(), {}), source=source)
     try:
         allowlist = get_allowed_league_ids()
-        roster_df, meta = fetch_complete_fantasy_state(
-            credentials, allowed_league_ids=allowlist or None
-        )
+        fetch_kwargs = {"allowed_league_ids": allowlist or None}
+        if "include_waivers" in inspect.signature(fetch_complete_fantasy_state).parameters:
+            fetch_kwargs["include_waivers"] = False
+        roster_df, meta = fetch_complete_fantasy_state(credentials, **fetch_kwargs)
         if isinstance(roster_df, pd.DataFrame) and not roster_df.empty:
             return feed_ok((roster_df, meta), source=source)
         return feed_empty((pd.DataFrame(), meta if isinstance(meta, dict) else {}), source=source)
-        return fetch_complete_fantasy_state(
-            credentials, allowed_league_ids=allowlist or None, include_waivers=False
-        )
     except (
         requests.RequestException,
         OSError,
@@ -1689,15 +1622,9 @@ def get_locked_nfl_teams(year, week):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _load_nflverse_weekly_stats(year):
-    """Loads public nflverse weekly player stats CSV for the active or previous season."""
+    """Loads projected nflverse weekly player stats Parquet (with CSV fallback) for active or prior season."""
     source = "nflverse Player Stats"
     any_fetch_succeeded = False
-    for yr in [year, year - 1]:
-        try:
-            url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
-            weekly_df = fetch_csv_from_url(url, timeout=HTTP_TIMEOUT_SECONDS)
-            any_fetch_succeeded = True
-    """Loads projected nflverse weekly player stats Parquet (with CSV fallback) for active or prior season."""
     for yr in [year, year - 1]:
         try:
             parquet_url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.parquet"
@@ -1708,6 +1635,7 @@ def _load_nflverse_weekly_stats(year):
                 NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS,
                 csv_allowed_cols=NFLVERSE_WEEKLY_STATS_CSV_COLUMNS,
             )
+            any_fetch_succeeded = True
             if not weekly_df.empty:
                 return feed_ok(weekly_df, source=source)
         except (
@@ -1729,15 +1657,10 @@ def _load_nflverse_weekly_stats(year):
     )
 
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_real_ppg_baselines(year, scoring_format=DEFAULT_SCORING_FORMAT):
     """Extracts live Fantasy PPG directly from nflverse's cached stats_player release."""
     fmt = normalize_scoring_format(scoring_format)
-    weekly_df = _load_nflverse_weekly_stats(year)
-    if weekly_df.empty:
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_real_ppg_baselines(year):
-    """Extracts live Fantasy PPG directly from nflverse's active stats_player release."""
     stats_res = _load_nflverse_weekly_stats(year)
     weekly_df = stats_res.data
     if stats_res.is_error or not isinstance(weekly_df, pd.DataFrame) or weekly_df.empty:
@@ -1763,12 +1686,13 @@ def load_real_ppg_baselines(year):
     return {}
 
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_nflverse_player_catalog(year, scoring_format=DEFAULT_SCORING_FORMAT):
     """Builds a searchable player catalog (plus 32 NFL team defenses) from nflverse weekly stats."""
     fmt = normalize_scoring_format(scoring_format)
-    weekly_df = _load_nflverse_weekly_stats(year)
-    if weekly_df.empty:
+    stats_res = _load_nflverse_weekly_stats(year)
+    weekly_df = stats_res.data
+    if stats_res.is_error or not isinstance(weekly_df, pd.DataFrame) or weekly_df.empty:
         return get_fallback_player_catalog(df_teams, scoring_format=fmt)
     return build_player_catalog_from_weekly(
         weekly_df, clean_player_name, df_teams=df_teams, scoring_format=fmt
@@ -1784,32 +1708,6 @@ def get_opponent_def_rank(team_abbr, week, sched_df, team_data_dict, fallback_sc
         team_data_dict,
         fallback_sched_df=fallback_sched_df,
     )
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_nflverse_player_catalog(year):
-    """Builds a searchable player catalog (plus 32 NFL team defenses) from nflverse weekly stats."""
-    stats_res = _load_nflverse_weekly_stats(year)
-    weekly_df = stats_res.data
-    if stats_res.is_error or not isinstance(weekly_df, pd.DataFrame) or weekly_df.empty:
-        return get_fallback_player_catalog(df_teams)
-    return build_player_catalog_from_weekly(weekly_df, clean_player_name, df_teams=df_teams)
-
-
-def get_opponent_def_rank(team_abbr, week, sched_df, team_data_dict):
-    """Determines how elite the opposing defense is this specific week."""
-    try:
-        if sched_df.empty:
-            return 16.0
-        game = sched_df[
-            ((sched_df["home_team"] == team_abbr) | (sched_df["away_team"] == team_abbr))
-            & (sched_df["week"] == week)
-        ]
-        if game.empty:
-            return 16.0
-        row = game.iloc[0]
-        opp = row["away_team"] if row["home_team"] == team_abbr else row["home_team"]
-        return float(team_data_dict.get(opp, {}).get("Def", 16))
-    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
-        return 16.0
 
 
 def get_algorithmic_projection(
@@ -2182,6 +2080,7 @@ def_rank = f"#{safe_int(team_df_row.get('Def', 1), 1)}"
 sos_val = team_df_row.get("SOS", ".500")
 sos_display = "N/A" if pd.isna(sos_val) or str(sos_val).lower() == "nan" else str(sos_val)
 
+st.sidebar.markdown(f"### {st.session_state.selected_team} Profile")
 st.sidebar.caption("TEAM VITALS")
 vit_col1, vit_col2 = st.sidebar.columns(2)
 vit_col1.metric("Offensive Rank", off_rank)
@@ -2189,11 +2088,6 @@ vit_col2.metric("Defensive Rank", def_rank)
 vit_col3, vit_col4 = st.sidebar.columns(2)
 vit_col3.metric("Turnover Margin", to_display)
 vit_col4.metric("Strength of Sched", sos_display)
-st.sidebar.markdown(f"### {st.session_state.selected_team} Profile")
-st.sidebar.metric("Offensive Rank", off_rank)
-st.sidebar.metric("Defensive Rank", def_rank)
-st.sidebar.metric("Turnover Margin", to_display)
-st.sidebar.metric("Strength of Schedule", sos_display)
 st.sidebar.link_button("🎟️ Get Tickets", team_df_row["ticket_link"])
 
 with st.sidebar.expander("🏟️ Stadium & Facility Profile", expanded=False):
@@ -2338,18 +2232,6 @@ current_adjusted_score = df_teams.loc[df_teams["abbr"] == selected_abbr, "adjust
 ]
 with st.sidebar.container(border=True):
     st.metric("🎯 Adjusted Playoff Odds", f"{current_adjusted_score}%")
-apply_live_weather = st.sidebar.checkbox(
-    "Inject live weather penalty into odds",
-    key="apply_live_weather",
-    disabled=not weather_available,
-    help=(
-        "Unavailable while live stadium weather cannot be fetched."
-        if not weather_available
-        else "Replaces manual Weather Severity with the live Open-Meteo stadium weather penalty."
-    ),
-)
-
-st.sidebar.markdown(f"### 🎯 Adjusted Playoff Odds: {current_adjusted_score}%")
 st.sidebar.download_button(
     label="⬇️ Export Adjusted Rankings (CSV)",
     data=build_adjusted_rankings_csv(df_teams),
@@ -2700,16 +2582,13 @@ if not full_slate_df.empty:
     summary_col, export_col = st.columns([3.5, 1.3], vertical_alignment="center")
     with summary_col:
         st.markdown(
-            f"<div style='font-size: 0.85rem; color: #555867; margin: 0.15rem 0 0.65rem 0; font-variant-numeric: tabular-nums;'>"
-            f"<strong style='color: #31333F;'>{summary['total_games']}</strong> Games on Slate"
-            f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
-            f"<strong style='color: #31333F;'>{summary['published_lines']}</strong> Published Lines"
-            f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
-            f"<strong style='color: #31333F;'>{summary['actionable_edges']}</strong> Actionable Edges (&gt;= 2.0 pts)"
-            f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
-            f"<span style='background-color: #E6F4EA; color: #137333; padding: 0.1rem 0.45rem; border-radius: 0.25rem; font-weight: 600;'>"
-            f"{html_escape(season_ats_badge)}</span>"
-            f"</div>",
+            build_slate_summary_html(
+                total_games=summary["total_games"],
+                published_lines=summary["published_lines"],
+                actionable_edges=summary["actionable_edges"],
+                theme=active_theme,
+                ats_badge=season_ats_badge,
+            ),
             unsafe_allow_html=True,
         )
     with export_col:
@@ -2722,16 +2601,6 @@ if not full_slate_df.empty:
             width="stretch",
             key="download_weekly_slate_csv",
         )
-    st.markdown(
-        build_slate_summary_html(
-            total_games=summary["total_games"],
-            published_lines=summary["published_lines"],
-            actionable_edges=summary["actionable_edges"],
-            theme=active_theme,
-            ats_badge=season_ats_badge,
-        ),
-        unsafe_allow_html=True,
-    )
 
     if filtered_slate.empty:
         st.info(
@@ -2864,10 +2733,6 @@ if has_matchup:
     raw_home_prob = max(0.01, min(0.99, raw_home_prob))
     home_log_odds = math.log(raw_home_prob / (1.0 - raw_home_prob))
 
-    active_wea_val = (
-        live_weather["penalty"]
-        if (apply_live_weather and weather_available and live_weather is not None)
-        else wea_val
     _, active_wea_val = resolve_live_weather_state(
         apply_live_weather,
         weather_available,
@@ -2936,121 +2801,11 @@ if has_matchup:
         }
     )
 
-st.markdown("---")
-metrics_file = "model_metrics.csv"
-acc, brier, ll = 65.4, 0.215, 0.612
-latest_run_date = None
-stale_days = None
-m_df = pd.DataFrame()
-metrics_mtime = _get_file_mtime_ns(metrics_file)
-if metrics_mtime is not None:
-    try:
-        m_df = load_model_metrics_csv(metrics_file, metrics_mtime)
-        if not m_df.empty:
-            if "date" in m_df.columns:
-                parsed_dates = pd.to_datetime(m_df["date"], errors="coerce")
-                valid_dates = parsed_dates.dropna()
-                if not valid_dates.empty:
-                    latest_idx = valid_dates.idxmax()
-                    latest_m = m_df.loc[latest_idx]
-                    latest_run_date = valid_dates.loc[latest_idx].date()
-                else:
-                    latest_m = m_df.iloc[-1]
-            else:
-                latest_m = m_df.iloc[-1]
-            acc = round(float(latest_m["accuracy"]) * 100.0, 1)
-            brier = round(float(latest_m["brier_score"]), 3)
-            ll = round(float(latest_m["log_loss"]), 3)
-    except (
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        pd.errors.ParserError,
-        pd.errors.EmptyDataError,
-    ):
-        acc = None
-
-if os.path.exists("data_manifest.json"):
-    try:
-        with open("data_manifest.json", encoding="utf-8") as mf:
-            manifest_data = json.load(mf)
-        raw_ts = manifest_data.get("last_run_utc")
-        if raw_ts:
-            latest_run_date = datetime.datetime.fromisoformat(
-                str(raw_ts).replace("Z", "+00:00")
-            ).date()
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
-        latest_run_date = None
-
-if latest_run_date is not None:
-    stale_days = (datetime.date.today() - latest_run_date).days
-
-freshness_label = get_pipeline_freshness_label("data_manifest.json", m_df)
-
-st.header("📊 Algorithmic Performance (Out-of-Time Backtested)")
-st.caption(f"Pipeline Status: **{freshness_label}**")
-if stale_days is not None and stale_days > STALE_METRICS_DAYS and latest_run_date is not None:
-    st.info(
-        f"Model metrics were last recorded on **{latest_run_date.isoformat()}** "
-        f"({stale_days} days ago) and may be stale until the next pipeline run."
-    )
-
-col1, col2, col3 = st.columns(3)
-col1.metric(
-    "Historical Win/Loss Accuracy",
-    f"{acc}%",
-    help="Walk-forward accuracy on strictly unseen historical games.",
-)
-col2.metric(
-    "Brier Score",
-    f"{brier}",
-    help="Measures probabilistic accuracy (0.0 is perfect, 0.250 is coin flip).",
-)
-col3.metric("Log Loss", f"{ll}", help="Penalizes extreme misconfidence.")
-
-if not m_df.empty and "date" in m_df.columns and len(m_df) > 1:
-    tab1, tab2 = st.tabs(["📉 Calibration Over Time (Log Loss & Brier)", "🎯 Accuracy Over Time"])
-    with tab1:
-        cal_df = m_df.set_index("date")[["log_loss", "brier_score"]].rename(
-            columns={"log_loss": "Log Loss", "brier_score": "Brier Score"}
-        )
-        render_accessible_chart(
-            "line",
-            cal_df,
-            title="Calibration Over Time (Log Loss and Brier Score)",
-            index_label="Date",
-            max_decimals=3,
-        )
-    with tab2:
-        m_df["Accuracy %"] = m_df["accuracy"] * 100.0
-        acc_df = m_df.set_index("date")[["Accuracy %"]]
-        render_accessible_chart(
-            "line",
-            acc_df,
-            title="Historical Win/Loss Accuracy Over Time (%)",
-            index_label="Date",
-            max_decimals=1,
-        )
-
 # =====================================================================
 # TOP-LEVEL TABBED NAVIGATION
 # =====================================================================
-tab_labels = ["Matchup Map", "Model Performance", "Fantasy Manager"]
 st.markdown("---")
-map_hdr_col, map_legend_col = st.columns([2, 3])
-with map_hdr_col:
-    st.header("Interactive NFL Landscape")
-with map_legend_col:
-    st.markdown(
-        build_map_legend_html(
-            selected_week=selected_week,
-            has_matchup=has_matchup,
-            travel_distance_miles=travel_distance_miles,
-            theme=detect_streamlit_theme(),
-        ),
-        unsafe_allow_html=True,
-    )
+tab_labels = ["Matchup Map", "Model Performance", "Fantasy Manager"]
 
 _CREDENTIAL_QUERY_PARAMS = frozenset({"key", "api_key", "apikey", "access_token", "token"})
 
@@ -3385,7 +3140,6 @@ with tab_map:
 
                 lw = matchup_ctx["live_weather"]
                 if weather_available and lw is not None:
-                if lw is not None:
                     st.markdown(
                         f"**🌤️ Live Stadium Weather:** `{lw['temp']}°F | {lw['wind']} mph wind | {lw['condition']}`"
                     )
@@ -3393,7 +3147,6 @@ with tab_map:
                     st.warning(
                         f"🌤️ **Live Stadium Weather Unavailable ({weather_res.source}):** {weather_res.error_message}"
                     )
-                    st.caption("🌤️ Live stadium weather unavailable.")
 
                 if matchup_ctx["away_usual_surface"] != matchup_ctx[
                     "dest_surface"
@@ -4177,8 +3930,6 @@ if tab_fantasy is not None:
                 f"⚠️ **{nflverse_stats_res.source} Degraded:** {nflverse_stats_res.error_message} "
                 "Using fallback positional PPG baselines."
             )
-        real_ppg_data = load_real_ppg_baselines(CURRENT_YEAR)
-        player_catalog = load_nflverse_player_catalog(CURRENT_YEAR)
         yahoo_creds_present = has_yahoo_credentials()
         auth_config = get_fantasy_auth_config()
         yahoo_auth_configured = bool(auth_config["passcode"] or auth_config["allowed_emails"])
@@ -4195,8 +3946,6 @@ if tab_fantasy is not None:
         if fantasy_authorized and not live_roster_df.empty:
             default_fantasy_mode = "yahoo"
         elif yahoo_creds_present or yahoo_auth_configured:
-        # Initialize fantasy mode & manual roster in session_state
-        if yahoo_creds_present or yahoo_auth_configured:
             default_fantasy_mode = "yahoo"
         else:
             default_fantasy_mode = "demo"
@@ -4278,26 +4027,6 @@ if tab_fantasy is not None:
                 ppg_dict=real_ppg_data,
                 player_catalog=player_catalog,
                 scoring_format=active_scoring_format,
-        if hasattr(st, "segmented_control"):
-            if "fantasy_mode_switcher" not in st.session_state:
-                st.session_state.fantasy_mode_switcher = st.session_state.fantasy_roster_mode
-            picked_mode = st.segmented_control(
-                "Roster Source Mode",
-                options=roster_mode_options,
-                format_func=_format_mode_label,
-                label_visibility="visible",
-                key="fantasy_mode_switcher",
-            )
-            if picked_mode is not None:
-                st.session_state.fantasy_roster_mode = picked_mode
-        else:
-            st.session_state.fantasy_roster_mode = st.radio(
-                "Roster Source Mode",
-                options=roster_mode_options,
-                index=roster_mode_options.index(st.session_state.fantasy_roster_mode),
-                format_func=_format_mode_label,
-                horizontal=True,
-                label_visibility="visible",
             )
 
         active_mode = st.session_state.fantasy_roster_mode
@@ -4645,8 +4374,6 @@ if tab_fantasy is not None:
 
                 if roster_res.is_error:
                     st.warning(f"⚠️ **{roster_res.source} Unavailable:** {roster_res.error_message}")
-                fantasy_authorized = True
-                live_roster_df, live_league_metadata = load_live_rosters_and_meta()
 
                 if not live_roster_df.empty:
                     active_roster_df = live_roster_df
@@ -4836,10 +4563,8 @@ if tab_fantasy is not None:
                     )
 
                 with col_directives:
-                    st.subheader(
-                        f"Algorithmic Decision Matrix & Directives (Week {selected_week} · {active_scoring_format})"
                     render_section_heading(
-                        f"Algorithmic Decision Matrix & Directives (Week {selected_week})",
+                        f"Algorithmic Decision Matrix & Directives (Week {selected_week} · {active_scoring_format})",
                         level=3,
                     )
                     directives_issued = False
@@ -5003,15 +4728,11 @@ if tab_fantasy is not None:
                             )
 
                             if pos_bench.empty:
-                                st.warning(
-                                    f"🚨 **ACTION REQUIRED: Critical {pos} Fragility**\n\n"
-                                    f"- **Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 active backup {pos}s** rostered.\n"
-                                    f"- **Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning."
                                 render_bulleted_alert(
                                     "warning",
                                     f"ACTION REQUIRED: Critical {pos} Fragility",
                                     [
-                                        f"**Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 backup {pos}s** rostered.",
+                                        f"**Exposure:** Starter **{s['Player']} ({s['NFL_Team']})** is listed as **{s['Health_Status']}** with **0 active backup {pos}s** rostered.",
                                         f"**Directive Claim:** Add waiver target {', '.join(waiver_recommendations)} to prevent an automatic zero if scratched Sunday morning.",
                                     ],
                                     icon="🚨",
