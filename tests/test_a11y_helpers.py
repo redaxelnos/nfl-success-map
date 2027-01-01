@@ -195,6 +195,89 @@ def test_render_accessible_chart_dispatches_bar_and_line(monkeypatch):
 
 
 # ---------------------------------------------------------------------
+# 4b. Heading, progress bar, and semantic bulleted alert helper tests
+# ---------------------------------------------------------------------
+def test_render_section_heading_dispatches_and_validates(monkeypatch):
+    header_mock = MagicMock()
+    subheader_mock = MagicMock()
+    sidebar_header_mock = MagicMock()
+    sidebar_subheader_mock = MagicMock()
+    monkeypatch.setattr(a11y_helpers.st, "header", header_mock)
+    monkeypatch.setattr(a11y_helpers.st, "subheader", subheader_mock)
+    monkeypatch.setattr(a11y_helpers.st.sidebar, "header", sidebar_header_mock)
+    monkeypatch.setattr(a11y_helpers.st.sidebar, "subheader", sidebar_subheader_mock)
+
+    a11y_helpers.render_section_heading("Interactive NFL Landscape", level=2)
+    header_mock.assert_called_once_with("Interactive NFL Landscape")
+
+    a11y_helpers.render_section_heading("Decision Matrix", level=3)
+    subheader_mock.assert_called_once_with("Decision Matrix")
+
+    a11y_helpers.render_section_heading("Matchup & Vitals Hub", level=2, sidebar=True)
+    sidebar_header_mock.assert_called_once_with("Matchup & Vitals Hub")
+
+    a11y_helpers.render_section_heading("Game Tracker", level=3, sidebar=True)
+    sidebar_subheader_mock.assert_called_once_with("Game Tracker")
+
+    with pytest.raises(ValueError):
+        a11y_helpers.render_section_heading("Duplicate H1", level=1)
+    with pytest.raises(ValueError):
+        a11y_helpers.render_section_heading("   ", level=2)
+
+
+def test_render_labeled_progress_enforces_non_empty_label(monkeypatch):
+    progress_mock = MagicMock()
+    sidebar_progress_mock = MagicMock()
+    monkeypatch.setattr(a11y_helpers.st, "progress", progress_mock)
+    monkeypatch.setattr(a11y_helpers.st.sidebar, "progress", sidebar_progress_mock)
+
+    a11y_helpers.render_labeled_progress(64, "  Projected win likelihood: 64%  ")
+    progress_mock.assert_called_once_with(64, text="Projected win likelihood: 64%")
+
+    a11y_helpers.render_labeled_progress(52, "In-game win probability: 52%", sidebar=True)
+    sidebar_progress_mock.assert_called_once_with(52, text="In-game win probability: 52%")
+
+    with pytest.raises(ValueError):
+        a11y_helpers.render_labeled_progress(50, "")
+    with pytest.raises(ValueError):
+        a11y_helpers.render_labeled_progress(50, "   ")
+
+
+def test_format_and_render_bulleted_alert_uses_native_markdown_lists(monkeypatch):
+    error_mock = MagicMock()
+    info_mock = MagicMock()
+    monkeypatch.setattr(a11y_helpers.st, "error", error_mock)
+    monkeypatch.setattr(a11y_helpers.st, "info", info_mock)
+
+    body = a11y_helpers.format_bulleted_alert(
+        "STRUCTURAL BOTTLENECK: IR Overflow",
+        ["• **Asset:** Player A", "- **Cause:** IR full"],
+        icon="⛔",
+    )
+    assert body.startswith("⛔ **STRUCTURAL BOTTLENECK: IR Overflow**\n\n- ")
+    assert "•" not in body
+    assert "\n- **Asset:** Player A\n- **Cause:** IR full" in body
+
+    rendered = a11y_helpers.render_bulleted_alert(
+        "error",
+        "IR Overflow",
+        ["Item 1", "Item 2"],
+        icon="⛔",
+    )
+    error_mock.assert_called_once_with(rendered)
+
+    a11y_helpers.render_bulleted_alert("info", "Open IR", ["Shift player"])
+    assert info_mock.call_count == 1
+
+    with pytest.raises(ValueError):
+        a11y_helpers.format_bulleted_alert("", ["Item 1"])
+    with pytest.raises(ValueError):
+        a11y_helpers.format_bulleted_alert("Heading", [])
+    with pytest.raises(ValueError):
+        a11y_helpers.render_bulleted_alert("critical", "Heading", ["Item 1"])
+
+
+# ---------------------------------------------------------------------
 # 5. Static regression checks on app.py & requirements.txt
 # ---------------------------------------------------------------------
 def test_app_py_uses_helpers_and_has_no_raw_chart_or_legacy_palette():
@@ -223,6 +306,216 @@ def test_app_py_uses_helpers_and_has_no_raw_chart_or_legacy_palette():
     assert "render_accessible_map(" in source
 
 
+# ---------------------------------------------------------------------
+# 6. Theme detection, adaptive tokens, live region & AST checks
+#    (SC 1.4.3, SC 1.4.11, SC 3.3.2, SC 4.1.3)
+# ---------------------------------------------------------------------
+def test_detect_streamlit_theme_reads_context_and_falls_back_safely(monkeypatch):
+    class _ThemeObj:
+        def __init__(self, theme_type):
+            self.type = theme_type
+
+    class _ContextObj:
+        def __init__(self, theme):
+            self.theme = theme
+
+    monkeypatch.setattr(a11y_helpers.st, "context", _ContextObj(_ThemeObj("dark")), raising=False)
+    assert a11y_helpers.detect_streamlit_theme() == "dark"
+
+    monkeypatch.setattr(
+        a11y_helpers.st, "context", _ContextObj(_ThemeObj("  LIGHT  ")), raising=False
+    )
+    assert a11y_helpers.detect_streamlit_theme() == "light"
+
+    monkeypatch.setattr(a11y_helpers.st, "context", _ContextObj({"type": "dark"}), raising=False)
+    assert a11y_helpers.detect_streamlit_theme() == "dark"
+
+    monkeypatch.setattr(a11y_helpers.st, "context", _ContextObj(None), raising=False)
+    assert a11y_helpers.detect_streamlit_theme() == "light"
+
+    class _BrokenContext:
+        @property
+        def theme(self):
+            raise RuntimeError("context unavailable")
+
+    monkeypatch.setattr(a11y_helpers.st, "context", _BrokenContext(), raising=False)
+    monkeypatch.setattr(a11y_helpers.st, "get_option", lambda _key: None, raising=False)
+    assert a11y_helpers.detect_streamlit_theme() == "light"
+
+    monkeypatch.setattr(a11y_helpers.st, "get_option", lambda _key: "dark", raising=False)
+    assert a11y_helpers.detect_streamlit_theme() == "dark"
+
+
+def test_slate_summary_tokens_meet_wcag_aa_contrast():
+    light = a11y_helpers.get_slate_summary_tokens("light")
+    assert a11y_helpers.contrast_ratio(light["text"], a11y_helpers.LIGHT_SURFACE_BG) >= 4.5
+    assert a11y_helpers.contrast_ratio(light["muted"], a11y_helpers.LIGHT_SURFACE_BG) >= 4.5
+
+    dark = a11y_helpers.get_slate_summary_tokens("dark")
+    assert a11y_helpers.contrast_ratio(dark["text"], a11y_helpers.DARK_SURFACE_BG) >= 4.5
+    assert a11y_helpers.contrast_ratio(dark["muted"], a11y_helpers.DARK_SURFACE_BG) >= 4.5
+
+
+def test_slate_edge_cell_tokens_meet_wcag_aa_contrast():
+    light = a11y_helpers.get_slate_edge_cell_tokens("light")
+    assert a11y_helpers.contrast_ratio(light["na_fg"], a11y_helpers.LIGHT_SURFACE_BG) >= 4.5
+    assert a11y_helpers.contrast_ratio(light["actionable_fg"], light["actionable_bg"]) >= 4.5
+
+    dark = a11y_helpers.get_slate_edge_cell_tokens("dark")
+    assert a11y_helpers.contrast_ratio(dark["na_fg"], a11y_helpers.DARK_TABLE_SURFACE_BG) >= 4.5
+    assert a11y_helpers.contrast_ratio(dark["na_fg"], a11y_helpers.DARK_SURFACE_BG) >= 4.5
+    assert a11y_helpers.contrast_ratio(dark["actionable_fg"], dark["actionable_bg"]) >= 4.5
+
+
+def test_map_legend_tokens_meet_wcag_aa_contrast():
+    light = a11y_helpers.get_map_legend_tokens("light")
+    assert a11y_helpers.contrast_ratio(light["text"], a11y_helpers.LIGHT_SURFACE_BG) >= 4.5
+    assert (
+        a11y_helpers.contrast_ratio(light["selected_marker"], a11y_helpers.LIGHT_SURFACE_BG) >= 3.0
+    )
+    assert (
+        a11y_helpers.contrast_ratio(light["opponent_marker"], a11y_helpers.LIGHT_SURFACE_BG) >= 3.0
+    )
+    assert a11y_helpers.contrast_ratio(light["travel_arc"], a11y_helpers.LIGHT_SURFACE_BG) >= 3.0
+
+    dark = a11y_helpers.get_map_legend_tokens("dark")
+    assert a11y_helpers.contrast_ratio(dark["text"], a11y_helpers.DARK_SURFACE_BG) >= 4.5
+    assert a11y_helpers.contrast_ratio(dark["selected_marker"], a11y_helpers.DARK_SURFACE_BG) >= 3.0
+    assert a11y_helpers.contrast_ratio(dark["opponent_marker"], a11y_helpers.DARK_SURFACE_BG) >= 3.0
+    assert a11y_helpers.contrast_ratio(dark["travel_arc"], a11y_helpers.DARK_SURFACE_BG) >= 3.0
+
+
+def test_build_slate_summary_html_has_live_region_and_theme_fallbacks():
+    light_html = a11y_helpers.build_slate_summary_html(16, 14, 5, theme="light")
+    dark_html = a11y_helpers.build_slate_summary_html(8, 6, 2, theme="dark")
+
+    for markup in (light_html, dark_html):
+        assert 'role="status"' in markup
+        assert 'aria-live="polite"' in markup
+        assert 'aria-atomic="true"' in markup
+        assert "var(--text-color," in markup
+        assert "@media (prefers-color-scheme: dark)" in markup
+        assert "#555867" not in markup
+
+    assert "a11y-theme-light" in light_html
+    assert "<strong>16</strong> Games on Slate" in light_html
+    assert "<strong>14</strong> Published Lines" in light_html
+    assert "<strong>5</strong> Actionable Edges" in light_html
+
+    assert "a11y-theme-dark" in dark_html
+    assert "<strong>8</strong> Games on Slate" in dark_html
+    assert "a11y-slate-badge" not in light_html.split("</style>", 1)[1]
+
+    badged_html = a11y_helpers.build_slate_summary_html(
+        16, 14, 5, theme="dark", ats_badge="Season ATS: 24-12 <66.7%>"
+    )
+    assert '<span class="a11y-slate-badge">Season ATS: 24-12 &lt;66.7%&gt;</span>' in badged_html
+    assert a11y_helpers.SLATE_EDGE_CELL_TOKENS["dark"]["actionable_bg"] in badged_html
+    assert a11y_helpers.SLATE_EDGE_CELL_TOKENS["dark"]["actionable_fg"] in badged_html
+
+
+def test_style_slate_edge_cell_handles_actionable_na_and_themes():
+    light_tokens = a11y_helpers.get_slate_edge_cell_tokens("light")
+    dark_tokens = a11y_helpers.get_slate_edge_cell_tokens("dark")
+
+    assert light_tokens["actionable_fg"] in a11y_helpers.style_slate_edge_cell("2.5 pts", "light")
+    assert dark_tokens["actionable_fg"] in a11y_helpers.style_slate_edge_cell(3.0, "dark")
+    assert a11y_helpers.style_slate_edge_cell("1.5 pts", "light") == ""
+    assert a11y_helpers.style_slate_edge_cell(1.2, "dark") == ""
+
+    light_na = a11y_helpers.style_slate_edge_cell("N/A", "light")
+    dark_na = a11y_helpers.style_slate_edge_cell("N/A", "dark")
+    assert light_tokens["na_fg"] in light_na
+    assert dark_tokens["na_fg"] in dark_na
+    assert "#808495" not in light_na
+    assert "#808495" not in dark_na
+    assert dark_tokens["na_fg"] in a11y_helpers.style_slate_edge_cell(None, "dark")
+
+
+def test_build_map_legend_html_adapts_theme_and_travel_arc():
+    light_no_arc = a11y_helpers.build_map_legend_html(
+        selected_week=5, has_matchup=False, travel_distance_miles=0.0, theme="light"
+    )
+    assert "Selected Franchise" in light_no_arc
+    assert "Opponent / Venue" in light_no_arc
+    assert "Travel Arc" not in light_no_arc
+    assert "a11y-theme-light" in light_no_arc
+    assert "var(--text-color," in light_no_arc
+    assert "@media (prefers-color-scheme: dark)" in light_no_arc
+    assert "#44474e" not in light_no_arc
+
+    dark_with_arc = a11y_helpers.build_map_legend_html(
+        selected_week=7, has_matchup=True, travel_distance_miles=1245.4, theme="dark"
+    )
+    assert "a11y-theme-dark" in dark_with_arc
+    assert "Week 7 Travel Arc (1,245 mi)" in dark_with_arc
+    assert a11y_helpers.MAP_LEGEND_TOKENS["dark"]["selected_marker"] in dark_with_arc
+    assert a11y_helpers.MAP_LEGEND_TOKENS["dark"]["travel_arc"] in dark_with_arc
+
+
+def test_app_py_restores_visible_labels_and_passes_theme_to_audit_palette():
+    source = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    assert "#808495" not in source
+    assert "#555867" not in source
+    assert "detect_streamlit_theme(" in source
+    assert "build_slate_summary_html(" in source
+    assert "style_slate_edge_cell(" in source
+    assert "build_map_legend_html(" in source
+
+    audit_palette_calls = 0
+    found_filter_input = False
+    found_roster_segmented = False
+    found_roster_radio = False
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+
+        if isinstance(node.func, ast.Name) and node.func.id == "get_audit_bar_palette":
+            audit_palette_calls += 1
+            has_theme_arg = bool(node.args) or any(kw.arg == "theme" for kw in node.keywords)
+            assert has_theme_arg, (
+                f"get_audit_bar_palette() at line {node.lineno} must pass the active theme"
+            )
+
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {
+            "text_input",
+            "segmented_control",
+            "radio",
+        }:
+            first_arg = (
+                node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else None
+            )
+            label_vis_kw = next((kw for kw in node.keywords if kw.arg == "label_visibility"), None)
+            label_vis = (
+                label_vis_kw.value.value
+                if label_vis_kw is not None and isinstance(label_vis_kw.value, ast.Constant)
+                else "visible"
+            )
+            if node.func.attr == "text_input" and first_arg == "Filter by team":
+                found_filter_input = True
+                assert label_vis == "visible", (
+                    f"Filter by team input at line {node.lineno} must use visible label"
+                )
+            elif node.func.attr == "segmented_control" and first_arg == "Roster Source Mode":
+                found_roster_segmented = True
+                assert label_vis == "visible", (
+                    f"Roster Source Mode segmented_control at line {node.lineno} must use visible label"
+                )
+            elif node.func.attr == "radio" and first_arg == "Roster Source Mode":
+                found_roster_radio = True
+                assert label_vis == "visible", (
+                    f"Roster Source Mode radio at line {node.lineno} must use visible label"
+                )
+
+    assert audit_palette_calls >= 1
+    assert found_filter_input
+    assert found_roster_segmented
+    assert found_roster_radio
+
+
 def test_requirements_txt_unchanged():
     req_lines = [
         line.strip()
@@ -239,5 +532,5 @@ def test_requirements_txt_unchanged():
         "requests",
         "folium",
         "streamlit-folium",
-        "yfpy",
     }.issubset(pinned_packages)
+    assert "yfpy" not in pinned_packages
