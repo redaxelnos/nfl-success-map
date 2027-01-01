@@ -918,18 +918,89 @@ team_dict = df_teams.set_index("abbr").to_dict("index")
 
 
 # =====================================================================
-# DIRECT NFLVERSE CSV LOADERS (Bypasses archived nfl_data_py package)
+# DIRECT NFLVERSE LOADERS (Projected Parquet with CSV usecols fallback)
 # =====================================================================
+NFLVERSE_SCHEDULE_COLUMNS = (
+    "game_id",
+    "season",
+    "game_type",
+    "week",
+    "home_team",
+    "away_team",
+    "result",
+    "spread_line",
+)
+NFLVERSE_INJURY_COLUMNS = (
+    "team",
+    "week",
+    "full_name",
+    "position",
+    "report_status",
+    "practice_status",
+    "report_primary_injury",
+    "practice_primary_injury",
+)
+NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS = (
+    "season_type",
+    "player_display_name",
+    "fantasy_points_ppr",
+    "team",
+    "position",
+    "week",
+)
+NFLVERSE_WEEKLY_STATS_CSV_COLUMNS = frozenset(
+    {
+        "season_type",
+        "player_display_name",
+        "player_name",
+        "fantasy_points_ppr",
+        "fantasy_points",
+        "recent_team",
+        "team",
+        "position",
+        "week",
+    }
+)
+
+
+def _read_nflverse_parquet_with_csv_fallback(
+    parquet_url,
+    csv_url,
+    parquet_cols,
+    csv_allowed_cols=None,
+):
+    """Loads a projected nflverse Parquet asset first, falling back to filtered CSV on error."""
+    allowed_csv = frozenset(parquet_cols if csv_allowed_cols is None else csv_allowed_cols)
+    try:
+        return pd.read_parquet(parquet_url, columns=list(parquet_cols))
+    except Exception:  # noqa: BLE001
+        return pd.read_csv(csv_url, usecols=lambda c: c in allowed_csv, low_memory=False)
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_official_schedules(year):
-    urls = [
-        "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv",
-        "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv",
+    allowed_cols = frozenset(NFLVERSE_SCHEDULE_COLUMNS)
+    sources = [
+        (
+            "parquet",
+            "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.parquet",
+        ),
+        (
+            "csv",
+            "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv",
+        ),
+        (
+            "csv",
+            "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv",
+        ),
     ]
     any_fetch_succeeded = False
-    for url in urls:
+    for fmt, url in sources:
         try:
-            sched_df = fetch_csv_from_url(url, timeout=HTTP_FALLBACK_TIMEOUT_SECONDS)
+            if fmt == "parquet":
+                sched_df = pd.read_parquet(url, columns=list(NFLVERSE_SCHEDULE_COLUMNS))
+            else:
+                sched_df = pd.read_csv(url, usecols=lambda c: c in allowed_cols, low_memory=False)
             any_fetch_succeeded = True
             reg_df = sched_df[
                 (sched_df["season"] == year) & (sched_df["game_type"] == "REG")
@@ -937,16 +1008,7 @@ def load_official_schedules(year):
             if not reg_df.empty:
                 reg_df = clean_abbr(reg_df, ["home_team", "away_team"])
                 return {"status": "ok", "data": reg_df, "error": None}
-        except (
-            OSError,
-            ValueError,
-            TypeError,
-            KeyError,
-            AttributeError,
-            RuntimeError,
-            LookupError,
-        ) as exc:
-            _ = exc
+        except Exception:  # noqa: BLE001, S112
             continue
     if any_fetch_succeeded:
         return {"status": "empty", "data": pd.DataFrame(), "error": None}
@@ -1002,8 +1064,13 @@ def load_cached_ats_audit(csv_path, file_mtime, sched_df, season):
 @st.cache_data(ttl=3600)
 def load_league_injuries(year):
     try:
-        inj_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
-        injuries = pd.read_csv(inj_url, low_memory=False)
+        parquet_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.parquet"
+        csv_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
+        injuries = _read_nflverse_parquet_with_csv_fallback(
+            parquet_url,
+            csv_url,
+            NFLVERSE_INJURY_COLUMNS,
+        )
         injuries = clean_abbr(injuries, ["team"])
         return injuries
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, LookupError):
@@ -1103,12 +1170,16 @@ def load_team_news(team_abbr, year):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_league_injuries_status(year):
-    """League-level cached injuries loader with explicit HTTP timeout and structured status."""
+    """League-level cached injuries loader with projected Parquet and CSV fallback."""
     try:
-        inj_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
-        injuries = fetch_csv_from_url(inj_url, timeout=HTTP_TIMEOUT_SECONDS)
-        if "team" in injuries.columns:
-            injuries["team"] = injuries["team"].replace(NFL_ABBR_MAP)
+        parquet_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.parquet"
+        csv_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
+        injuries = _read_nflverse_parquet_with_csv_fallback(
+            parquet_url,
+            csv_url,
+            NFLVERSE_INJURY_COLUMNS,
+        )
+        injuries = clean_abbr(injuries, ["team"])
         if injuries.empty:
             return {"status": "empty", "data": pd.DataFrame(), "error": None}
         return {"status": "ok", "data": injuries, "error": None}
@@ -1555,11 +1626,17 @@ def get_locked_nfl_teams(year, week):
 
 @st.cache_data(ttl=3600)
 def _load_nflverse_weekly_stats(year):
-    """Loads public nflverse weekly player stats CSV for the active or previous season."""
+    """Loads projected nflverse weekly player stats Parquet (with CSV fallback) for active or prior season."""
     for yr in [year, year - 1]:
         try:
-            url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
-            weekly_df = pd.read_csv(url, low_memory=False)
+            parquet_url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.parquet"
+            csv_url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
+            weekly_df = _read_nflverse_parquet_with_csv_fallback(
+                parquet_url,
+                csv_url,
+                NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS,
+                csv_allowed_cols=NFLVERSE_WEEKLY_STATS_CSV_COLUMNS,
+            )
             if not weekly_df.empty:
                 return weekly_df
         except (
@@ -3165,9 +3242,12 @@ with tab_map:
                 sc4.markdown(f"**Flight Distance**  \n{travel_display}")
 
                 lw = matchup_ctx["live_weather"]
-                st.markdown(
-                    f"**🌤️ Live Stadium Weather:** `{lw['temp']}°F | {lw['wind']} mph wind | {lw['condition']}`"
-                )
+                if lw is not None:
+                    st.markdown(
+                        f"**🌤️ Live Stadium Weather:** `{lw['temp']}°F | {lw['wind']} mph wind | {lw['condition']}`"
+                    )
+                else:
+                    st.caption("🌤️ Live stadium weather unavailable.")
 
                 if matchup_ctx["away_usual_surface"] != matchup_ctx[
                     "dest_surface"
