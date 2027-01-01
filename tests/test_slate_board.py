@@ -255,11 +255,14 @@ def test_filters_and_summary_counts_update_immediately(real_predictions_df):
         "actionable_edges": expected_w1_ge2,
     }
 
-    # Filter >= 3.0 pts
+    # Filter >= 3.0 pts (Week 1 derived from CSV; Week 2 includes MIA @ SF)
     w1_edge3 = filter_weekly_slate(slate, week=1, min_edge_label=">= 3.0 pts")
     assert len(w1_edge3) == expected_w1_ge3
     if expected_w1_ge3:
         assert (w1_edge3["Spread Edge (pts)"] >= 3.0).all()
+
+    w2_edge3 = filter_weekly_slate(slate, week=2, min_edge_label=">= 3.0 pts")
+    assert w2_edge3["Matchup"].tolist() == ["MIA @ SF"]
 
     # Team search by full name and abbreviation
     w1_chiefs = filter_weekly_slate(slate, week=1, team_query="chiefs", team_name_map=team_names)
@@ -322,6 +325,62 @@ def test_filters_and_summary_counts_update_immediately(real_predictions_df):
         "published_lines": 0,
         "actionable_edges": 0,
     }
+
+
+def test_full_season_parity_with_predictions_and_sidebar_math(real_predictions_df):
+    slate = build_weekly_slate_df(real_predictions_df, official_schedule=None, season=2026)
+
+    # Concrete Week 17 acceptance checks
+    bal_cin = slate[slate["game_id"] == "2026_17_BAL_CIN"].iloc[0]
+    assert bal_cin["Market Spread"] == "CIN -10.5"
+    assert bal_cin["Model Spread"] == "CIN -11.8"
+    assert bal_cin["Spread Edge (pts)"] == pytest.approx(1.3, abs=0.05)
+    assert bal_cin["Recommended Side"] == "CIN"
+
+    ind_cle = slate[slate["game_id"] == "2026_17_IND_CLE"].iloc[0]
+    assert ind_cle["Market Spread"] == "CLE -4.5"
+    assert ind_cle["Model Spread"] == "CLE -4.0"
+    assert ind_cle["Spread Edge (pts)"] == pytest.approx(0.5, abs=0.05)
+    assert ind_cle["Recommended Side"] == "IND"
+
+    # Full-season parity against weekly_predictions.csv home_edge and app.py sidebar formula
+    latest_preds = _latest_season_predictions(real_predictions_df, season=2026)
+    published_preds = latest_preds[latest_preds["market_margin"].notna()].copy()
+    assert len(published_preds) == 256
+
+    published_slate = slate[slate["Line Status"] == "Published"].copy()
+    assert len(published_slate) == 256
+    assert compute_slate_summary(published_slate)["actionable_edges"] == 54
+
+    merged = published_slate.merge(
+        published_preds[["game_id", "model_margin", "market_margin", "home_edge"]],
+        on="game_id",
+        how="inner",
+        validate="one_to_one",
+    )
+    assert len(merged) == 256
+
+    for _, row in merged.iterrows():
+        # Match weekly_predictions.csv home_edge within 0.05 pts after rounding
+        assert abs(row["Spread Edge (pts)"] - abs(float(row["home_edge"]))) <= 0.05 + 1e-9
+
+        # Match app.py sidebar spread formula (home-team perspective)
+        team_model_margin = float(row["model_margin"])
+        team_market_margin = float(row["market_margin"])
+        team_edge = team_model_margin - team_market_margin
+        team_market_spread = -team_market_margin
+        team_model_spread = -team_model_margin
+
+        assert row["Market Spread"] == format_team_spread(row["home_team"], team_market_spread)
+        assert row["Model Spread"] == format_team_spread(row["home_team"], team_model_spread)
+        assert row["Spread Edge (pts)"] == pytest.approx(round(abs(team_edge), 1), abs=1e-9)
+
+        expected_side = (
+            "Even"
+            if round(abs(team_edge), 1) == 0.0
+            else (row["home_team"] if team_edge > 0 else row["away_team"])
+        )
+        assert row["Recommended Side"] == expected_side
 
 
 def test_csv_market_margin_matches_official_schedule_spread_line_convention():
