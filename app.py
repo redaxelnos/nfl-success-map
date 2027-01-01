@@ -151,14 +151,9 @@ def fetch_csv_from_url(url, timeout=HTTP_TIMEOUT_SECONDS):
 # =====================================================================
 # IN-MEMORY YAHOO OAUTH2 CREDENTIALS & PRIVATE LEAGUE AUTH HELPERS
 # =====================================================================
-def _safe_get_secret(key, default=None):
-    """Safely reads a key from Streamlit secrets, failing closed if unavailable."""
-    return get_secret_safe(key, default=default)
-
-
 def get_yahoo_oauth_credentials():
     """Loads Yahoo OAuth2 credentials in memory from Streamlit secrets without writing to disk."""
-    yahoo_section = _safe_get_secret("yahoo")
+    yahoo_section = get_secret_safe("yahoo")
     if yahoo_section is not None:
         try:
             creds = dict(yahoo_section)
@@ -167,7 +162,7 @@ def get_yahoo_oauth_credentials():
         except (TypeError, ValueError):
             return None
 
-    raw_keys = _safe_get_secret("YAHOO_KEYS")
+    raw_keys = get_secret_safe("YAHOO_KEYS")
     if isinstance(raw_keys, str) and raw_keys.strip():
         try:
             parsed = json.loads(raw_keys)
@@ -204,7 +199,7 @@ def _parse_allowed_emails(raw_value):
 
 def get_fantasy_auth_config():
     """Reads optional OIDC email allowlist and/or admin passcode from Streamlit secrets."""
-    fantasy_section = _safe_get_secret("fantasy")
+    fantasy_section = get_secret_safe("fantasy")
     section_dict = {}
     if fantasy_section is not None:
         try:
@@ -212,15 +207,15 @@ def get_fantasy_auth_config():
         except (TypeError, ValueError):
             section_dict = {}
 
-    raw_passcode = _safe_get_secret("FANTASY_ADMIN_PASSCODE")
+    raw_passcode = get_secret_safe("FANTASY_ADMIN_PASSCODE")
     if raw_passcode is None:
         raw_passcode = section_dict.get("admin_passcode")
     passcode = raw_passcode if isinstance(raw_passcode, str) and raw_passcode.strip() else None
 
     allowed_emails = []
     for raw_source in (
-        _safe_get_secret("FANTASY_ALLOWED_EMAILS"),
-        _safe_get_secret("FANTASY_OWNER_EMAIL"),
+        get_secret_safe("FANTASY_ALLOWED_EMAILS"),
+        get_secret_safe("FANTASY_OWNER_EMAIL"),
         section_dict.get("allowed_emails"),
         section_dict.get("owner_email"),
     ):
@@ -1074,10 +1069,11 @@ DEFAULT_WEEK = get_default_nfl_week(official_schedule)
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_weekly_predictions_csv(csv_path, file_mtime):
-    """Load weekly_predictions.csv once per file modification time."""
+    """Load weekly_predictions.csv once per file modification time with normalized abbreviations."""
     if file_mtime is None or not os.path.exists(csv_path):
         return pd.DataFrame()
-    return pd.read_csv(csv_path)
+    df = pd.read_csv(csv_path)
+    return clean_abbr(df, ["home_team", "away_team"])
 
 
 @st.cache_data(show_spinner=False)
@@ -1441,14 +1437,6 @@ def get_live_stadium_weather(lat, lon, roof_type):
             else "Live stadium weather feed is temporarily unavailable.",
             source=source,
         )
-
-
-@st.cache_data(show_spinner=False)
-def load_weekly_predictions(path, mtime):
-    if mtime is None or not os.path.exists(path):
-        return pd.DataFrame()
-    df = pd.read_csv(path)
-    return clean_abbr(df, ["home_team", "away_team"])
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -2429,7 +2417,7 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
         ml_mtime = _get_file_mtime_ns(ml_file)
         if ml_mtime is not None:
             try:
-                ml_df = load_weekly_predictions(ml_file, ml_mtime)
+                ml_df = load_weekly_predictions_csv(ml_file, ml_mtime)
                 game_match = ml_df[
                     (ml_df["week"] == selected_week)
                     & (ml_df["home_team"] == home_abbr)
@@ -2849,7 +2837,7 @@ if has_matchup:
     ml_mtime = _get_file_mtime_ns(ml_file)
     if ml_mtime is not None:
         try:
-            ml_df = load_weekly_predictions(ml_file, ml_mtime)
+            ml_df = load_weekly_predictions_csv(ml_file, ml_mtime)
             game_match = ml_df[
                 (ml_df["week"] == selected_week)
                 & (ml_df["home_team"] == home_abbr)
@@ -4655,7 +4643,7 @@ if tab_fantasy is not None:
             fallback_sched_path = "weekly_predictions.csv"
             if os.path.exists(fallback_sched_path):
                 try:
-                    fallback_sched_df = load_weekly_predictions(
+                    fallback_sched_df = load_weekly_predictions_csv(
                         fallback_sched_path, os.stat(fallback_sched_path).st_mtime_ns
                     )
                 except Exception:  # noqa: BLE001
