@@ -30,9 +30,9 @@ from a11y_helpers import (
     render_accessible_map,
     render_bulleted_alert,
     render_hidden_analytics_iframe,
-    style_slate_edge_cell,
     render_labeled_progress,
     render_section_heading,
+    style_slate_edge_cell,
 )
 from ats_audit import (
     build_edge_tier_table,
@@ -88,7 +88,6 @@ from forecast_state import (
     sync_week_from_slate,
 )
 from nfl_utils import (
-    NFL_ABBR_MAP,
     clean_abbr,
     to_espn_abbr,
 )
@@ -1371,7 +1370,9 @@ def _fetch_nws_current(lat, lon):
     pop_obj = current.get("probabilityOfPrecipitation")
     pop_val = float(pop_obj.get("value") or 0.0) if isinstance(pop_obj, dict) else 0.0
     precip_keywords = ("rain", "snow", "sleet", "shower", "storm", "drizzle", "freezing", "wintry")
-    is_precip = any(k in short_lower for k in precip_keywords) and (pop_val >= 50.0 or pop_val == 0.0)
+    is_precip = any(k in short_lower for k in precip_keywords) and (
+        pop_val >= 50.0 or pop_val == 0.0
+    )
     precip_in = 0.1 if is_precip else 0.0
     return _build_weather_metrics(temp_f, wind_mph, precip_in, condition_override=short_fc)
 
@@ -1382,7 +1383,14 @@ def _fetch_live_stadium_weather_cached(lat_round, lon_round):
     errors = []
     try:
         return _fetch_open_meteo_current(lat_round, lon_round), "Open-Meteo Stadium Weather"
-    except (requests.RequestException, OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+    except (
+        requests.RequestException,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+    ) as exc:
         errors.append(f"Open-Meteo: {type(exc).__name__}: {exc}")
 
     # Fallback to NOAA National Weather Service for U.S. stadiums
@@ -1991,6 +1999,319 @@ def resolve_clicked_team(map_state, teams_df):
 team_names = df_teams["team"].tolist()
 abbr_to_team_name = dict(zip(df_teams["abbr"], df_teams["team"], strict=True))
 
+
+def _format_spread(val):
+    return "PK" if round(val, 1) == 0.0 else f"{val:+.1f}"
+
+
+def _compute_spread_edge(
+    used_ml,
+    game_match,
+    official_schedule,
+    selected_abbr,
+    is_home,
+    selected_team,
+    opp_name,
+):
+    if not (used_ml and not game_match.empty and "model_margin" in game_match.columns):
+        return None
+    m_row = game_match.iloc[0]
+    model_margin = m_row.get("model_margin", None)
+    if not pd.notna(model_margin):
+        return None
+
+    market_margin = None
+    if not official_schedule.empty and "game_id" in official_schedule.columns:
+        match_sched = official_schedule[official_schedule["game_id"] == m_row["game_id"]]
+        if not match_sched.empty:
+            raw_spread = match_sched.iloc[0]["spread_line"]
+            if pd.notna(raw_spread):
+                market_margin = float(
+                    raw_spread if m_row["home_team"] == selected_abbr else -raw_spread
+                )
+
+    team_model_margin = float(model_margin if is_home else -model_margin)
+    team_market_margin = market_margin if pd.notna(market_margin) else 0.0
+    team_edge = team_model_margin - team_market_margin
+    return {
+        "market_margin": market_margin,
+        "team_market_spread": -team_market_margin,
+        "team_model_spread": -team_model_margin,
+        "team_edge": team_edge,
+        "edge_val": abs(team_edge),
+        "favored_team": selected_team if team_edge > 0 else opp_name,
+    }
+
+
+def _render_spread_edge_section(
+    edge,
+    selected_team,
+    *,
+    delta_team_label,
+    column_layout=3,
+    chart_height=150,
+):
+    market_margin = edge["market_margin"]
+    team_market_spread = edge["team_market_spread"]
+    team_model_spread = edge["team_model_spread"]
+    team_edge = edge["team_edge"]
+    edge_val = edge["edge_val"]
+    favored_team = edge["favored_team"]
+
+    c1, c2, c3 = st.columns(column_layout)
+    c1.metric(
+        "Market Spread",
+        _format_spread(team_market_spread) if pd.notna(market_margin) else "N/A",
+        help="Consensus Vegas spread.",
+    )
+    c2.metric(
+        "Model Spread",
+        _format_spread(team_model_spread),
+        help="Where the model thinks the spread should be.",
+    )
+    c3.metric(
+        "Hidden Value",
+        f"{edge_val:.1f} pts" if pd.notna(market_margin) else "N/A",
+        delta=f"{team_edge:+.1f} for {delta_team_label}" if pd.notna(market_margin) else None,
+    )
+
+    st.markdown("**Spread Comparison Indicator**")
+    comp_df = pd.DataFrame(
+        {"Points": [team_market_spread, team_model_spread]},
+        index=["Vegas Spread", "Model Spread"],
+    )
+    spread_summary = (
+        f"Spread comparison for {selected_team}: "
+        f"Vegas Spread is {_format_spread(team_market_spread)} points and "
+        f"Model Spread is {_format_spread(team_model_spread)} points."
+    )
+    render_accessible_chart(
+        "bar",
+        comp_df,
+        title=f"{selected_team} Spread Comparison",
+        summary=spread_summary,
+        index_label="Spread Source",
+        max_decimals=1,
+        height=chart_height,
+        color="#1f77b4",
+    )
+
+    st.markdown("---")
+    if pd.notna(market_margin):
+        if round(edge_val, 1) == 0.0:
+            st.caption(
+                "⚖️ **Perfect Agreement:** The model and the sportsbooks project the exact same margin."
+            )
+        else:
+            logic_text = ""
+            if team_edge > 0:
+                if team_market_spread > 0 and team_model_spread <= 0:
+                    logic_text = f"Vegas expects the {selected_team} to be underdogs (+{team_market_spread:.1f}), but the model expects an outright **UPSET victory** (winning by {abs(team_model_spread):.1f})."
+                elif team_market_spread > 0 and team_model_spread > 0:
+                    logic_text = f"Vegas expects the {selected_team} to lose by {team_market_spread:.1f}, but the model thinks it will be a much closer game (losing by only {team_model_spread:.1f})."
+                elif team_market_spread <= 0 and team_model_spread < 0:
+                    logic_text = f"Vegas expects the {selected_team} to win by {abs(team_market_spread):.1f}, but the model expects them to win by an even larger blowout ({abs(team_model_spread):.1f})."
+            else:
+                if team_market_spread <= 0 and team_model_spread > 0:
+                    logic_text = f"Vegas expects the {selected_team} to be favorites (-{abs(team_market_spread):.1f}), but the model expects an outright **UPSET loss** (losing by {team_model_spread:.1f})."
+                elif team_market_spread <= 0 and team_model_spread <= 0:
+                    logic_text = f"Vegas expects the {selected_team} to win by {abs(team_market_spread):.1f}, but the model thinks it will be a much closer game (winning by only {abs(team_model_spread):.1f})."
+                elif team_market_spread > 0 and team_model_spread > 0:
+                    logic_text = f"Vegas expects the {selected_team} to lose by {team_market_spread:.1f}, but the model expects them to get beat even worse (losing by {team_model_spread:.1f})."
+            icon = "🔥" if edge_val >= 2.0 else "💡"
+            bold_alert = "**Actionable Edge:** " if edge_val >= 2.0 else "**How to read this:** "
+            st.caption(
+                f"{icon} {bold_alert}{logic_text} Therefore, the model identifies **{edge_val:.1f} points of betting value** on the **{favored_team}**."
+            )
+
+
+def _load_algorithmic_metrics(
+    metrics_file="model_metrics.csv",
+    manifest_file="data_manifest.json",
+):
+    acc, brier, ll = 65.4, 0.215, 0.612
+    latest_run_date = None
+    stale_days = None
+    m_df = pd.DataFrame()
+    metrics_mtime = _get_file_mtime_ns(metrics_file)
+    if metrics_mtime is not None:
+        try:
+            m_df = load_model_metrics_csv(metrics_file, metrics_mtime)
+            if not m_df.empty:
+                if "date" in m_df.columns:
+                    parsed_dates = pd.to_datetime(m_df["date"], errors="coerce")
+                    valid_dates = parsed_dates.dropna()
+                    if not valid_dates.empty:
+                        latest_idx = valid_dates.idxmax()
+                        latest_m = m_df.loc[latest_idx]
+                        latest_run_date = valid_dates.loc[latest_idx].date()
+                    else:
+                        latest_m = m_df.iloc[-1]
+                else:
+                    latest_m = m_df.iloc[-1]
+                acc = round(float(latest_m["accuracy"]) * 100.0, 1)
+                brier = round(float(latest_m["brier_score"]), 3)
+                ll = round(float(latest_m["log_loss"]), 3)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            pd.errors.ParserError,
+            pd.errors.EmptyDataError,
+        ):
+            acc = None
+
+    if os.path.exists(manifest_file):
+        try:
+            with open(manifest_file, encoding="utf-8") as mf:
+                manifest_data = json.load(mf)
+            raw_ts = manifest_data.get("last_run_utc")
+            if raw_ts:
+                latest_run_date = datetime.datetime.fromisoformat(
+                    str(raw_ts).replace("Z", "+00:00")
+                ).date()
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RuntimeError,
+            LookupError,
+        ) as exc:
+            _ = exc
+
+    if latest_run_date is not None:
+        stale_days = (datetime.date.today() - latest_run_date).days
+
+    freshness_label = get_pipeline_freshness_label(manifest_file, m_df)
+    return {
+        "acc": acc,
+        "brier": brier,
+        "ll": ll,
+        "latest_run_date": latest_run_date,
+        "stale_days": stale_days,
+        "metrics_df": m_df,
+        "freshness_label": freshness_label,
+    }
+
+
+def _render_algorithmic_performance_section(
+    metrics_file="model_metrics.csv",
+    manifest_file="data_manifest.json",
+):
+    metrics_state = _load_algorithmic_metrics(
+        metrics_file=metrics_file,
+        manifest_file=manifest_file,
+    )
+    acc = metrics_state["acc"]
+    brier = metrics_state["brier"]
+    ll = metrics_state["ll"]
+    latest_run_date = metrics_state["latest_run_date"]
+    stale_days = metrics_state["stale_days"]
+    m_df = metrics_state["metrics_df"]
+    freshness_label = metrics_state["freshness_label"]
+
+    render_section_heading("📊 Algorithmic Performance (Out-of-Time Backtested)", level=2)
+    st.caption(f"Pipeline Status: **{freshness_label}**")
+    if stale_days is not None and stale_days > STALE_METRICS_DAYS and latest_run_date is not None:
+        st.info(
+            f"Model metrics were last recorded on **{latest_run_date.isoformat()}** "
+            f"({stale_days} days ago) and may be stale until the next pipeline run."
+        )
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric(
+        "Historical Win/Loss Accuracy",
+        f"{acc}%",
+        help="Walk-forward accuracy on strictly unseen historical games.",
+    )
+    col2.metric(
+        "Brier Score",
+        f"{brier}",
+        help="Measures probabilistic accuracy (0.0 is perfect, 0.250 is coin flip).",
+    )
+    col3.metric("Log Loss", f"{ll}", help="Penalizes extreme misconfidence.")
+
+    if not m_df.empty and "date" in m_df.columns and len(m_df) > 1:
+        tab1, tab2 = st.tabs(
+            ["📉 Calibration Over Time (Log Loss & Brier)", "🎯 Accuracy Over Time"]
+        )
+        with tab1:
+            cal_df = m_df.set_index("date")[["log_loss", "brier_score"]].rename(
+                columns={"log_loss": "Log Loss", "brier_score": "Brier Score"}
+            )
+            render_accessible_chart(
+                "line",
+                cal_df,
+                title="Calibration Over Time (Log Loss and Brier Score)",
+                index_label="Date",
+                max_decimals=3,
+            )
+        with tab2:
+            acc_df = m_df.assign(**{"Accuracy %": m_df["accuracy"] * 100.0}).set_index("date")[
+                ["Accuracy %"]
+            ]
+            render_accessible_chart(
+                "line",
+                acc_df,
+                title="Historical Win/Loss Accuracy Over Time (%)",
+                index_label="Date",
+                max_decimals=1,
+            )
+
+
+def _render_map_header_and_legend(
+    selected_week,
+    has_matchup,
+    travel_distance_miles,
+    theme=None,
+):
+    active_theme = detect_streamlit_theme() if theme is None else theme
+    map_hdr_col, map_legend_col = st.columns([2, 3])
+    with map_hdr_col:
+        render_section_heading("Interactive NFL Landscape", level=2)
+    with map_legend_col:
+        st.markdown(
+            build_map_legend_html(
+                selected_week=selected_week,
+                has_matchup=has_matchup,
+                travel_distance_miles=travel_distance_miles,
+                theme=active_theme,
+            ),
+            unsafe_allow_html=True,
+        )
+
+
+def _render_fantasy_mode_switch_buttons(
+    on_switch_mode,
+    *,
+    demo_key=None,
+    manual_key=None,
+):
+    c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
+    demo_kwargs = {
+        "type": "primary",
+        "width": "stretch",
+        "on_click": on_switch_mode,
+        "args": ("demo",),
+    }
+    manual_kwargs = {
+        "width": "stretch",
+        "on_click": on_switch_mode,
+        "args": ("manual",),
+    }
+    if demo_key is not None:
+        demo_kwargs["key"] = demo_key
+    if manual_key is not None:
+        manual_kwargs["key"] = manual_key
+    with c_sw_demo:
+        st.button("Switch to Demo Roster", **demo_kwargs)
+    with c_sw_manual:
+        st.button("Open Manual Roster Builder", **manual_kwargs)
+
+
 init_forecast_session_state(st.session_state, DEFAULT_WEEK)
 
 # Apply pending matchup row / map selection before instantiating any bound widgets
@@ -2470,105 +2791,26 @@ with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=Tr
         win_prob = adj_home_prob if is_home else adj_away_prob
         st.metric(label="Adjusted Matchup Win Likelihood", value=f"{win_prob}%")
 
-        if used_ml and not game_match.empty and "model_margin" in game_match.columns:
-            m_row = game_match.iloc[0]
-            model_margin = m_row.get("model_margin", None)
-            match_sched = official_schedule[official_schedule["game_id"] == m_row["game_id"]]
-            market_margin = None
-            if not match_sched.empty:
-                raw_spread = match_sched.iloc[0]["spread_line"]
-                if pd.notna(raw_spread):
-                    market_margin = float(
-                        raw_spread if m_row["home_team"] == selected_abbr else -raw_spread
-                    )
-
-            if pd.notna(model_margin):
-                st.markdown("---")
-                st.markdown("#### 💰 Market Discrepancy & Spread Edge")
-                with st.container():
-                    team_model_margin = float(model_margin if is_home else -model_margin)
-                    team_market_margin = market_margin if pd.notna(market_margin) else 0.0
-                    team_edge = team_model_margin - team_market_margin
-                    team_market_spread = -team_market_margin
-                    team_model_spread = -team_model_margin
-
-                    def format_spread(val):
-                        return "PK" if round(val, 1) == 0.0 else f"{val:+.1f}"
-
-                    c1, c2, c3 = st.columns(3)
-                    c1.metric(
-                        "Market Spread",
-                        format_spread(team_market_spread) if pd.notna(market_margin) else "N/A",
-                        help="Consensus Vegas spread.",
-                    )
-                    c2.metric(
-                        "Model Spread",
-                        format_spread(team_model_spread),
-                        help="Where the model thinks the spread should be.",
-                    )
-                    edge_val = abs(team_edge)
-                    c3.metric(
-                        "Hidden Value",
-                        f"{edge_val:.1f} pts" if pd.notna(market_margin) else "N/A",
-                        delta=f"{team_edge:+.1f} for {st.session_state.selected_team}"
-                        if pd.notna(market_margin)
-                        else None,
-                    )
-
-                    st.markdown("**Spread Comparison Indicator**")
-                    comp_df = pd.DataFrame(
-                        {"Points": [team_market_spread, team_model_spread]},
-                        index=["Vegas Spread", "Model Spread"],
-                    )
-                    spread_summary = (
-                        f"Spread comparison for {st.session_state.selected_team}: "
-                        f"Vegas Spread is {format_spread(team_market_spread)} points and "
-                        f"Model Spread is {format_spread(team_model_spread)} points."
-                    )
-                    render_accessible_chart(
-                        "bar",
-                        comp_df,
-                        title=f"{st.session_state.selected_team} Spread Comparison",
-                        summary=spread_summary,
-                        index_label="Spread Source",
-                        max_decimals=1,
-                        height=150,
-                        color="#1f77b4",
-                    )
-
-                    favored_team = st.session_state.selected_team if team_edge > 0 else opp_name
-                    st.markdown("---")
-
-                    if pd.notna(market_margin):
-                        if round(edge_val, 1) == 0.0:
-                            st.caption(
-                                "⚖️ **Perfect Agreement:** The model and the sportsbooks project the exact same margin."
-                            )
-                        else:
-                            logic_text = ""
-                            if team_edge > 0:
-                                if team_market_spread > 0 and team_model_spread <= 0:
-                                    logic_text = f"Vegas expects the {st.session_state.selected_team} to be underdogs (+{team_market_spread:.1f}), but the model expects an outright **UPSET victory** (winning by {abs(team_model_spread):.1f})."
-                                elif team_market_spread > 0 and team_model_spread > 0:
-                                    logic_text = f"Vegas expects the {st.session_state.selected_team} to lose by {team_market_spread:.1f}, but the model thinks it will be a much closer game (losing by only {team_model_spread:.1f})."
-                                elif team_market_spread <= 0 and team_model_spread < 0:
-                                    logic_text = f"Vegas expects the {st.session_state.selected_team} to win by {abs(team_market_spread):.1f}, but the model expects them to win by an even larger blowout ({abs(team_model_spread):.1f})."
-                            else:
-                                if team_market_spread <= 0 and team_model_spread > 0:
-                                    logic_text = f"Vegas expects the {st.session_state.selected_team} to be favorites (-{abs(team_market_spread):.1f}), but the model expects an outright **UPSET loss** (losing by {team_model_spread:.1f})."
-                                elif team_market_spread <= 0 and team_model_spread <= 0:
-                                    logic_text = f"Vegas expects the {st.session_state.selected_team} to win by {abs(team_market_spread):.1f}, but the model thinks it will be a much closer game (winning by only {abs(team_model_spread):.1f})."
-                                elif team_market_spread > 0 and team_model_spread > 0:
-                                    logic_text = f"Vegas expects the {st.session_state.selected_team} to lose by {team_market_spread:.1f}, but the model expects them to get beat even worse (losing by {team_model_spread:.1f})."
-                            icon = "🔥" if edge_val >= 2.0 else "💡"
-                            bold_alert = (
-                                "**Actionable Edge:** "
-                                if edge_val >= 2.0
-                                else "**How to read this:** "
-                            )
-                            st.caption(
-                                f"{icon} {bold_alert}{logic_text} Therefore, the model identifies **{edge_val:.1f} points of betting value** on the **{favored_team}**."
-                            )
+        sidebar_spread_edge = _compute_spread_edge(
+            used_ml,
+            game_match,
+            official_schedule,
+            selected_abbr,
+            is_home,
+            st.session_state.selected_team,
+            opp_name,
+        )
+        if sidebar_spread_edge is not None:
+            st.markdown("---")
+            st.markdown("#### 💰 Market Discrepancy & Spread Edge")
+            with st.container():
+                _render_spread_edge_section(
+                    sidebar_spread_edge,
+                    st.session_state.selected_team,
+                    delta_team_label=st.session_state.selected_team,
+                    column_layout=3,
+                    chart_height=150,
+                )
     else:
         if schedule_result.is_empty:
             st.info(
@@ -2887,31 +3129,15 @@ if has_matchup:
 
     win_prob = adj_home_prob if is_home else adj_away_prob
 
-    spread_edge = None
-    if used_ml and not game_match.empty and "model_margin" in game_match.columns:
-        m_row = game_match.iloc[0]
-        model_margin = m_row.get("model_margin", None)
-        match_sched = official_schedule[official_schedule["game_id"] == m_row["game_id"]]
-        market_margin = None
-        if not match_sched.empty:
-            raw_spread = match_sched.iloc[0]["spread_line"]
-            if pd.notna(raw_spread):
-                market_margin = float(
-                    raw_spread if m_row["home_team"] == selected_abbr else -raw_spread
-                )
-
-        if pd.notna(model_margin):
-            team_model_margin = float(model_margin if is_home else -model_margin)
-            team_market_margin = market_margin if pd.notna(market_margin) else 0.0
-            team_edge = team_model_margin - team_market_margin
-            spread_edge = {
-                "market_margin": market_margin,
-                "team_market_spread": -team_market_margin,
-                "team_model_spread": -team_model_margin,
-                "team_edge": team_edge,
-                "edge_val": abs(team_edge),
-                "favored_team": st.session_state.selected_team if team_edge > 0 else opp_name,
-            }
+    spread_edge = _compute_spread_edge(
+        used_ml,
+        game_match,
+        official_schedule,
+        selected_abbr,
+        is_home,
+        st.session_state.selected_team,
+        opp_name,
+    )
 
     matchup_ctx.update(
         {
@@ -2997,9 +3223,7 @@ def resolve_map_tiles(tile_proxy_url=None, carto_api_key=None):
     )
     if resolved_key:
         encoded_key = urllib.parse.quote(resolved_key, safe="")
-        tile_url = (
-            f"https://basemaps.cartocdn.com/rastertiles/light_all/{{z}}/{{x}}/{{y}}.png?key={encoded_key}"
-        )
+        tile_url = f"https://basemaps.cartocdn.com/rastertiles/light_all/{{z}}/{{x}}/{{y}}.png?key={encoded_key}"
         attr = (
             '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors '
             '&copy; <a href="https://carto.com/attributions">CARTO</a>'
@@ -3200,19 +3424,11 @@ def build_nfl_map(
 # TAB 1: MATCHUP MAP (HERO MAP + WIDE-COLUMN MATCHUP BREAKDOWN)
 # =====================================================================
 with tab_map:
-    map_hdr_col, map_legend_col = st.columns([2, 3])
-    with map_hdr_col:
-        render_section_heading("Interactive NFL Landscape", level=2)
-    with map_legend_col:
-        st.markdown(
-            build_map_legend_html(
-                selected_week=selected_week,
-                has_matchup=has_matchup,
-                travel_distance_miles=travel_distance_miles,
-                theme=detect_streamlit_theme(),
-            ),
-            unsafe_allow_html=True,
-        )
+    _render_map_header_and_legend(
+        selected_week=selected_week,
+        has_matchup=has_matchup,
+        travel_distance_miles=travel_distance_miles,
+    )
 
     marker_signature = tuple(
         (
@@ -3362,85 +3578,13 @@ with tab_map:
             st.markdown("### 💰 Market Discrepancy & Spread Edge")
             edge = matchup_ctx["spread_edge"]
             if edge is not None:
-                market_margin = edge["market_margin"]
-                team_market_spread = edge["team_market_spread"]
-                team_model_spread = edge["team_model_spread"]
-                team_edge = edge["team_edge"]
-                edge_val = edge["edge_val"]
-                favored_team = edge["favored_team"]
-
-                def format_spread(val):
-                    return "PK" if round(val, 1) == 0.0 else f"{val:+.1f}"
-
-                c1, c2, c3 = st.columns([1, 1, 1.35])
-                c1.metric(
-                    "Market Spread",
-                    format_spread(team_market_spread) if pd.notna(market_margin) else "N/A",
-                    help="Consensus Vegas spread.",
+                _render_spread_edge_section(
+                    edge,
+                    st.session_state.selected_team,
+                    delta_team_label=selected_abbr,
+                    column_layout=[1, 1, 1.35],
+                    chart_height=180,
                 )
-                c2.metric(
-                    "Model Spread",
-                    format_spread(team_model_spread),
-                    help="Where the model thinks the spread should be.",
-                )
-                c3.metric(
-                    "Hidden Value",
-                    f"{edge_val:.1f} pts" if pd.notna(market_margin) else "N/A",
-                    delta=f"{team_edge:+.1f} for {selected_abbr}"
-                    if pd.notna(market_margin)
-                    else None,
-                )
-
-                st.markdown("**Spread Comparison Indicator**")
-                comp_df = pd.DataFrame(
-                    {"Points": [team_market_spread, team_model_spread]},
-                    index=["Vegas Spread", "Model Spread"],
-                )
-                spread_summary = (
-                    f"Spread comparison for {st.session_state.selected_team}: "
-                    f"Vegas Spread is {format_spread(team_market_spread)} points and "
-                    f"Model Spread is {format_spread(team_model_spread)} points."
-                )
-                render_accessible_chart(
-                    "bar",
-                    comp_df,
-                    title=f"{st.session_state.selected_team} Spread Comparison",
-                    summary=spread_summary,
-                    index_label="Spread Source",
-                    max_decimals=1,
-                    height=180,
-                    color="#1f77b4",
-                )
-
-                st.markdown("---")
-                if pd.notna(market_margin):
-                    if round(edge_val, 1) == 0.0:
-                        st.caption(
-                            "⚖️ **Perfect Agreement:** The model and the sportsbooks project the exact same margin."
-                        )
-                    else:
-                        logic_text = ""
-                        if team_edge > 0:
-                            if team_market_spread > 0 and team_model_spread <= 0:
-                                logic_text = f"Vegas expects the {st.session_state.selected_team} to be underdogs (+{team_market_spread:.1f}), but the model expects an outright **UPSET victory** (winning by {abs(team_model_spread):.1f})."
-                            elif team_market_spread > 0 and team_model_spread > 0:
-                                logic_text = f"Vegas expects the {st.session_state.selected_team} to lose by {team_market_spread:.1f}, but the model thinks it will be a much closer game (losing by only {team_model_spread:.1f})."
-                            elif team_market_spread <= 0 and team_model_spread < 0:
-                                logic_text = f"Vegas expects the {st.session_state.selected_team} to win by {abs(team_market_spread):.1f}, but the model expects them to win by an even larger blowout ({abs(team_model_spread):.1f})."
-                        else:
-                            if team_market_spread <= 0 and team_model_spread > 0:
-                                logic_text = f"Vegas expects the {st.session_state.selected_team} to be favorites (-{abs(team_market_spread):.1f}), but the model expects an outright **UPSET loss** (losing by {team_model_spread:.1f})."
-                            elif team_market_spread <= 0 and team_model_spread <= 0:
-                                logic_text = f"Vegas expects the {st.session_state.selected_team} to win by {abs(team_market_spread):.1f}, but the model thinks it will be a much closer game (winning by only {abs(team_model_spread):.1f})."
-                            elif team_market_spread > 0 and team_model_spread > 0:
-                                logic_text = f"Vegas expects the {st.session_state.selected_team} to lose by {team_market_spread:.1f}, but the model expects them to get beat even worse (losing by {team_model_spread:.1f})."
-                        icon = "🔥" if edge_val >= 2.0 else "💡"
-                        bold_alert = (
-                            "**Actionable Edge:** " if edge_val >= 2.0 else "**How to read this:** "
-                        )
-                        st.caption(
-                            f"{icon} {bold_alert}{logic_text} Therefore, the model identifies **{edge_val:.1f} points of betting value** on the **{favored_team}**."
-                        )
             else:
                 st.info(
                     f"Market spread discrepancy data is unavailable for {st.session_state.selected_team} in Week {selected_week}."
@@ -3532,111 +3676,7 @@ with tab_map:
 # TAB 2: MODEL PERFORMANCE (ALGORITHMIC PERFORMANCE + CALIBRATION AUDIT)
 # =====================================================================
 with tab_perf:
-    metrics_file = "model_metrics.csv"
-    acc, brier, ll = 65.4, 0.215, 0.612
-    latest_run_date = None
-    stale_days = None
-    m_df = pd.DataFrame()
-    metrics_mtime = _get_file_mtime_ns(metrics_file)
-    if metrics_mtime is not None:
-        try:
-            m_df = load_model_metrics_csv(metrics_file, metrics_mtime)
-            if not m_df.empty:
-                if "date" in m_df.columns:
-                    parsed_dates = pd.to_datetime(m_df["date"], errors="coerce")
-                    valid_dates = parsed_dates.dropna()
-                    if not valid_dates.empty:
-                        latest_idx = valid_dates.idxmax()
-                        latest_m = m_df.loc[latest_idx]
-                        latest_run_date = valid_dates.loc[latest_idx].date()
-                    else:
-                        latest_m = m_df.iloc[-1]
-                else:
-                    latest_m = m_df.iloc[-1]
-                acc = round(float(latest_m["accuracy"]) * 100.0, 1)
-                brier = round(float(latest_m["brier_score"]), 3)
-                ll = round(float(latest_m["log_loss"]), 3)
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ):
-            acc = None
-
-    if os.path.exists("data_manifest.json"):
-        try:
-            with open("data_manifest.json", encoding="utf-8") as mf:
-                manifest_data = json.load(mf)
-            raw_ts = manifest_data.get("last_run_utc")
-            if raw_ts:
-                latest_run_date = datetime.datetime.fromisoformat(
-                    str(raw_ts).replace("Z", "+00:00")
-                ).date()
-        except (
-            OSError,
-            ValueError,
-            TypeError,
-            KeyError,
-            AttributeError,
-            RuntimeError,
-            LookupError,
-        ) as exc:
-            _ = exc
-
-    if latest_run_date is not None:
-        stale_days = (datetime.date.today() - latest_run_date).days
-
-    freshness_label = get_pipeline_freshness_label("data_manifest.json", m_df)
-
-    render_section_heading("📊 Algorithmic Performance (Out-of-Time Backtested)", level=2)
-    st.caption(f"Pipeline Status: **{freshness_label}**")
-    if stale_days is not None and stale_days > STALE_METRICS_DAYS and latest_run_date is not None:
-        st.info(
-            f"Model metrics were last recorded on **{latest_run_date.isoformat()}** "
-            f"({stale_days} days ago) and may be stale until the next pipeline run."
-        )
-
-    col1, col2, col3 = st.columns(3)
-    col1.metric(
-        "Historical Win/Loss Accuracy",
-        f"{acc}%",
-        help="Walk-forward accuracy on strictly unseen historical games.",
-    )
-    col2.metric(
-        "Brier Score",
-        f"{brier}",
-        help="Measures probabilistic accuracy (0.0 is perfect, 0.250 is coin flip).",
-    )
-    col3.metric("Log Loss", f"{ll}", help="Penalizes extreme misconfidence.")
-
-    if not m_df.empty and "date" in m_df.columns and len(m_df) > 1:
-        tab1, tab2 = st.tabs(
-            ["📉 Calibration Over Time (Log Loss & Brier)", "🎯 Accuracy Over Time"]
-        )
-        with tab1:
-            cal_df = m_df.set_index("date")[["log_loss", "brier_score"]].rename(
-                columns={"log_loss": "Log Loss", "brier_score": "Brier Score"}
-            )
-            render_accessible_chart(
-                "line",
-                cal_df,
-                title="Calibration Over Time (Log Loss and Brier Score)",
-                index_label="Date",
-                max_decimals=3,
-            )
-        with tab2:
-            m_df["Accuracy %"] = m_df["accuracy"] * 100.0
-            acc_df = m_df.set_index("date")[["Accuracy %"]]
-            render_accessible_chart(
-                "line",
-                acc_df,
-                title="Historical Win/Loss Accuracy Over Time (%)",
-                index_label="Date",
-                max_decimals=1,
-            )
+    _render_algorithmic_performance_section()
 
     st.markdown("---")
     render_section_heading("🎯 Model Calibration & Accuracy Audit", level=2)
@@ -4514,24 +4554,11 @@ if tab_fantasy is not None:
 
             if sleeper_error_msg:
                 st.warning(sleeper_error_msg)
-                c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
-                with c_sw_demo:
-                    st.button(
-                        "Switch to Demo Roster",
-                        type="primary",
-                        width="stretch",
-                        on_click=_set_fantasy_mode,
-                        args=("demo",),
-                        key="sleeper_fallback_demo_btn",
-                    )
-                with c_sw_manual:
-                    st.button(
-                        "Open Manual Roster Builder",
-                        width="stretch",
-                        on_click=_set_fantasy_mode,
-                        args=("manual",),
-                        key="sleeper_fallback_manual_btn",
-                    )
+                _render_fantasy_mode_switch_buttons(
+                    _set_fantasy_mode,
+                    demo_key="sleeper_fallback_demo_btn",
+                    manual_key="sleeper_fallback_manual_btn",
+                )
 
         elif active_mode == "yahoo":
             if render_fantasy_auth_gate():
@@ -4575,22 +4602,7 @@ if tab_fantasy is not None:
                             st.session_state["fantasy_authenticated"] = False
                             st.rerun()
 
-                    c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
-                    with c_sw_demo:
-                        st.button(
-                            "Switch to Demo Roster",
-                            type="primary",
-                            width="stretch",
-                            on_click=_set_fantasy_mode,
-                            args=("demo",),
-                        )
-                    with c_sw_manual:
-                        st.button(
-                            "Open Manual Roster Builder",
-                            width="stretch",
-                            on_click=_set_fantasy_mode,
-                            args=("manual",),
-                        )
+                    _render_fantasy_mode_switch_buttons(_set_fantasy_mode)
 
                     with st.expander("Yahoo Fantasy OAuth Setup Guide", expanded=False):
                         st.markdown(
@@ -4615,22 +4627,7 @@ if tab_fantasy is not None:
                             """
                         )
             else:
-                c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
-                with c_sw_demo:
-                    st.button(
-                        "Switch to Demo Roster",
-                        type="primary",
-                        width="stretch",
-                        on_click=_set_fantasy_mode,
-                        args=("demo",),
-                    )
-                with c_sw_manual:
-                    st.button(
-                        "Open Manual Roster Builder",
-                        width="stretch",
-                        on_click=_set_fantasy_mode,
-                        args=("manual",),
-                    )
+                _render_fantasy_mode_switch_buttons(_set_fantasy_mode)
 
         if not active_roster_df.empty and selected_league:
             league_roster = active_roster_df[active_roster_df["League"] == selected_league].copy()
