@@ -1,6 +1,12 @@
-"""Shared WCAG 2.2 Level A & AA accessibility helpers for map, iframes, and charts.
+"""Shared WCAG 2.2 Level A & AA accessibility helpers for UI structure, map, iframes, and charts.
 
 This module centralizes:
+- Consistent `h2`/`h3` section headings preventing duplicate `h1` or skipped levels
+  (SC 1.3.1; G141, H101).
+- Labeled progress bars requiring non-empty accessible `text=` labels
+  (SC 4.1.2; G108, ARIA14, avoiding F68/F111).
+- Semantic Markdown bulleted alerts rendering native `<ul>`/`<li>` lists without
+  Unicode bullet glyphs (SC 1.3.1; G115, avoiding F2).
 - Unique, descriptive `alt` text for Folium team markers (SC 1.1.1, SC 2.4.6; H37, G94, G131).
 - ARIA region labeling and frame titles for `st_folium` maps (SC 4.1.2, SC 1.1.1; ARIA6, ARIA14, G108).
 - Consolidated non-visual analytics iframe hidden from assistive technology and tab order
@@ -744,3 +750,114 @@ def render_accessible_chart(
     )
     st.markdown(table_html, unsafe_allow_html=True)
     return summary_text, table_html
+
+
+# =====================================================================
+# HEADING, PROGRESS BAR, AND SEMANTIC ALERT HELPERS (SC 1.3.1, SC 4.1.2)
+# =====================================================================
+def render_section_heading(
+    text: str,
+    *,
+    level: int = 2,
+    sidebar: bool = False,
+    **kwargs: Any,
+) -> Any:
+    """Render an accessible section heading (`h2` or `h3`) without emitting duplicate `h1`s.
+
+    Parameters
+    ----------
+    text : str
+        Non-empty heading text.
+    level : {2, 3}, default 2
+        Heading level (`2` -> `st.header`, `3` -> `st.subheader`). Level 1 is disallowed
+        so the page retains a single `st.title` (`<h1>`) per WCAG 2.2 SC 1.3.1 (G141).
+    sidebar : bool, default False
+        When True, renders via `st.sidebar.header` / `st.sidebar.subheader`.
+    **kwargs : Any
+        Optional keyword arguments forwarded to Streamlit's heading widget.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Heading text must be a non-empty string.")
+    if level not in (2, 3):
+        raise ValueError(f"Unsupported heading level {level!r}; expected 2 or 3.")
+
+    container = st.sidebar if sidebar else st
+    if level == 2:
+        return container.header(text, **kwargs)
+    return container.subheader(text, **kwargs)
+
+
+def render_labeled_progress(
+    value: int | float,
+    text: str,
+    *,
+    sidebar: bool = False,
+) -> Any:
+    """Render a Streamlit progress bar with a required descriptive `text=` label (SC 4.1.2).
+
+    Enforces WCAG 2.2 SC 4.1.2 (technique G108, avoiding failures F68 and F111) by
+    requiring a non-empty programmatic label for every progress widget.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Progress widget requires a non-empty descriptive text label.")
+    label = text.strip()
+    container = st.sidebar if sidebar else st
+    return container.progress(value, text=label)
+
+
+def format_bulleted_alert(
+    heading: str,
+    items: Sequence[str],
+    *,
+    icon: str = "",
+) -> str:
+    """Format a multi-item alert as a heading followed by a native Markdown list (SC 1.3.1).
+
+    Separates the bold heading from `- ` list items with a blank line (`\\n\\n- `) so
+    assistive technologies announce a semantic `<ul>`/`<li>` list instead of flat text
+    with Unicode bullet glyphs (technique G115, avoiding failure F2).
+    """
+    if not isinstance(heading, str) or not heading.strip():
+        raise ValueError("Alert heading must be a non-empty string.")
+
+    cleaned_items: list[str] = []
+    for raw_item in items:
+        item_text = str(raw_item).strip()
+        while item_text.startswith(("•", "-")):
+            item_text = item_text[1:].strip()
+        if item_text:
+            cleaned_items.append(item_text)
+
+    if not cleaned_items:
+        raise ValueError("Alert must contain at least one non-empty list item.")
+
+    heading_text = heading.strip()
+    if not (heading_text.startswith("**") and heading_text.endswith("**")):
+        heading_text = f"**{heading_text}**"
+    prefix = f"{icon.strip()} " if icon and icon.strip() else ""
+    bullet_lines = "\n".join(f"- {item}" for item in cleaned_items)
+    return f"{prefix}{heading_text}\n\n{bullet_lines}"
+
+
+def render_bulleted_alert(
+    severity: str,
+    heading: str,
+    items: Sequence[str],
+    *,
+    icon: str = "",
+) -> str:
+    """Render a multi-item Streamlit alert with native Markdown list semantics."""
+    body = format_bulleted_alert(heading, items, icon=icon)
+    kind = str(severity).strip().lower()
+    dispatch = {
+        "error": st.error,
+        "warning": st.warning,
+        "info": st.info,
+        "success": st.success,
+    }
+    if kind not in dispatch:
+        raise ValueError(
+            f"Unsupported alert severity {severity!r}; expected one of {sorted(dispatch)}."
+        )
+    dispatch[kind](body)
+    return body
