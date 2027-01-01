@@ -45,16 +45,13 @@ from fantasy_roster import (
     VALID_SLOTS,
     add_manual_player,
     adjust_fallback_ppg,
-    build_demo_roster,
-    build_manual_roster_df,
-    build_player_catalog_from_weekly,
-    compute_scoring_points_series,
-    evaluate_bye_week_starters,
     apply_bulk_roster_import,
     build_demo_roster,
     build_manual_roster_df,
     build_player_catalog_from_weekly,
     build_sleeper_roster_df,
+    compute_scoring_points_series,
+    evaluate_bye_week_starters,
     get_demo_roster_entries,
     get_eligible_slots_for_pos,
     get_fallback_player_catalog,
@@ -955,6 +952,8 @@ NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS = (
     "season_type",
     "player_display_name",
     "fantasy_points_ppr",
+    "fantasy_points",
+    "receptions",
     "team",
     "position",
     "week",
@@ -966,6 +965,7 @@ NFLVERSE_WEEKLY_STATS_CSV_COLUMNS = frozenset(
         "player_name",
         "fantasy_points_ppr",
         "fantasy_points",
+        "receptions",
         "recent_team",
         "team",
         "position",
@@ -4010,14 +4010,15 @@ if tab_fantasy is not None:
                 return "Live Yahoo Sync · Locked"
             return "Live Yahoo Sync" if not live_roster_df.empty else "Live Yahoo Sync · Setup"
 
-        col_mode_ctrl, col_scoring_ctrl = st.columns([1.8, 1.2])
+        roster_mode_options = ["demo", "manual", "sleeper", "yahoo"]
+        col_mode_ctrl, col_scoring_ctrl = st.columns([2.0, 1.2])
         with col_mode_ctrl:
             if hasattr(st, "segmented_control"):
                 if "fantasy_mode_switcher" not in st.session_state:
                     st.session_state.fantasy_mode_switcher = st.session_state.fantasy_roster_mode
                 picked_mode = st.segmented_control(
                     "Roster Source Mode",
-                    options=["demo", "manual", "yahoo"],
+                    options=roster_mode_options,
                     format_func=_format_mode_label,
                     label_visibility="collapsed",
                     key="fantasy_mode_switcher",
@@ -4027,8 +4028,8 @@ if tab_fantasy is not None:
             else:
                 st.session_state.fantasy_roster_mode = st.radio(
                     "Roster Source Mode",
-                    options=["demo", "manual", "yahoo"],
-                    index=["demo", "manual", "yahoo"].index(st.session_state.fantasy_roster_mode),
+                    options=roster_mode_options,
+                    index=roster_mode_options.index(st.session_state.fantasy_roster_mode),
                     format_func=_format_mode_label,
                     horizontal=True,
                     label_visibility="collapsed",
@@ -4068,27 +4069,6 @@ if tab_fantasy is not None:
                 ppg_dict=real_ppg_data,
                 player_catalog=player_catalog,
                 scoring_format=active_scoring_format,
-        roster_mode_options = ["demo", "manual", "sleeper", "yahoo"]
-        if hasattr(st, "segmented_control"):
-            if "fantasy_mode_switcher" not in st.session_state:
-                st.session_state.fantasy_mode_switcher = st.session_state.fantasy_roster_mode
-            picked_mode = st.segmented_control(
-                "Roster Source Mode",
-                options=roster_mode_options,
-                format_func=_format_mode_label,
-                label_visibility="collapsed",
-                key="fantasy_mode_switcher",
-            )
-            if picked_mode is not None:
-                st.session_state.fantasy_roster_mode = picked_mode
-        else:
-            st.session_state.fantasy_roster_mode = st.radio(
-                "Roster Source Mode",
-                options=roster_mode_options,
-                index=roster_mode_options.index(st.session_state.fantasy_roster_mode),
-                format_func=_format_mode_label,
-                horizontal=True,
-                label_visibility="collapsed",
             )
 
         active_mode = st.session_state.fantasy_roster_mode

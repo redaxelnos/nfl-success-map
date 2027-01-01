@@ -21,8 +21,13 @@ def _load_app_fantasy_helpers():
     source = APP_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(APP_PATH))
 
+    wanted_assigns = {
+        "NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS",
+        "NFLVERSE_WEEKLY_STATS_CSV_COLUMNS",
+    }
     wanted_funcs = {
         "clean_player_name",
+        "_read_nflverse_parquet_with_csv_fallback",
         "_load_nflverse_weekly_stats",
         "load_real_ppg_baselines",
         "load_nflverse_player_catalog",
@@ -30,11 +35,15 @@ def _load_app_fantasy_helpers():
         "get_algorithmic_projection",
     }
 
-    selected = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in wanted_funcs
-    ]
+    selected = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in wanted_assigns:
+                    selected.append(node)
+                    break
+        elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
+            selected.append(node)
     mod = ast.Module(body=selected, type_ignores=[])
     ns = {
         "pd": pd,
@@ -276,14 +285,17 @@ def test_load_real_ppg_baselines_reuses_cache_without_extra_http_calls(monkeypat
     weekly_df = _sample_weekly_stats_df()
 
     fetch_mock = MagicMock(return_value=weekly_df)
-    monkeypatch.setattr(pd, "read_csv", fetch_mock)
+    csv_mock = MagicMock(side_effect=AssertionError("Unexpected CSV fallback"))
+    monkeypatch.setattr(pd, "read_parquet", fetch_mock)
+    monkeypatch.setattr(pd, "read_csv", csv_mock)
 
     std_ppg = ns["load_real_ppg_baselines"](2026, scoring_format="Standard")
     half_ppg = ns["load_real_ppg_baselines"](2026, scoring_format="Half-PPR")
     ppr_ppg = ns["load_real_ppg_baselines"](2026, scoring_format="Full-PPR")
 
-    # Exactly one CSV load across all three scoring formats
+    # Exactly one Parquet load across all three scoring formats
     assert fetch_mock.call_count == 1
+    assert csv_mock.call_count == 0
     assert (
         std_ppg["Amon-Ra St. Brown"] < half_ppg["Amon-Ra St. Brown"] < ppr_ppg["Amon-Ra St. Brown"]
     )
