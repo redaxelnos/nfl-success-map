@@ -45,7 +45,6 @@ def _extract_app_loaders():
     wanted_funcs = {
         "get_secret_safe",
         "fetch_csv_from_url",
-        "_safe_get_secret",
         "get_yahoo_oauth_credentials",
         "load_official_schedules",
         "load_league_injuries",

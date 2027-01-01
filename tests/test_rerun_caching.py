@@ -64,7 +64,6 @@ def _load_cached_app_helpers():
         "_get_file_mtime_ns",
         "load_team_data",
         "load_weekly_predictions_csv",
-        "load_weekly_predictions",
         "load_model_metrics_csv",
         "load_feature_weights_csv",
         "_get_configured_tile_proxy_url",
@@ -215,15 +214,13 @@ def test_local_csv_loaders_cache_invalidate_copy_and_handle_missing(cached_ns, t
     )
 
     get_mtime = cached_ns["_get_file_mtime_ns"]
-    load_preds_raw = cached_ns["load_weekly_predictions_csv"]
-    load_preds = cached_ns["load_weekly_predictions"]
+    load_preds = cached_ns["load_weekly_predictions_csv"]
     load_metrics = cached_ns["load_model_metrics_csv"]
     load_weights = cached_ns["load_feature_weights_csv"]
 
     # Missing file returns None mtime and empty DataFrame without raising
     missing_path = str(tmp_path / "does_not_exist.csv")
     assert get_mtime(missing_path) is None
-    assert load_preds_raw(missing_path, None).empty
     assert load_preds(missing_path, None).empty
     assert load_metrics(missing_path, None).empty
     assert load_weights(missing_path, None).empty
@@ -234,16 +231,12 @@ def test_local_csv_loaders_cache_invalidate_copy_and_handle_missing(cached_ns, t
         m_mtime = get_mtime(str(metrics_csv))
         w_mtime = get_mtime(str(weights_csv))
 
-        # Repeated calls hit cache (1 read per loader)
+        # Repeated calls hit cache (1 read per loader) and normalize team abbreviations
         p1 = load_preds(str(preds_csv), p_mtime)
         p2 = load_preds(str(preds_csv), p_mtime)
         assert p1["home_team"].iloc[0] == "LAR"
         assert p1["away_team"].iloc[0] == "WAS"
         assert p1.equals(p2)
-
-        pr1 = load_preds_raw(str(preds_csv), p_mtime)
-        pr2 = load_preds_raw(str(preds_csv), p_mtime)
-        assert pr1.equals(pr2)
 
         m1 = load_metrics(str(metrics_csv), m_mtime)
         m1["Accuracy %"] = m1["accuracy"] * 100.0
@@ -254,7 +247,7 @@ def test_local_csv_loaders_cache_invalidate_copy_and_handle_missing(cached_ns, t
         w2 = load_weights(str(weights_csv), w_mtime)
         assert w1.equals(w2)
 
-        assert mock_read.call_count == 4
+        assert mock_read.call_count == 3
 
         # Updating mtime invalidates cache
         metrics_csv.write_text(
@@ -265,7 +258,7 @@ def test_local_csv_loaders_cache_invalidate_copy_and_handle_missing(cached_ns, t
         os.utime(metrics_csv, ns=(new_m_mtime, new_m_mtime))
         m3 = load_metrics(str(metrics_csv), get_mtime(str(metrics_csv)))
         assert float(m3["accuracy"].iloc[0]) == 0.70
-        assert mock_read.call_count == 5
+        assert mock_read.call_count == 4
 
 
 def _decorator_name(dec: ast.AST) -> str:
@@ -292,9 +285,26 @@ def test_app_py_decorators_and_no_uncached_local_read_csv():
     kw = {k.arg: ast.literal_eval(k.value) for k in dec_call.keywords}
     assert kw == {"max_entries": 32, "show_spinner": False}
 
-    # load_weekly_predictions_csv must have a single @st.cache_data decorator
-    lwp_decs = [_decorator_name(d) for d in funcs["load_weekly_predictions_csv"].decorator_list]
+    # load_weekly_predictions_csv must have a single @st.cache_data(ttl=3600) decorator
+    lwp_node = funcs["load_weekly_predictions_csv"]
+    lwp_decs = [_decorator_name(d) for d in lwp_node.decorator_list]
     assert lwp_decs == ["st.cache_data"]
+    lwp_dec = lwp_node.decorator_list[0]
+    assert isinstance(lwp_dec, ast.Call)
+    lwp_kw = {k.arg: ast.literal_eval(k.value) for k in lwp_dec.keywords}
+    assert lwp_kw == {"ttl": 3600, "show_spinner": False}
+
+    # Duplicate prediction loader and redundant secret wrapper must be removed
+    assert "load_weekly_predictions" not in funcs
+    assert "_safe_get_secret" not in funcs
+
+    # No function in app.py may stack multiple @st.cache_data decorators
+    for func_node in ast.walk(tree):
+        if isinstance(func_node, ast.FunctionDef):
+            cache_decs = [
+                d for d in func_node.decorator_list if _decorator_name(d) == "st.cache_data"
+            ]
+            assert len(cache_decs) <= 1, f"{func_node.name} stacks {len(cache_decs)} @st.cache_data"
 
     # load_team_data must contain only a single pd.merge call
     merge_calls = [
