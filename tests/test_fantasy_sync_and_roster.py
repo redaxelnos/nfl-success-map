@@ -3,6 +3,8 @@
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import pytest
+import requests
 
 import fantasy_pipeline as fp
 import fantasy_roster as fr
@@ -272,3 +274,398 @@ def test_build_player_catalog_from_weekly_includes_skill_and_defenses():
     assert "Tee Higgins" in names
     assert "Pittsburgh Steelers DEF" in names
     assert "Random Lineman" not in names
+
+
+# =====================================================================
+# SLEEPER PUBLIC API CLIENT & NORMALIZATION TESTS
+# =====================================================================
+
+
+def test_sleeper_client_fetches_user_leagues_rosters_users_and_players_with_strict_timeout():
+    """Sleeper HTTP helpers parse payloads and enforce timeout <= 10s."""
+    recorded_calls = []
+
+    def fake_get(url, timeout=None):
+        recorded_calls.append((url, timeout))
+        if url.endswith("/user/gridiron_gm"):
+            return _make_mock_response({"user_id": "u_42", "username": "gridiron_gm"})
+        if url.endswith("/user/u_42/leagues/nfl/2026"):
+            return _make_mock_response([{"league_id": "lg_100", "name": "Sleeper Redraft"}])
+        if url.endswith("/league/lg_100/rosters"):
+            return _make_mock_response([{"roster_id": 1, "owner_id": "u_42", "players": ["4046"]}])
+        if url.endswith("/league/lg_100/users"):
+            return _make_mock_response([{"user_id": "u_42", "display_name": "GridironGM"}])
+        if url.endswith("/players/nfl"):
+            return _make_mock_response({"4046": {"full_name": "Patrick Mahomes", "position": "QB"}})
+        return _make_mock_response({}, status_code=404)
+
+    with patch.object(fp.requests, "get", side_effect=fake_get):
+        user = fp.fetch_sleeper_user("gridiron_gm", timeout=30)
+        leagues = fp.fetch_sleeper_leagues(user["user_id"], 2026, timeout=25)
+        rosters = fp.fetch_sleeper_league_rosters("lg_100")
+        users = fp.fetch_sleeper_league_users("lg_100")
+        players = fp.fetch_sleeper_players_directory()
+
+    assert user["user_id"] == "u_42"
+    assert leagues[0]["league_id"] == "lg_100"
+    assert rosters[0]["owner_id"] == "u_42"
+    assert users[0]["display_name"] == "GridironGM"
+    assert "4046" in players
+    assert len(recorded_calls) == 5
+    assert all(t is not None and t <= 10.0 for _, t in recorded_calls)
+
+
+def test_sleeper_client_error_handling_not_found_timeout_http_and_invalid_json():
+    """Sleeper HTTP helpers surface structured SleeperAPIError without leaking raw exceptions."""
+    with pytest.raises(fp.SleeperAPIError) as exc_empty:
+        fp.fetch_sleeper_user("   ")
+    assert exc_empty.value.code == "invalid_input"
+
+    # Sleeper returns HTTP 200 with JSON null for unknown usernames
+    with patch.object(fp.requests, "get", return_value=_make_mock_response(None, status_code=200)):
+        with pytest.raises(fp.SleeperAPIError) as exc_null:
+            fp.fetch_sleeper_user("nonexistent_user_xyz")
+    assert exc_null.value.code == "not_found"
+
+    # Timeout
+    with patch.object(fp.requests, "get", side_effect=requests.Timeout("timed out")):
+        with pytest.raises(fp.SleeperAPIError) as exc_timeout:
+            fp.fetch_sleeper_user("slow_user")
+    assert exc_timeout.value.code == "timeout"
+
+    # HTTP 503
+    with patch.object(fp.requests, "get", return_value=_make_mock_response({}, status_code=503)):
+        with pytest.raises(fp.SleeperAPIError) as exc_http:
+            fp.fetch_sleeper_leagues("u_42", 2026)
+    assert exc_http.value.code == "http_error"
+
+    # Malformed JSON
+    bad_resp = MagicMock()
+    bad_resp.status_code = 200
+    bad_resp.json.side_effect = ValueError("No JSON")
+    with patch.object(fp.requests, "get", return_value=bad_resp):
+        with pytest.raises(fp.SleeperAPIError) as exc_json:
+            fp.fetch_sleeper_players_directory()
+    assert exc_json.value.code == "invalid_json"
+
+
+def test_build_sleeper_roster_df_maps_flex_superflex_ir_def_and_settings():
+    """Sleeper league payload maps FLEX->W/R/T, SUPER_FLEX->S-FLEX, reserve->IR, and ROSTER_COLUMNS."""
+    league_payload = {
+        "league_id": "998877",
+        "name": "Superflex Dynasty",
+        "roster_positions": [
+            "QB",
+            "RB",
+            "WR",
+            "FLEX",
+            "SUPER_FLEX",
+            "DEF",
+            "BN",
+            "BN",
+            "BN",
+            "BN",
+            "BN",
+        ],
+        "settings": {"reserve_slots": 2},
+    }
+    rosters = [
+        {
+            "roster_id": 4,
+            "owner_id": "user_99",
+            "starters": ["1001", "1002", "1003", "1004", "1005", "BUF"],
+            "reserve": ["1006"],
+            "players": ["1001", "1002", "1003", "1004", "1005", "BUF", "1006", "1007"],
+        }
+    ]
+    league_users = [
+        {
+            "user_id": "user_99",
+            "display_name": "SleeperBoss",
+            "metadata": {"team_name": "Touchdown Titans"},
+        }
+    ]
+    players_dir = {
+        "1001": {"full_name": "Joe Burrow", "team": "CIN", "position": "QB", "injury_status": None},
+        "1002": {
+            "full_name": "Breece Hall",
+            "team": "NYJ",
+            "position": "RB",
+            "injury_status": "Questionable",
+        },
+        "1003": {
+            "full_name": "Ja'Marr Chase",
+            "team": "CIN",
+            "position": "WR",
+            "injury_status": "",
+        },
+        "1004": {
+            "full_name": "Aaron Jones",
+            "team": "MIN",
+            "position": "RB",
+            "injury_status": "Healthy",
+        },
+        "1005": {
+            "full_name": "Josh Allen",
+            "team": "BUF",
+            "position": "QB",
+            "injury_status": "Doubtful",
+        },
+        "BUF": {"first_name": "Buffalo", "last_name": "Bills", "team": "BUF", "position": "DEF"},
+        "1006": {
+            "full_name": "Garrett Wilson",
+            "team": "NYJ",
+            "position": "WR",
+            "injury_status": "IR",
+        },
+        "1007": {
+            "full_name": "Tee Higgins",
+            "team": "CIN",
+            "position": "WR",
+            "injury_status": "Out",
+        },
+    }
+
+    df, meta = fr.build_sleeper_roster_df(
+        league_payload,
+        rosters,
+        league_users,
+        players_dir,
+        user_id="user_99",
+        player_catalog=fr.get_fallback_player_catalog(),
+    )
+
+    assert list(df.columns) == fp.ROSTER_COLUMNS
+    assert len(df) == 8
+    assert set(df["League"]) == {"Superflex Dynasty"}
+    assert set(df["Fantasy_Team"]) == {"Touchdown Titans"}
+
+    by_player = df.set_index("Player").to_dict("index")
+    assert by_player["Joe Burrow"]["Fantasy_Slot"] == "QB"
+    assert by_player["Breece Hall"]["Health_Status"] == "Q"
+    assert by_player["Aaron Jones"]["Fantasy_Slot"] == "W/R/T"
+    assert by_player["Josh Allen"]["Fantasy_Slot"] == "S-FLEX"
+    assert by_player["Josh Allen"]["Health_Status"] == "D"
+    assert by_player["Buffalo Bills DEF"]["Fantasy_Slot"] == "DEF"
+    assert by_player["Buffalo Bills DEF"]["Real_Pos"] == "DEF"
+    assert by_player["Garrett Wilson"]["Fantasy_Slot"] == "IR"
+    assert by_player["Garrett Wilson"]["Health_Status"] == "IR"
+    assert by_player["Tee Higgins"]["Fantasy_Slot"] == "BN"
+    assert by_player["Tee Higgins"]["Health_Status"] == "O"
+
+    settings = meta["Superflex Dynasty"]["settings"]
+    assert settings["W/R/T"] == 1
+    assert settings["S-FLEX"] == 1
+    assert settings["IR"] == 2
+    assert settings["BN"] == 5
+
+    waivers = meta["Superflex Dynasty"]["waivers"]
+    waiver_names = {p["Player"] for pos_list in waivers.values() for p in pos_list}
+    assert "Joe Burrow" not in waiver_names
+    assert "Ja'Marr Chase" not in waiver_names
+
+
+def test_build_sleeper_roster_df_returns_empty_when_user_not_in_league():
+    """Returns empty ROSTER_COLUMNS DataFrame when user_id has no roster in league."""
+    df, meta = fr.build_sleeper_roster_df(
+        {"league_id": "123", "name": "Other League"},
+        [{"roster_id": 1, "owner_id": "someone_else", "players": ["1001"]}],
+        [],
+        {},
+        user_id="my_user",
+    )
+    assert df.empty
+    assert list(df.columns) == fp.ROSTER_COLUMNS
+    assert meta == {}
+
+
+# =====================================================================
+# BULK ROSTER PASTE & CSV IMPORT TESTS
+# =====================================================================
+
+
+def test_parse_bulk_roster_plain_text_punctuation_normalization_and_unmatched():
+    """Plain-text bulk import normalizes case/punctuation, parses slots/health, and reports unmatched lines."""
+    catalog = fr.get_fallback_player_catalog()
+    raw_text = "\n".join(
+        [
+            "joe burrow, QB, Healthy",
+            "jamarr chase, WR, Questionable",
+            "amon ra st brown, FLEX, Out",
+            "Steelers D/ST, DEF",
+            "Derrick Henry",
+            "Not A Real NFL Player",
+        ]
+    )
+    result = fr.parse_bulk_roster_input(raw_text, player_catalog=catalog)
+    matched = result["matched"]
+    unmatched = result["unmatched"]
+
+    assert unmatched == ["Not A Real NFL Player"]
+    assert len(matched) == 5
+
+    by_name = {entry["Player"]: entry for entry in matched}
+    assert by_name["Joe Burrow"]["Fantasy_Slot"] == "QB"
+    assert by_name["Joe Burrow"]["Health_Status"] == "Healthy"
+    assert by_name["Ja'Marr Chase"]["Fantasy_Slot"] == "WR"
+    assert by_name["Ja'Marr Chase"]["Health_Status"] == "Q"
+    assert by_name["Amon-Ra St. Brown"]["Fantasy_Slot"] == "W/R/T"
+    assert by_name["Amon-Ra St. Brown"]["Health_Status"] == "O"
+    assert by_name["Pittsburgh Steelers DEF"]["Fantasy_Slot"] == "DEF"
+    assert by_name["Derrick Henry"]["Fantasy_Slot"] == "BN"
+
+
+def test_parse_bulk_roster_csv_with_bom_and_apply_replace_or_merge():
+    """CSV bulk import supports optional columns, UTF-8 BOM, and Replace vs. Merge application."""
+    catalog = fr.get_fallback_player_catalog()
+    csv_text = (
+        "\ufeffPlayer,Fantasy_Slot,Health_Status,NFL_Team,Real_Pos\n"
+        "CeeDee Lamb,WR,Healthy,DAL,WR\n"
+        "Breece Hall,RB,Q,NYJ,RB\n"
+        "Ghost Player,BN,Healthy,UNK,WR\n"
+    )
+    parsed = fr.parse_bulk_roster_input(csv_text, player_catalog=catalog)
+    assert parsed["unmatched"] == ["Ghost Player"]
+    assert len(parsed["matched"]) == 2
+
+    existing = [
+        {
+            "Player": "Joe Burrow",
+            "NFL_Team": "CIN",
+            "Real_Pos": "QB",
+            "Fantasy_Slot": "QB",
+            "Health_Status": "Healthy",
+        },
+        {
+            "Player": "Breece Hall",
+            "NFL_Team": "NYJ",
+            "Real_Pos": "RB",
+            "Fantasy_Slot": "BN",
+            "Health_Status": "Healthy",
+        },
+    ]
+
+    # Replace mode replaces existing entries completely
+    replaced = fr.apply_bulk_roster_import(existing, parsed["matched"], mode="replace")
+    assert {e["Player"] for e in replaced} == {"CeeDee Lamb", "Breece Hall"}
+
+    # Merge mode preserves existing non-overlapping entries and updates overlapping players
+    merged = fr.apply_bulk_roster_import(existing, parsed["matched"], mode="merge")
+    assert {e["Player"] for e in merged} == {"Joe Burrow", "CeeDee Lamb", "Breece Hall"}
+    hall = next(e for e in merged if e["Player"] == "Breece Hall")
+    assert hall["Fantasy_Slot"] == "RB"
+    assert hall["Health_Status"] == "Q"
+
+
+def test_app_sleeper_sync_and_bulk_import_end_to_end(monkeypatch):
+    """Streamlit AppTest verifies zero-auth Sleeper Sync, error recovery, and Manual Bulk Import."""
+    from pathlib import Path
+
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    repo_root = Path(__file__).resolve().parent.parent
+    monkeypatch.chdir(repo_root)
+    st.cache_data.clear()
+    st.cache_resource.clear()
+
+    real_read_csv = pd.read_csv
+
+    def fake_read_csv(filepath_or_buffer, *args, **kwargs):
+        if isinstance(filepath_or_buffer, str) and filepath_or_buffer.startswith(
+            ("http://", "https://")
+        ):
+            return pd.DataFrame()
+        return real_read_csv(filepath_or_buffer, *args, **kwargs)
+
+    def fake_requests_get(url, *args, **kwargs):
+        if "api.sleeper.app/v1/user/sleeper_hero" in url:
+            return _make_mock_response({"user_id": "u_77", "display_name": "SleeperHero"})
+        if "api.sleeper.app/v1/user/missing_user" in url:
+            return _make_mock_response(None, status_code=200)
+        if "api.sleeper.app/v1/user/u_77/leagues/nfl/" in url:
+            return _make_mock_response(
+                [
+                    {
+                        "league_id": "sl_500",
+                        "name": "Sleeper Test League",
+                        "roster_positions": ["QB", "WR", "FLEX", "BN", "BN"],
+                        "settings": {"reserve_slots": 1},
+                    }
+                ]
+            )
+        if "api.sleeper.app/v1/league/sl_500/rosters" in url:
+            return _make_mock_response(
+                [
+                    {
+                        "roster_id": 1,
+                        "owner_id": "u_77",
+                        "starters": ["p1", "p2", "p3"],
+                        "reserve": [],
+                        "players": ["p1", "p2", "p3", "p4"],
+                    }
+                ]
+            )
+        if "api.sleeper.app/v1/league/sl_500/users" in url:
+            return _make_mock_response(
+                [{"user_id": "u_77", "display_name": "SleeperHero", "metadata": {}}]
+            )
+        if "api.sleeper.app/v1/players/nfl" in url:
+            return _make_mock_response(
+                {
+                    "p1": {"full_name": "Joe Burrow", "team": "CIN", "position": "QB"},
+                    "p2": {"full_name": "DeVonta Smith", "team": "PHI", "position": "WR"},
+                    "p3": {"full_name": "Aaron Jones", "team": "MIN", "position": "RB"},
+                    "p4": {
+                        "full_name": "Ja'Marr Chase",
+                        "team": "CIN",
+                        "position": "WR",
+                        "injury_status": "Out",
+                    },
+                }
+            )
+        return _make_mock_response({})
+
+    with (
+        patch("pandas.read_csv", side_effect=fake_read_csv),
+        patch("requests.get", side_effect=fake_requests_get),
+    ):
+        # 1. Switch to Sleeper Sync without any Yahoo secrets and sync a live league
+        at = AppTest.from_file(str(repo_root / "app.py"), default_timeout=30)
+        at.session_state["fantasy_roster_mode"] = "sleeper"
+        at.session_state["fantasy_mode_switcher"] = "sleeper"
+        at.session_state["sleeper_active_username"] = "sleeper_hero"
+        at.run()
+        assert not at.exception
+        assert any(sb.label == "Select Active Sleeper League:" for sb in at.selectbox)
+        assert not any("League Manager Passcode" in t.label for t in at.text_input)
+
+        # 2. Invalid Sleeper username shows inline warning and recovery buttons without crashing
+        at_err = AppTest.from_file(str(repo_root / "app.py"), default_timeout=30)
+        at_err.session_state["fantasy_roster_mode"] = "sleeper"
+        at_err.session_state["fantasy_mode_switcher"] = "sleeper"
+        at_err.session_state["sleeper_active_username"] = "missing_user"
+        at_err.run()
+        assert not at_err.exception
+        assert any("No Sleeper account found" in w.value for w in at_err.warning)
+        assert any(b.label == "Switch to Demo Roster" for b in at_err.button)
+
+        # 3. Bulk paste import inside Manual Roster Builder populates manual_roster_entries
+        at_bulk = AppTest.from_file(str(repo_root / "app.py"), default_timeout=30)
+        at_bulk.session_state["fantasy_roster_mode"] = "manual"
+        at_bulk.session_state["fantasy_mode_switcher"] = "manual"
+        at_bulk.run()
+        assert not at_bulk.exception
+
+        ta = next(t for t in at_bulk.text_area if t.key == "manual_bulk_paste_text")
+        ta.set_value("Joe Burrow, QB, Healthy\njamarr chase, WR, Q\nFake Player Name")
+        next(b for b in at_bulk.button if b.key == "manual_bulk_import_btn").click()
+        at_bulk.run()
+        assert not at_bulk.exception
+
+        imported_names = {e["Player"] for e in at_bulk.session_state["manual_roster_entries"]}
+        assert imported_names == {"Joe Burrow", "Ja'Marr Chase"}
+        assert any("Fake Player Name" in w.value for w in at_bulk.warning)
+
+    st.cache_data.clear()
+    st.cache_resource.clear()

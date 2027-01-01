@@ -4,13 +4,21 @@ Provides zero-auth fantasy roster state normalized to the exact DataFrame schema
 consumed by the Prescriptive Managerial Audit in ``app.py``.
 """
 
+import csv
+import io
 import re
 
 import pandas as pd
 
-from fantasy_pipeline import DEFAULT_LEAGUE_SETTINGS, ROSTER_COLUMNS
+from fantasy_pipeline import (
+    DEFAULT_LEAGUE_SETTINGS,
+    ROSTER_COLUMNS,
+    SLEEPER_SLOT_MAP,
+    extract_sleeper_league_settings,
+    normalize_sleeper_injury_status,
+)
 
-VALID_SLOTS = ["QB", "RB", "WR", "TE", "W/R/T", "K", "DEF", "BN", "IR"]
+VALID_SLOTS = ["QB", "RB", "WR", "TE", "W/R/T", "S-FLEX", "K", "DEF", "BN", "IR"]
 VALID_HEALTH_STATUSES = ["Healthy", "Q", "D", "O", "IR"]
 
 DEMO_LEAGUE_NAME = "Demo League (NFLverse Sample)"
@@ -333,3 +341,426 @@ def build_manual_roster_df(
         }
     }
     return df, meta
+
+
+# =====================================================================
+# SLEEPER ROSTER NORMALIZATION
+# =====================================================================
+
+
+def _resolve_sleeper_player_fields(player_id, players_directory):
+    """Extracts (Player, NFL_Team, Real_Pos, Health_Status) from Sleeper's NFL players directory."""
+    pid = str(player_id).strip()
+    info = (players_directory or {}).get(pid)
+    if not isinstance(info, dict):
+        if pid.isalpha() and len(pid) <= 3:
+            abbr = NFL_ABBR_MAP.get(pid.upper(), pid.upper())
+            return f"{abbr} DEF", abbr, "DEF", "Healthy"
+        return f"Player {pid}", "UNK", "WR", "Healthy"
+
+    raw_pos = str(info.get("position") or "").strip().upper()
+    if not raw_pos:
+        fantasy_positions = info.get("fantasy_positions") or []
+        raw_pos = str(fantasy_positions[0]).strip().upper() if fantasy_positions else "WR"
+    real_pos = "DEF" if raw_pos in {"DEF", "DST", "D/ST"} else raw_pos
+
+    raw_team = str(info.get("team") or (pid if real_pos == "DEF" else "UNK")).strip().upper()
+    nfl_team = NFL_ABBR_MAP.get(raw_team, raw_team or "UNK")
+
+    full_name = str(info.get("full_name") or "").strip()
+    if not full_name:
+        first_name = str(info.get("first_name") or "").strip()
+        last_name = str(info.get("last_name") or "").strip()
+        full_name = f"{first_name} {last_name}".strip()
+
+    if real_pos == "DEF":
+        base_name = full_name or nfl_team
+        if not base_name.upper().endswith("DEF"):
+            full_name = f"{base_name} DEF"
+        else:
+            full_name = base_name
+    elif not full_name:
+        full_name = f"Player {pid}"
+
+    health_status = normalize_sleeper_injury_status(info.get("injury_status"))
+    return full_name, nfl_team, real_pos, health_status
+
+
+def build_sleeper_roster_df(
+    league_payload,
+    rosters,
+    league_users,
+    players_directory,
+    user_id,
+    player_catalog=None,
+    league_name_override=None,
+):
+    """Maps a Sleeper league + user roster into the exact ROSTER_COLUMNS DataFrame and league_meta contract."""
+    target_uid = str(user_id or "").strip()
+    matched_roster = None
+    for roster in rosters or []:
+        if not isinstance(roster, dict):
+            continue
+        owner_id = str(roster.get("owner_id") or "").strip()
+        co_owners = {str(c).strip() for c in (roster.get("co_owners") or []) if c is not None}
+        if target_uid and (owner_id == target_uid or target_uid in co_owners):
+            matched_roster = roster
+            break
+
+    if matched_roster is None:
+        return pd.DataFrame(columns=ROSTER_COLUMNS), {}
+
+    league_id = str((league_payload or {}).get("league_id") or "0").strip()
+    league_name = (
+        str(league_name_override).strip()
+        if league_name_override
+        else str((league_payload or {}).get("name") or f"Sleeper League {league_id}").strip()
+    )
+
+    owner_uid = str(matched_roster.get("owner_id") or target_uid).strip()
+    users_by_id = {
+        str(u.get("user_id") or "").strip(): u
+        for u in (league_users or [])
+        if isinstance(u, dict) and u.get("user_id") is not None
+    }
+    user_info = users_by_id.get(owner_uid) or users_by_id.get(target_uid) or {}
+    user_meta = user_info.get("metadata") if isinstance(user_info.get("metadata"), dict) else {}
+    team_name = (
+        str(user_meta.get("team_name") or "").strip()
+        or str(user_info.get("display_name") or "").strip()
+        or f"Team {matched_roster.get('roster_id', 1)}"
+    )
+
+    raw_positions = (league_payload or {}).get("roster_positions") or []
+    starter_slots = [
+        SLEEPER_SLOT_MAP.get(str(p).strip().upper(), str(p).strip().upper())
+        for p in raw_positions
+        if str(p or "").strip().upper() not in {"", "BN", "IR"}
+    ]
+
+    rows = []
+    seen_ids = set()
+
+    for idx, raw_pid in enumerate(matched_roster.get("starters") or []):
+        pid = str(raw_pid or "").strip()
+        if not pid or pid == "0" or pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        p_name, nfl_team, real_pos, health_status = _resolve_sleeper_player_fields(
+            pid, players_directory
+        )
+        slot = starter_slots[idx] if idx < len(starter_slots) else real_pos
+        rows.append(
+            {
+                "League": league_name,
+                "Fantasy_Team": team_name,
+                "Player": p_name,
+                "NFL_Team": nfl_team,
+                "Real_Pos": real_pos,
+                "Fantasy_Slot": slot,
+                "Health_Status": health_status,
+                "Player_ID": pid,
+            }
+        )
+
+    for raw_pid in matched_roster.get("reserve") or []:
+        pid = str(raw_pid or "").strip()
+        if not pid or pid == "0" or pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        p_name, nfl_team, real_pos, health_status = _resolve_sleeper_player_fields(
+            pid, players_directory
+        )
+        rows.append(
+            {
+                "League": league_name,
+                "Fantasy_Team": team_name,
+                "Player": p_name,
+                "NFL_Team": nfl_team,
+                "Real_Pos": real_pos,
+                "Fantasy_Slot": "IR",
+                "Health_Status": health_status,
+                "Player_ID": pid,
+            }
+        )
+
+    bench_pool = list(matched_roster.get("players") or []) + list(matched_roster.get("taxi") or [])
+    for raw_pid in bench_pool:
+        pid = str(raw_pid or "").strip()
+        if not pid or pid == "0" or pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        p_name, nfl_team, real_pos, health_status = _resolve_sleeper_player_fields(
+            pid, players_directory
+        )
+        rows.append(
+            {
+                "League": league_name,
+                "Fantasy_Team": team_name,
+                "Player": p_name,
+                "NFL_Team": nfl_team,
+                "Real_Pos": real_pos,
+                "Fantasy_Slot": "BN",
+                "Health_Status": health_status,
+                "Player_ID": pid,
+            }
+        )
+
+    df = normalize_roster_df(rows, league_name=league_name, fantasy_team=team_name)
+    rostered = set(df["Player"].tolist())
+    meta = {
+        league_name: {
+            "league_key": f"sleeper.l.{league_id}",
+            "league_id": league_id,
+            "settings": extract_sleeper_league_settings(league_payload),
+            "waivers": _build_waivers_from_catalog(player_catalog, rostered),
+        }
+    }
+    return df, meta
+
+
+# =====================================================================
+# BULK ROSTER PASTE & CSV IMPORT HELPERS
+# =====================================================================
+
+_BULK_SLOT_ALIASES = {
+    "FLEX": "W/R/T",
+    "W/R/T": "W/R/T",
+    "WRT": "W/R/T",
+    "SUPER_FLEX": "S-FLEX",
+    "SUPERFLEX": "S-FLEX",
+    "SFLEX": "S-FLEX",
+    "S-FLEX": "S-FLEX",
+    "SF": "S-FLEX",
+    "BENCH": "BN",
+    "BN": "BN",
+    "BE": "BN",
+    "IR": "IR",
+    "RES": "IR",
+    "RESERVE": "IR",
+    "DST": "DEF",
+    "D/ST": "DEF",
+    "DEF": "DEF",
+    "QB": "QB",
+    "RB": "RB",
+    "WR": "WR",
+    "TE": "TE",
+    "K": "K",
+}
+
+_BULK_HEALTH_ALIASES = {
+    "": "Healthy",
+    "HEALTHY": "Healthy",
+    "ACTIVE": "Healthy",
+    "H": "Healthy",
+    "Q": "Q",
+    "QUESTIONABLE": "Q",
+    "D": "D",
+    "DOUBTFUL": "D",
+    "O": "O",
+    "OUT": "O",
+    "SUS": "O",
+    "SUSPENDED": "O",
+    "IR": "IR",
+    "PUP": "IR",
+    "RESERVE": "IR",
+}
+
+_NAME_SUFFIX_RE = re.compile(r"\b(?:jr|sr|ii|iii|iv|v)\b", re.IGNORECASE)
+_DEF_TOKEN_RE = re.compile(r"\b(?:d/st|dst|def|defense)\b", re.IGNORECASE)
+
+
+def _normalize_player_match_key(name):
+    """Normalizes a player name for case-insensitive and punctuation-insensitive catalog matching."""
+    text = str(name or "").strip().lower()
+    text = _DEF_TOKEN_RE.sub(" def ", text)
+    text = re.sub(r"['\u2019`.]", "", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    text = _NAME_SUFFIX_RE.sub("", text)
+    return " ".join(text.split())
+
+
+def _normalize_bulk_slot(raw_slot):
+    cleaned = str(raw_slot or "").strip().upper()
+    mapped = _BULK_SLOT_ALIASES.get(cleaned, cleaned)
+    return mapped if mapped in VALID_SLOTS else "BN"
+
+
+def _normalize_bulk_health(raw_health):
+    cleaned = str(raw_health or "").strip().upper()
+    mapped = _BULK_HEALTH_ALIASES.get(cleaned, "Healthy")
+    return mapped if mapped in VALID_HEALTH_STATUSES else "Healthy"
+
+
+def _build_catalog_lookup_index(player_catalog):
+    """Indexes player_catalog by normalized name keys (including defense aliases)."""
+    index = {}
+    for entry in player_catalog or _FALLBACK_PLAYERS:
+        if not isinstance(entry, dict) or not entry.get("Player"):
+            continue
+        keys = {_normalize_player_match_key(entry["Player"])}
+        if str(entry.get("Real_Pos", "")).upper() == "DEF":
+            base_no_def = re.sub(r"\s+def$", "", _normalize_player_match_key(entry["Player"]))
+            team_abbr = str(entry.get("NFL_Team", "")).strip().lower()
+            if base_no_def:
+                keys.add(base_no_def)
+                parts = base_no_def.split()
+                if parts:
+                    keys.add(f"{parts[-1]} def")
+            if team_abbr:
+                keys.add(f"{team_abbr} def")
+        for key in keys:
+            if key:
+                index.setdefault(key, []).append(entry)
+    return index
+
+
+def _match_catalog_entry(raw_name, catalog_index, hint_team="", hint_pos=""):
+    key = _normalize_player_match_key(raw_name)
+    if not key:
+        return None
+    candidates = catalog_index.get(key)
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+
+    norm_team = NFL_ABBR_MAP.get(hint_team.strip().upper(), hint_team.strip().upper())
+    norm_pos = hint_pos.strip().upper()
+    for cand in candidates:
+        if norm_team and str(cand.get("NFL_Team", "")).upper() == norm_team:
+            if not norm_pos or str(cand.get("Real_Pos", "")).upper() == norm_pos:
+                return cand
+    for cand in candidates:
+        if norm_pos and str(cand.get("Real_Pos", "")).upper() == norm_pos:
+            return cand
+    return candidates[0]
+
+
+def parse_bulk_roster_input(raw_text, player_catalog=None):
+    """Parses plain-text lines or CSV roster text and matches players against player_catalog.
+
+    Plain-text format (one player per line):
+        Player Name[, Fantasy_Slot[, Health_Status]]
+    CSV format (with header row):
+        Player and optional Fantasy_Slot, Health_Status, NFL_Team, Real_Pos columns.
+
+    Returns:
+        dict with keys:
+            - "matched": list of normalized manual roster entry dicts
+            - "unmatched": list of raw player names that could not be matched
+    """
+    if not raw_text or not str(raw_text).strip():
+        return {"matched": [], "unmatched": []}
+
+    cleaned_text = str(raw_text).lstrip("\ufeff").strip()
+    non_empty_lines = [line for line in cleaned_text.splitlines() if line.strip()]
+    if not non_empty_lines:
+        return {"matched": [], "unmatched": []}
+
+    first_row = next(csv.reader([non_empty_lines[0]]), [])
+    header_tokens = {cell.strip().lower().replace(" ", "_") for cell in first_row}
+    is_csv_with_header = bool(header_tokens & {"player", "player_name", "name"})
+
+    parsed_rows = []
+    if is_csv_with_header:
+        reader = csv.DictReader(io.StringIO("\n".join(non_empty_lines)))
+        for row in reader:
+            if not isinstance(row, dict):
+                continue
+            norm_row = {
+                str(k).strip().lower().replace(" ", "_"): (v or "").strip()
+                for k, v in row.items()
+                if k is not None
+            }
+            raw_player = (
+                norm_row.get("player") or norm_row.get("player_name") or norm_row.get("name") or ""
+            )
+            if not raw_player:
+                continue
+            parsed_rows.append(
+                {
+                    "raw_player": raw_player,
+                    "slot": norm_row.get("fantasy_slot")
+                    or norm_row.get("slot")
+                    or norm_row.get("lineup_slot")
+                    or "",
+                    "health": norm_row.get("health_status")
+                    or norm_row.get("health")
+                    or norm_row.get("status")
+                    or norm_row.get("injury_status")
+                    or "",
+                    "team": norm_row.get("nfl_team") or norm_row.get("team") or "",
+                    "pos": norm_row.get("real_pos")
+                    or norm_row.get("pos")
+                    or norm_row.get("position")
+                    or "",
+                }
+            )
+    else:
+        for line in non_empty_lines:
+            cells = [cell.strip() for cell in next(csv.reader([line]), [])]
+            if not cells or not cells[0]:
+                continue
+            parsed_rows.append(
+                {
+                    "raw_player": cells[0],
+                    "slot": cells[1] if len(cells) > 1 else "",
+                    "health": cells[2] if len(cells) > 2 else "",
+                    "team": "",
+                    "pos": "",
+                }
+            )
+
+    catalog_index = _build_catalog_lookup_index(player_catalog)
+    matched = []
+    unmatched = []
+    seen_players = set()
+
+    for item in parsed_rows:
+        cand = _match_catalog_entry(
+            item["raw_player"],
+            catalog_index,
+            hint_team=item["team"],
+            hint_pos=item["pos"],
+        )
+        if cand is None:
+            unmatched.append(item["raw_player"])
+            continue
+
+        canonical_name = cand["Player"]
+        norm_key = canonical_name.lower()
+        slot = _normalize_bulk_slot(item["slot"])
+        health = _normalize_bulk_health(item["health"])
+        entry = {
+            "Player": canonical_name,
+            "NFL_Team": cand["NFL_Team"],
+            "Real_Pos": cand["Real_Pos"],
+            "Fantasy_Slot": slot,
+            "Health_Status": health,
+        }
+        if norm_key in seen_players:
+            for existing in matched:
+                if existing["Player"].lower() == norm_key:
+                    existing.update(entry)
+                    break
+        else:
+            seen_players.add(norm_key)
+            matched.append(entry)
+
+    return {"matched": matched, "unmatched": unmatched}
+
+
+def apply_bulk_roster_import(existing_entries, matched_entries, mode="replace"):
+    """Applies bulk-parsed roster entries by replacing or merging into existing manual roster entries."""
+    updated = [] if mode == "replace" else [dict(item) for item in (existing_entries or [])]
+    for entry in matched_entries or []:
+        updated = add_manual_player(
+            updated,
+            player=entry.get("Player", ""),
+            nfl_team=entry.get("NFL_Team", "UNK"),
+            real_pos=entry.get("Real_Pos", "WR"),
+            fantasy_slot=entry.get("Fantasy_Slot", "BN"),
+            health_status=entry.get("Health_Status", "Healthy"),
+        )
+    return updated
