@@ -16,15 +16,6 @@ import requests
 import streamlit as st
 from streamlit_folium import st_folium
 
-try:
-    from fantasy_pipeline import fetch_complete_fantasy_state, get_allowed_league_ids
-except ImportError:
-    fetch_complete_fantasy_state = None
-
-    def get_allowed_league_ids():
-        return []
-
-
 from a11y_helpers import (
     DEFAULT_ANALYTICS_IFRAME_TITLE,
     DEFAULT_MAP_ACCESSIBLE_TITLE,
@@ -42,11 +33,14 @@ from fantasy_roster import (
     VALID_HEALTH_STATUSES,
     VALID_SLOTS,
     add_manual_player,
+    apply_bulk_roster_import,
     build_demo_roster,
     build_manual_roster_df,
     build_player_catalog_from_weekly,
+    build_sleeper_roster_df,
     get_demo_roster_entries,
     get_fallback_player_catalog,
+    parse_bulk_roster_input,
     remove_manual_player,
 )
 from nfl_utils import NFL_ABBR_MAP, clean_abbr, to_espn_abbr
@@ -57,6 +51,30 @@ from slate_board import (
     compute_slate_summary,
     filter_weekly_slate,
 )
+
+try:
+    from fantasy_pipeline import (
+        SleeperAPIError,
+        fetch_complete_fantasy_state,
+        fetch_sleeper_league_rosters,
+        fetch_sleeper_league_users,
+        fetch_sleeper_leagues,
+        fetch_sleeper_players_directory,
+        fetch_sleeper_user,
+        get_allowed_league_ids,
+    )
+except ImportError:
+    SleeperAPIError = Exception
+    fetch_complete_fantasy_state = None
+    fetch_sleeper_user = None
+    fetch_sleeper_leagues = None
+    fetch_sleeper_league_rosters = None
+    fetch_sleeper_league_users = None
+    fetch_sleeper_players_directory = None
+
+    def get_allowed_league_ids():
+        return []
+
 
 HTTP_TIMEOUT_SECONDS = 8
 HTTP_FALLBACK_TIMEOUT_SECONDS = 5
@@ -1336,8 +1354,138 @@ def load_live_rosters_and_meta():
     try:
         allowlist = get_allowed_league_ids()
         return fetch_complete_fantasy_state(credentials, allowed_league_ids=allowlist or None)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, LookupError):
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        RuntimeError,
+        LookupError,
+        requests.RequestException,
+    ):
         return pd.DataFrame(), {}
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_sleeper_players_directory():
+    """Caches Sleeper's public NFL players directory for 24 hours."""
+    if fetch_sleeper_players_directory is None:
+        return {
+            "status": "error",
+            "data": {},
+            "error_code": "unavailable",
+            "error": "Sleeper client unavailable.",
+        }
+    try:
+        return {
+            "status": "ok",
+            "data": fetch_sleeper_players_directory(),
+            "error_code": None,
+            "error": None,
+        }
+    except SleeperAPIError as exc:
+        return {"status": "error", "data": {}, "error_code": exc.code, "error": exc.message}
+    except (
+        requests.RequestException,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+    ) as exc:
+        return {
+            "status": "error",
+            "data": {},
+            "error_code": "unexpected",
+            "error": f"Sleeper players error: {exc}",
+        }
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_sleeper_user_leagues(normalized_username, season):
+    """Caches a Sleeper user profile and NFL leagues for 10 minutes, keyed by normalized username and season."""
+    if fetch_sleeper_user is None or fetch_sleeper_leagues is None:
+        return {
+            "status": "error",
+            "user": None,
+            "leagues": [],
+            "error_code": "unavailable",
+            "error": "Sleeper client unavailable.",
+        }
+    try:
+        user = fetch_sleeper_user(normalized_username)
+        leagues = fetch_sleeper_leagues(user["user_id"], season)
+        return {"status": "ok", "user": user, "leagues": leagues, "error_code": None, "error": None}
+    except SleeperAPIError as exc:
+        return {
+            "status": "error",
+            "user": None,
+            "leagues": [],
+            "error_code": exc.code,
+            "error": exc.message,
+        }
+    except (
+        requests.RequestException,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+    ) as exc:
+        return {
+            "status": "error",
+            "user": None,
+            "leagues": [],
+            "error_code": "unexpected",
+            "error": f"Unable to sync Sleeper leagues: {exc}",
+        }
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_sleeper_league_data(league_id):
+    """Caches rosters and manager profiles for a Sleeper league for 10 minutes."""
+    if fetch_sleeper_league_rosters is None or fetch_sleeper_league_users is None:
+        return {
+            "status": "error",
+            "rosters": [],
+            "users": [],
+            "error_code": "unavailable",
+            "error": "Sleeper client unavailable.",
+        }
+    try:
+        rosters = fetch_sleeper_league_rosters(league_id)
+        users = fetch_sleeper_league_users(league_id)
+        return {
+            "status": "ok",
+            "rosters": rosters,
+            "users": users,
+            "error_code": None,
+            "error": None,
+        }
+    except SleeperAPIError as exc:
+        return {
+            "status": "error",
+            "rosters": [],
+            "users": [],
+            "error_code": exc.code,
+            "error": exc.message,
+        }
+    except (
+        requests.RequestException,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+    ) as exc:
+        return {
+            "status": "error",
+            "rosters": [],
+            "users": [],
+            "error_code": "unexpected",
+            "error": f"Unable to load Sleeper league rosters: {exc}",
+        }
 
 
 def clean_player_name(name):
@@ -2606,9 +2754,7 @@ if not m_df.empty and "date" in m_df.columns and len(m_df) > 1:
 # =====================================================================
 # TOP-LEVEL TABBED NAVIGATION
 # =====================================================================
-tab_labels = ["Matchup Map", "Model Performance"]
-if HAS_YAHOO_OAUTH:
-    tab_labels.append("Fantasy Manager")
+tab_labels = ["Matchup Map", "Model Performance", "Fantasy Manager"]
 st.markdown("---")
 map_hdr_col, map_legend_col = st.columns([2, 3])
 with map_hdr_col:
@@ -2682,7 +2828,7 @@ def resolve_map_tiles(tile_proxy_url=None):
 top_tabs = st.tabs(tab_labels)
 tab_map = top_tabs[0]
 tab_perf = top_tabs[1]
-tab_fantasy = top_tabs[2] if HAS_YAHOO_OAUTH else None
+tab_fantasy = top_tabs[2]
 
 
 def build_nfl_map(
@@ -3541,7 +3687,7 @@ def try_acquire_sync_cooldown(cooldown_seconds=MANUAL_SYNC_COOLDOWN_SECONDS):
         return True, 0
 
 
-if HAS_YAHOO_OAUTH and tab_fantasy is not None:
+if tab_fantasy is not None:
     with tab_fantasy:
         sync_cooldown_remaining = None
         col_head, col_sync = st.columns([3.5, 1])
@@ -3554,6 +3700,8 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                 if allowed:
                     with st.spinner("Refreshing live fantasy and scoreboard caches..."):
                         load_live_rosters_and_meta.clear()
+                        load_sleeper_user_leagues.clear()
+                        load_sleeper_league_data.clear()
                         fetch_espn_scoreboard.clear()
                     st.session_state["last_realtime_sync"] = datetime.datetime.now().strftime(
                         "%H:%M:%S"
@@ -3606,16 +3754,19 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                 return "Demo Roster"
             if mode_key == "manual":
                 return "Manual Roster Builder"
+            if mode_key == "sleeper":
+                return "Sleeper Sync"
             if not fantasy_authorized:
                 return "Live Yahoo Sync · Locked"
             return "Live Yahoo Sync" if not live_roster_df.empty else "Live Yahoo Sync · Setup"
 
+        roster_mode_options = ["demo", "manual", "sleeper", "yahoo"]
         if hasattr(st, "segmented_control"):
             if "fantasy_mode_switcher" not in st.session_state:
                 st.session_state.fantasy_mode_switcher = st.session_state.fantasy_roster_mode
             picked_mode = st.segmented_control(
                 "Roster Source Mode",
-                options=["demo", "manual", "yahoo"],
+                options=roster_mode_options,
                 format_func=_format_mode_label,
                 label_visibility="collapsed",
                 key="fantasy_mode_switcher",
@@ -3625,8 +3776,8 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
         else:
             st.session_state.fantasy_roster_mode = st.radio(
                 "Roster Source Mode",
-                options=["demo", "manual", "yahoo"],
-                index=["demo", "manual", "yahoo"].index(st.session_state.fantasy_roster_mode),
+                options=roster_mode_options,
+                index=roster_mode_options.index(st.session_state.fantasy_roster_mode),
                 format_func=_format_mode_label,
                 horizontal=True,
                 label_visibility="collapsed",
@@ -3741,11 +3892,230 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                             st.session_state.manual_roster_entries = []
                             st.rerun()
 
+            with st.expander("📋 Bulk Import Roster (Paste Text or Upload CSV)", expanded=False):
+                st.caption(
+                    "Paste one player per line (optionally `Player, Slot, Health` such as "
+                    "`Ja'Marr Chase, WR, Healthy` or `Breece Hall, RB, Q`), or upload a CSV with a "
+                    "`Player` column and optional `Fantasy_Slot`, `Health_Status`, `NFL_Team`, and `Real_Pos` columns."
+                )
+                bulk_pasted_text = st.text_area(
+                    "Paste player list or CSV",
+                    height=140,
+                    placeholder=(
+                        "Joe Burrow, QB, Healthy\n"
+                        "Christian McCaffrey, RB, Healthy\n"
+                        "Ja'Marr Chase, WR, Healthy\n"
+                        "Breece Hall, RB, Q"
+                    ),
+                    key="manual_bulk_paste_text",
+                )
+                bulk_uploaded_file = st.file_uploader(
+                    "Or upload a CSV / TXT file",
+                    type=["csv", "txt"],
+                    key="manual_bulk_file_upload",
+                )
+                bulk_import_mode = st.radio(
+                    "Import Mode",
+                    options=["replace", "merge"],
+                    format_func=lambda m: (
+                        "Replace current roster" if m == "replace" else "Merge into current roster"
+                    ),
+                    horizontal=True,
+                    key="manual_bulk_import_mode",
+                )
+                if st.button("Import Roster", type="primary", key="manual_bulk_import_btn"):
+                    raw_bulk_text = ""
+                    if bulk_uploaded_file is not None:
+                        raw_bulk_text = bulk_uploaded_file.getvalue().decode(
+                            "utf-8", errors="replace"
+                        )
+                    elif bulk_pasted_text and bulk_pasted_text.strip():
+                        raw_bulk_text = bulk_pasted_text
+
+                    if not raw_bulk_text.strip():
+                        st.session_state["bulk_import_feedback"] = {
+                            "status": "empty",
+                            "matched_count": 0,
+                            "unmatched": [],
+                            "mode": bulk_import_mode,
+                        }
+                    else:
+                        parsed_bulk = parse_bulk_roster_input(
+                            raw_bulk_text, player_catalog=player_catalog
+                        )
+                        matched_entries = parsed_bulk["matched"]
+                        unmatched_names = parsed_bulk["unmatched"]
+                        if matched_entries:
+                            st.session_state.manual_roster_entries = apply_bulk_roster_import(
+                                st.session_state.manual_roster_entries,
+                                matched_entries,
+                                mode=bulk_import_mode,
+                            )
+                        st.session_state["bulk_import_feedback"] = {
+                            "status": "ok" if matched_entries else "no_matches",
+                            "matched_count": len(matched_entries),
+                            "unmatched": unmatched_names,
+                            "mode": bulk_import_mode,
+                        }
+                        if matched_entries:
+                            st.rerun()
+
+                bulk_fb = st.session_state.get("bulk_import_feedback")
+                if bulk_fb:
+                    if bulk_fb["status"] == "empty":
+                        st.warning(
+                            "Paste player names or upload a CSV file before clicking Import Roster."
+                        )
+                    elif bulk_fb["status"] == "no_matches":
+                        st.warning(
+                            "No players could be matched against the NFL player catalog. "
+                            "Check spelling and try again."
+                        )
+                    elif bulk_fb["status"] == "ok":
+                        action_word = (
+                            "Replaced roster with" if bulk_fb["mode"] == "replace" else "Merged"
+                        )
+                        st.success(f"{action_word} {bulk_fb['matched_count']} matched player(s).")
+                    if bulk_fb.get("unmatched"):
+                        st.warning(
+                            "Unmatched entries (not imported): "
+                            + ", ".join(f"`{name}`" for name in bulk_fb["unmatched"])
+                        )
+
             active_roster_df, active_league_metadata = build_manual_roster_df(
                 st.session_state.manual_roster_entries,
                 player_catalog=player_catalog,
             )
             selected_league = MANUAL_LEAGUE_NAME
+
+        elif active_mode == "sleeper":
+            st.caption(
+                "Zero-auth live sync via Sleeper's public read-only API. Enter your Sleeper username to import your NFL leagues."
+            )
+            with st.container(border=True):
+                c_s_user, c_s_btn = st.columns([3.2, 1.2], vertical_alignment="bottom")
+                with c_s_user:
+                    sleeper_input = st.text_input(
+                        "Sleeper Username",
+                        value=st.session_state.get("sleeper_active_username", ""),
+                        placeholder="Enter your Sleeper username",
+                        key="sleeper_username_input",
+                    )
+                with c_s_btn:
+                    sync_sleeper_clicked = st.button(
+                        "Sync Sleeper Leagues",
+                        type="primary",
+                        width="stretch",
+                        key="sleeper_sync_btn",
+                    )
+
+            if sync_sleeper_clicked:
+                st.session_state["sleeper_active_username"] = sleeper_input.strip()
+
+            active_sleeper_username = st.session_state.get("sleeper_active_username", "").strip()
+            sleeper_error_msg = None
+
+            if not active_sleeper_username:
+                st.info(
+                    "Enter a public Sleeper username above and click **Sync Sleeper Leagues** to load your live starters, bench, and IR alerts."
+                )
+            else:
+                norm_sleeper_user = active_sleeper_username.lower()
+                with st.spinner(
+                    f"Fetching {CURRENT_YEAR} NFL leagues for Sleeper user '{active_sleeper_username}'..."
+                ):
+                    sleeper_leagues_res = load_sleeper_user_leagues(norm_sleeper_user, CURRENT_YEAR)
+
+                if sleeper_leagues_res["status"] != "ok":
+                    sleeper_error_msg = (
+                        sleeper_leagues_res["error"] or "Unable to reach Sleeper API."
+                    )
+                elif not sleeper_leagues_res["leagues"]:
+                    display_handle = (
+                        sleeper_leagues_res["user"].get("display_name") or active_sleeper_username
+                    )
+                    sleeper_error_msg = f"No active {CURRENT_YEAR} NFL fantasy leagues were found for Sleeper user **{display_handle}**."
+                else:
+                    sleeper_user = sleeper_leagues_res["user"]
+                    sleeper_leagues = sleeper_leagues_res["leagues"]
+                    name_counts = {}
+                    for lg in sleeper_leagues:
+                        raw_lg_name = str(
+                            lg.get("name") or f"Sleeper League {lg.get('league_id', '')}"
+                        ).strip()
+                        name_counts[raw_lg_name] = name_counts.get(raw_lg_name, 0) + 1
+
+                    league_label_to_obj = {}
+                    league_labels = []
+                    for lg in sleeper_leagues:
+                        lg_id = str(lg.get("league_id") or "")
+                        raw_lg_name = str(lg.get("name") or f"Sleeper League {lg_id}").strip()
+                        label = (
+                            f"{raw_lg_name} ({lg_id})"
+                            if name_counts[raw_lg_name] > 1
+                            else raw_lg_name
+                        )
+                        league_labels.append(label)
+                        league_label_to_obj[label] = lg
+
+                    picked_sleeper_label = st.selectbox(
+                        "Select Active Sleeper League:",
+                        options=league_labels,
+                        key="sleeper_league_select",
+                    )
+                    picked_league_obj = league_label_to_obj[picked_sleeper_label]
+                    picked_league_id = str(picked_league_obj.get("league_id") or "")
+
+                    with st.spinner("Loading Sleeper league roster and player directory..."):
+                        league_data_res = load_sleeper_league_data(picked_league_id)
+                        players_dir_res = load_sleeper_players_directory()
+
+                    if league_data_res["status"] != "ok":
+                        sleeper_error_msg = (
+                            league_data_res["error"] or "Failed to load Sleeper league rosters."
+                        )
+                    elif players_dir_res["status"] != "ok":
+                        sleeper_error_msg = (
+                            players_dir_res["error"]
+                            or "Failed to load Sleeper NFL players directory."
+                        )
+                    else:
+                        sleeper_df, sleeper_meta = build_sleeper_roster_df(
+                            picked_league_obj,
+                            league_data_res["rosters"],
+                            league_data_res["users"],
+                            players_dir_res["data"],
+                            user_id=sleeper_user["user_id"],
+                            player_catalog=player_catalog,
+                            league_name_override=picked_sleeper_label,
+                        )
+                        if sleeper_df.empty:
+                            sleeper_error_msg = f"No roster was found for **{active_sleeper_username}** in **{picked_sleeper_label}**."
+                        else:
+                            active_roster_df = sleeper_df
+                            active_league_metadata = sleeper_meta
+                            selected_league = picked_sleeper_label
+
+            if sleeper_error_msg:
+                st.warning(sleeper_error_msg)
+                c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
+                with c_sw_demo:
+                    st.button(
+                        "Switch to Demo Roster",
+                        type="primary",
+                        width="stretch",
+                        on_click=_set_fantasy_mode,
+                        args=("demo",),
+                        key="sleeper_fallback_demo_btn",
+                    )
+                with c_sw_manual:
+                    st.button(
+                        "Open Manual Roster Builder",
+                        width="stretch",
+                        on_click=_set_fantasy_mode,
+                        args=("manual",),
+                        key="sleeper_fallback_manual_btn",
+                    )
 
         elif active_mode == "yahoo":
             if render_fantasy_auth_gate():
@@ -3844,7 +4214,9 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
         if not active_roster_df.empty and selected_league:
             league_roster = active_roster_df[active_roster_df["League"] == selected_league].copy()
             locked_nfl_teams = get_locked_nfl_teams(CURRENT_YEAR, selected_week)
-            effective_locked_teams = locked_nfl_teams if active_mode == "yahoo" else set()
+            effective_locked_teams = (
+                locked_nfl_teams if active_mode in ("yahoo", "sleeper") else set()
+            )
 
             league_roster["Matchup_Proj"] = league_roster.apply(
                 lambda r: get_algorithmic_projection(
@@ -4073,6 +4445,11 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             if active_mode == "yahoo":
                 st.markdown(
                     "<br><small>[Fantasy data provided by Yahoo Fantasy](https://football.fantasysports.yahoo.com/)</small>",
+                    unsafe_allow_html=True,
+                )
+            elif active_mode == "sleeper":
+                st.markdown(
+                    "<br><small>Roster synced via [Sleeper](https://sleeper.com/) public read-only API; player baselines provided by [nflverse](https://github.com/nflverse/nflverse-data).</small>",
                     unsafe_allow_html=True,
                 )
             else:
