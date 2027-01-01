@@ -88,6 +88,7 @@ try:
     from fantasy_pipeline import (
         SleeperAPIError,
         fetch_complete_fantasy_state,
+        fetch_league_waivers,
         fetch_sleeper_league_rosters,
         fetch_sleeper_league_users,
         fetch_sleeper_leagues,
@@ -98,6 +99,7 @@ try:
 except ImportError:
     SleeperAPIError = Exception
     fetch_complete_fantasy_state = None
+    fetch_league_waivers = None
     fetch_sleeper_user = None
     fetch_sleeper_leagues = None
     fetch_sleeper_league_rosters = None
@@ -1463,7 +1465,9 @@ def load_live_rosters_and_meta():
         return pd.DataFrame(), {}
     try:
         allowlist = get_allowed_league_ids()
-        return fetch_complete_fantasy_state(credentials, allowed_league_ids=allowlist or None)
+        return fetch_complete_fantasy_state(
+            credentials, allowed_league_ids=allowlist or None, include_waivers=False
+        )
     except (
         OSError,
         ValueError,
@@ -1475,6 +1479,28 @@ def load_live_rosters_and_meta():
         requests.RequestException,
     ):
         return pd.DataFrame(), {}
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_league_waivers(league_key, positions):
+    if fetch_league_waivers is None or not league_key or not positions:
+        return {}
+    credentials = get_yahoo_oauth_credentials()
+    if not credentials:
+        return {}
+    try:
+        return fetch_league_waivers(credentials, league_key, list(positions), count=3)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        RuntimeError,
+        LookupError,
+        requests.RequestException,
+    ):
+        return {}
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -3808,6 +3834,7 @@ if tab_fantasy is not None:
                 if allowed:
                     with st.spinner("Refreshing live fantasy and scoreboard caches..."):
                         load_live_rosters_and_meta.clear()
+                        load_league_waivers.clear()
                         load_sleeper_user_leagues.clear()
                         load_sleeper_league_data.clear()
                         fetch_espn_scoreboard.clear()
@@ -3832,15 +3859,8 @@ if tab_fantasy is not None:
         yahoo_auth_configured = bool(auth_config["passcode"] or auth_config["allowed_emails"])
         fantasy_authorized = is_fantasy_authorized()
 
-        if fantasy_authorized:
-            live_roster_df, live_league_metadata = load_live_rosters_and_meta()
-        else:
-            live_roster_df, live_league_metadata = pd.DataFrame(), {}
-
         # Initialize fantasy mode & manual roster in session_state
-        if fantasy_authorized and not live_roster_df.empty:
-            default_fantasy_mode = "yahoo"
-        elif yahoo_creds_present or yahoo_auth_configured:
+        if yahoo_creds_present or yahoo_auth_configured:
             default_fantasy_mode = "yahoo"
         else:
             default_fantasy_mode = "demo"
@@ -3866,7 +3886,7 @@ if tab_fantasy is not None:
                 return "Sleeper Sync"
             if not fantasy_authorized:
                 return "Live Yahoo Sync · Locked"
-            return "Live Yahoo Sync" if not live_roster_df.empty else "Live Yahoo Sync · Setup"
+            return "Live Yahoo Sync" if yahoo_creds_present else "Live Yahoo Sync · Setup"
 
         roster_mode_options = ["demo", "manual", "sleeper", "yahoo"]
         if hasattr(st, "segmented_control"):
@@ -4227,9 +4247,8 @@ if tab_fantasy is not None:
 
         elif active_mode == "yahoo":
             if render_fantasy_auth_gate():
-                if not fantasy_authorized:
-                    fantasy_authorized = True
-                    live_roster_df, live_league_metadata = load_live_rosters_and_meta()
+                fantasy_authorized = True
+                live_roster_df, live_league_metadata = load_live_rosters_and_meta()
 
                 if not live_roster_df.empty:
                     active_roster_df = live_roster_df
@@ -4510,6 +4529,22 @@ if tab_fantasy is not None:
                     injured_starters = starters[starters["Health_Status"].isin(["Q", "D", "O"])]
                     if not injured_starters.empty:
                         directives_issued = True
+                        unhedged_missing_positions = []
+                        for _, s in injured_starters.iterrows():
+                            if s["NFL_Team"] in effective_locked_teams:
+                                continue
+                            pos = s["Real_Pos"]
+                            if bench[bench["Real_Pos"] == pos].empty and pos not in waiver_pool:
+                                unhedged_missing_positions.append(pos)
+
+                        league_key = current_meta.get("league_key")
+                        if active_mode == "yahoo" and league_key and unhedged_missing_positions:
+                            fetched_waivers = load_league_waivers(
+                                league_key, tuple(sorted(set(unhedged_missing_positions)))
+                            )
+                            if fetched_waivers:
+                                waiver_pool = {**waiver_pool, **fetched_waivers}
+
                         for _, s in injured_starters.iterrows():
                             if s["NFL_Team"] in effective_locked_teams:
                                 continue
