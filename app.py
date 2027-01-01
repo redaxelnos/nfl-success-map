@@ -16,15 +16,6 @@ import requests
 import streamlit as st
 from streamlit_folium import st_folium
 
-try:
-    from fantasy_pipeline import fetch_complete_fantasy_state, get_allowed_league_ids
-except ImportError:
-    fetch_complete_fantasy_state = None
-
-    def get_allowed_league_ids():
-        return []
-
-
 from a11y_helpers import (
     DEFAULT_ANALYTICS_IFRAME_TITLE,
     DEFAULT_MAP_ACCESSIBLE_TITLE,
@@ -39,17 +30,29 @@ from a11y_helpers import (
     render_labeled_progress,
     render_section_heading,
 )
+from ats_audit import (
+    build_edge_tier_table,
+    build_weekly_ats_trend,
+    deduplicate_predictions,
+    format_slate_ats_badge,
+    grade_predictions_ats,
+    summarize_ats_performance,
+    summarize_team_ats,
+)
 from fantasy_roster import (
     DEMO_LEAGUE_NAME,
     MANUAL_LEAGUE_NAME,
     VALID_HEALTH_STATUSES,
     VALID_SLOTS,
     add_manual_player,
+    apply_bulk_roster_import,
     build_demo_roster,
     build_manual_roster_df,
     build_player_catalog_from_weekly,
+    build_sleeper_roster_df,
     get_demo_roster_entries,
     get_fallback_player_catalog,
+    parse_bulk_roster_input,
     remove_manual_player,
 )
 from nfl_utils import (
@@ -64,6 +67,30 @@ from slate_board import (
     compute_slate_summary,
     filter_weekly_slate,
 )
+
+try:
+    from fantasy_pipeline import (
+        SleeperAPIError,
+        fetch_complete_fantasy_state,
+        fetch_sleeper_league_rosters,
+        fetch_sleeper_league_users,
+        fetch_sleeper_leagues,
+        fetch_sleeper_players_directory,
+        fetch_sleeper_user,
+        get_allowed_league_ids,
+    )
+except ImportError:
+    SleeperAPIError = Exception
+    fetch_complete_fantasy_state = None
+    fetch_sleeper_user = None
+    fetch_sleeper_leagues = None
+    fetch_sleeper_league_rosters = None
+    fetch_sleeper_league_users = None
+    fetch_sleeper_players_directory = None
+
+    def get_allowed_league_ids():
+        return []
+
 
 HTTP_TIMEOUT_SECONDS = 8
 HTTP_FALLBACK_TIMEOUT_SECONDS = 5
@@ -962,6 +989,13 @@ def load_cached_weekly_slate(csv_path, file_mtime, sched_df, season):
 
 
 @st.cache_data(ttl=3600)
+def load_cached_ats_audit(csv_path, file_mtime, sched_df, season):
+    """Build and cache the normalized, ATS-graded prediction DataFrame."""
+    preds_df = load_weekly_predictions_csv(csv_path, file_mtime)
+    return grade_predictions_ats(preds_df, sched_df, season=season)
+
+
+@st.cache_data(ttl=3600)
 def load_league_injuries(year):
     try:
         inj_url = f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{year}.csv"
@@ -1343,8 +1377,138 @@ def load_live_rosters_and_meta():
     try:
         allowlist = get_allowed_league_ids()
         return fetch_complete_fantasy_state(credentials, allowed_league_ids=allowlist or None)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, LookupError):
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        RuntimeError,
+        LookupError,
+        requests.RequestException,
+    ):
         return pd.DataFrame(), {}
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_sleeper_players_directory():
+    """Caches Sleeper's public NFL players directory for 24 hours."""
+    if fetch_sleeper_players_directory is None:
+        return {
+            "status": "error",
+            "data": {},
+            "error_code": "unavailable",
+            "error": "Sleeper client unavailable.",
+        }
+    try:
+        return {
+            "status": "ok",
+            "data": fetch_sleeper_players_directory(),
+            "error_code": None,
+            "error": None,
+        }
+    except SleeperAPIError as exc:
+        return {"status": "error", "data": {}, "error_code": exc.code, "error": exc.message}
+    except (
+        requests.RequestException,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+    ) as exc:
+        return {
+            "status": "error",
+            "data": {},
+            "error_code": "unexpected",
+            "error": f"Sleeper players error: {exc}",
+        }
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_sleeper_user_leagues(normalized_username, season):
+    """Caches a Sleeper user profile and NFL leagues for 10 minutes, keyed by normalized username and season."""
+    if fetch_sleeper_user is None or fetch_sleeper_leagues is None:
+        return {
+            "status": "error",
+            "user": None,
+            "leagues": [],
+            "error_code": "unavailable",
+            "error": "Sleeper client unavailable.",
+        }
+    try:
+        user = fetch_sleeper_user(normalized_username)
+        leagues = fetch_sleeper_leagues(user["user_id"], season)
+        return {"status": "ok", "user": user, "leagues": leagues, "error_code": None, "error": None}
+    except SleeperAPIError as exc:
+        return {
+            "status": "error",
+            "user": None,
+            "leagues": [],
+            "error_code": exc.code,
+            "error": exc.message,
+        }
+    except (
+        requests.RequestException,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+    ) as exc:
+        return {
+            "status": "error",
+            "user": None,
+            "leagues": [],
+            "error_code": "unexpected",
+            "error": f"Unable to sync Sleeper leagues: {exc}",
+        }
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_sleeper_league_data(league_id):
+    """Caches rosters and manager profiles for a Sleeper league for 10 minutes."""
+    if fetch_sleeper_league_rosters is None or fetch_sleeper_league_users is None:
+        return {
+            "status": "error",
+            "rosters": [],
+            "users": [],
+            "error_code": "unavailable",
+            "error": "Sleeper client unavailable.",
+        }
+    try:
+        rosters = fetch_sleeper_league_rosters(league_id)
+        users = fetch_sleeper_league_users(league_id)
+        return {
+            "status": "ok",
+            "rosters": rosters,
+            "users": users,
+            "error_code": None,
+            "error": None,
+        }
+    except SleeperAPIError as exc:
+        return {
+            "status": "error",
+            "rosters": [],
+            "users": [],
+            "error_code": exc.code,
+            "error": exc.message,
+        }
+    except (
+        requests.RequestException,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+    ) as exc:
+        return {
+            "status": "error",
+            "rosters": [],
+            "users": [],
+            "error_code": "unexpected",
+            "error": f"Unable to load Sleeper league rosters: {exc}",
+        }
 
 
 def clean_player_name(name):
@@ -1945,7 +2109,7 @@ render_section_heading("Weekly Slate & Spread Edge Board", level=2)
 
 _predictions_path = "weekly_predictions.csv"
 _predictions_mtime = (
-    os.stat(_predictions_path).st_mtime if os.path.exists(_predictions_path) else 0.0
+    os.stat(_predictions_path).st_mtime_ns if os.path.exists(_predictions_path) else 0
 )
 full_slate_df = load_cached_weekly_slate(
     _predictions_path,
@@ -1953,6 +2117,14 @@ full_slate_df = load_cached_weekly_slate(
     official_schedule,
     CURRENT_YEAR,
 )
+season_ats_graded_df = load_cached_ats_audit(
+    _predictions_path,
+    _predictions_mtime,
+    official_schedule,
+    CURRENT_YEAR,
+)
+season_actionable_ats = summarize_ats_performance(season_ats_graded_df, min_edge=2.0)
+season_ats_badge = format_slate_ats_badge(season_actionable_ats)
 
 if not full_slate_df.empty:
     available_slate_weeks = list(range(1, 19))
@@ -2007,6 +2179,9 @@ if not full_slate_df.empty:
         f"<strong style='color: #31333F;'>{summary['published_lines']}</strong> Published Lines"
         f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
         f"<strong style='color: #31333F;'>{summary['actionable_edges']}</strong> Actionable Edges (&gt;= 2.0 pts)"
+        f"&nbsp;&nbsp;<span style='color: #D5D8E0;'>|</span>&nbsp;&nbsp;"
+        f"<span style='background-color: #E6F4EA; color: #137333; padding: 0.1rem 0.45rem; border-radius: 0.25rem; font-weight: 600;'>"
+        f"{html_escape(season_ats_badge)}</span>"
         f"</div>",
         unsafe_allow_html=True,
     )
@@ -2224,9 +2399,7 @@ if has_matchup:
 # =====================================================================
 # TOP-LEVEL TABBED NAVIGATION
 # =====================================================================
-tab_labels = ["Matchup Map", "Model Performance"]
-if HAS_YAHOO_OAUTH:
-    tab_labels.append("Fantasy Manager")
+tab_labels = ["Matchup Map", "Model Performance", "Fantasy Manager"]
 
 _CREDENTIAL_QUERY_PARAMS = frozenset({"key", "api_key", "apikey", "access_token", "token"})
 
@@ -2275,7 +2448,7 @@ def resolve_map_tiles(tile_proxy_url=None):
 top_tabs = st.tabs(tab_labels)
 tab_map = top_tabs[0]
 tab_perf = top_tabs[1]
-tab_fantasy = top_tabs[2] if HAS_YAHOO_OAUTH else None
+tab_fantasy = top_tabs[2]
 
 
 def build_nfl_map(
@@ -2884,9 +3057,8 @@ with tab_perf:
 
     if os.path.exists(ml_file):
         try:
-            audit_raw = pd.read_csv(ml_file)
-            audit_raw["home_team"] = audit_raw["home_team"].replace(NFL_ABBR_MAP)
-            audit_raw["away_team"] = audit_raw["away_team"].replace(NFL_ABBR_MAP)
+            _audit_mtime = os.stat(ml_file).st_mtime_ns
+            audit_raw = deduplicate_predictions(load_weekly_predictions_csv(ml_file, _audit_mtime))
             audit_raw["week"] = pd.to_numeric(audit_raw["week"], errors="coerce")
 
             # Compute staleness from weekly_predictions.csv BEFORE live schedule backfill
@@ -2895,6 +3067,11 @@ with tab_perf:
                 (audit_raw["season"] == CURRENT_YEAR) & (audit_raw["week"].notna())
             ]
             max_pred_week = int(curr_yr_preds["week"].max()) if not curr_yr_preds.empty else 0
+
+            # Cached ATS-graded predictions (includes live schedule result & line backfill)
+            ats_graded_df = load_cached_ats_audit(
+                ml_file, _audit_mtime, official_schedule, CURRENT_YEAR
+            )
 
             # Backfill live completed results from nflverse schedule up through current week
             if (
@@ -2945,14 +3122,13 @@ with tab_perf:
 
             # --- TAB 1: TEAM SPECIFIC AUDIT ---
             with tab_team:
-                t_games = audit_raw[
+                t_games = ats_graded_df[
                     (
-                        (audit_raw["home_team"] == selected_abbr)
-                        | (audit_raw["away_team"] == selected_abbr)
+                        (ats_graded_df["home_team"] == selected_abbr)
+                        | (ats_graded_df["away_team"] == selected_abbr)
                     )
-                    & (audit_raw["result"].notna())
-                    & (audit_raw["week"].notna())
-                    & (audit_raw["season"] == CURRENT_YEAR)
+                    & (ats_graded_df["result"].notna())
+                    & (ats_graded_df["week"].notna())
                 ].sort_values("week")
 
                 if not t_games.empty:
@@ -2978,18 +3154,17 @@ with tab_perf:
                             directional_wins.append(0)
 
                         vegas_proj = None
-                        if (
-                            not official_schedule.empty
-                            and "game_id" in official_schedule.columns
-                            and "game_id" in r
-                        ):
-                            match_sched = official_schedule[
-                                official_schedule["game_id"] == r["game_id"]
-                            ]
-                            if not match_sched.empty and "spread_line" in match_sched.columns:
-                                raw_spread = match_sched.iloc[0]["spread_line"]
-                                if pd.notna(raw_spread):
-                                    vegas_proj = float(raw_spread if is_h else -raw_spread)
+                        if pd.notna(r.get("home_market_margin")):
+                            vegas_proj = float(
+                                r["home_market_margin"] if is_h else -r["home_market_margin"]
+                            )
+
+                        abs_edge_val = r.get("abs_edge")
+                        spread_edge_str = (
+                            f"{float(abs_edge_val):.1f} pts" if pd.notna(abs_edge_val) else "N/A"
+                        )
+                        ats_pick_str = str(r.get("ats_pick_team", "N/A"))
+                        ats_res_str = str(r.get("ats_result", "N/A"))
 
                         audit_records.append(
                             {
@@ -2999,6 +3174,9 @@ with tab_perf:
                                 "Vegas Line (Reference)": round(vegas_proj, 1)
                                 if vegas_proj is not None
                                 else "N/A",
+                                "Spread Edge": spread_edge_str,
+                                "ATS Pick": ats_pick_str,
+                                "ATS Result": ats_res_str,
                             }
                         )
 
@@ -3009,8 +3187,9 @@ with tab_perf:
                         if directional_wins
                         else 0
                     )
+                    team_ats = summarize_team_ats(ats_graded_df, selected_abbr)
 
-                    c1, c2, c3 = st.columns(3)
+                    c1, c2, c3, c4, c5 = st.columns(5)
                     c1.metric("Games Audited", f"{len(model_errors)} Game(s)")
                     c2.metric(
                         "Mean Point Error",
@@ -3022,6 +3201,21 @@ with tab_perf:
                         f"{win_rate:.0f}%",
                         help="Percentage of games where the model picked the correct outright winner.",
                     )
+                    c4.metric(
+                        "ATS Record (W-L-P)",
+                        str(team_ats["record"]) if int(team_ats["graded_games"]) > 0 else "N/A",
+                        help="Against-the-spread record on completed games with published market lines (pushes and zero-edge games excluded from win %).",
+                    )
+                    team_ats_pct = team_ats["ats_win_pct"]
+                    c5.metric(
+                        "ATS Win Rate",
+                        f"{float(team_ats_pct):.1f}%" if team_ats_pct is not None else "N/A",
+                        delta=str(team_ats["sample_note"])
+                        if int(team_ats["decided_games"]) > 0
+                        else None,
+                        delta_color="off",
+                        help="Percentage of decided spread picks that covered (excludes pushes and zero-edge games).",
+                    )
 
                     st.markdown("**Model Expectation vs. Actual Reality**")
                     render_accessible_chart(
@@ -3030,7 +3224,8 @@ with tab_perf:
                         title=f"{st.session_state.selected_team}: Model Expectation vs. Actual Outcome",
                         summary=(
                             f"{st.session_state.selected_team} across {len(model_errors)} completed game(s): "
-                            f"mean point error ±{mean_model_err:.1f} pts, straight-up win/loss accuracy {win_rate:.0f}%."
+                            f"mean point error ±{mean_model_err:.1f} pts, straight-up win/loss accuracy {win_rate:.0f}%, "
+                            f"ATS record {team_ats['record']}."
                         ),
                         index_label="Week",
                         caption=build_audit_chart_caption(),
@@ -3070,11 +3265,106 @@ with tab_perf:
 
                     overall_mae = macro_games["abs_err"].mean()
                     overall_win = macro_games["correct"].mean() * 100.0
+                    league_ats = summarize_ats_performance(ats_graded_df, min_edge=0.0)
 
                     c1, c2, c3 = st.columns(3)
                     c1.metric("League Games Audited", f"{len(macro_games)} Game(s)")
                     c2.metric("League-Wide Mean Error", f"±{overall_mae:.1f} pts")
                     c3.metric("League-Wide Win/Loss Accuracy", f"{overall_win:.1f}%")
+
+                    st.markdown("---")
+                    st.markdown("**Against-the-Spread (ATS) & Market Benchmark Audit**")
+                    if int(league_ats["graded_games"]) > 0:
+                        ats_c1, ats_c2, ats_c3, ats_c4 = st.columns(4)
+                        ats_c1.metric(
+                            "Overall ATS Record",
+                            str(league_ats["record"]),
+                            help="Wins-Losses-Pushes against the closing/published spread across completed games.",
+                        )
+                        league_win_pct = league_ats["ats_win_pct"]
+                        ats_c2.metric(
+                            "ATS Win Rate",
+                            f"{float(league_win_pct):.1f}%"
+                            if league_win_pct is not None
+                            else "N/A",
+                            delta=f"{float(league_win_pct) - 52.38:+.1f}% vs 52.4% breakeven"
+                            if league_win_pct is not None
+                            else None,
+                            help="Excludes pushes and zero-edge games. 52.38% is breakeven at standard -110 odds.",
+                        )
+                        league_roi = league_ats["roi_pct"]
+                        ats_c3.metric(
+                            "Flat-Bet ROI (-110)",
+                            f"{float(league_roi):+.1f}%" if league_roi is not None else "N/A",
+                            delta=f"{float(league_ats['profit_units']):+.2f}u net"
+                            if league_roi is not None
+                            else None,
+                            help="Return on investment risking 1 unit per decided spread pick at -110 odds.",
+                        )
+                        m_mae = league_ats["model_mae"]
+                        mkt_mae = league_ats["market_mae"]
+                        mae_delta = league_ats["mae_delta"]
+                        ats_c4.metric(
+                            "Model MAE vs. Market MAE",
+                            f"{float(m_mae):.3f} vs {float(mkt_mae):.3f}"
+                            if m_mae is not None and mkt_mae is not None
+                            else "N/A",
+                            delta=f"{float(mae_delta):+.3f} pts vs Vegas"
+                            if mae_delta is not None
+                            else None,
+                            delta_color="inverse",
+                            help="Lower MAE is better; negative delta means the model had smaller average point error than Vegas.",
+                        )
+
+                        st.markdown("**ATS Performance by Spread Edge Tier**")
+                        tier_df = build_edge_tier_table(ats_graded_df)
+                        tier_display_cols = [
+                            "Edge Tier",
+                            "Games",
+                            "Record (W-L-P)",
+                            "ATS Win %",
+                            "Flat ROI (-110)",
+                            "Profit (u)",
+                            "Sample Note",
+                        ]
+                        st.dataframe(
+                            tier_df[tier_display_cols],
+                            width="stretch",
+                            hide_index=True,
+                        )
+                        st.caption(
+                            "Note: ATS win rates and flat-bet ROI (-110) exclude pushes and zero-edge games. "
+                            "Tiers with fewer than 30 decided games are flagged as small samples."
+                        )
+
+                        weekly_trend_df = build_weekly_ats_trend(ats_graded_df)
+                        if not weekly_trend_df.empty:
+                            st.markdown("**Weekly Cumulative ATS Profit (Flat 1u at -110)**")
+                            latest_wk = weekly_trend_df.index[-1]
+                            latest_profit = float(
+                                weekly_trend_df["Cumulative Profit (Units)"].iloc[-1]
+                            )
+                            latest_pct = weekly_trend_df["Cumulative ATS Win %"].iloc[-1]
+                            trend_summary = (
+                                f"Weekly cumulative ATS profit across {len(weekly_trend_df)} completed week(s) "
+                                f"through {latest_wk}: {latest_profit:+.2f} units at -110 "
+                                f"(cumulative ATS win rate {latest_pct:.1f}%)."
+                            )
+                            render_accessible_chart(
+                                "line",
+                                weekly_trend_df[["Cumulative Profit (Units)"]],
+                                title="Weekly Cumulative ATS Profit (Units at -110)",
+                                summary=trend_summary,
+                                index_label="Week",
+                                caption="Tracks cumulative flat-bet profit in units risking 1 unit per decided spread pick at -110 odds.",
+                                max_decimals=2,
+                                color=get_audit_bar_palette()[0],
+                            )
+                    else:
+                        st.info(
+                            "No graded ATS games are available yet. ATS record, ROI, Market MAE, and edge-tier "
+                            "metrics will populate once completed games with published market lines are recorded."
+                        )
 
                     st.markdown("---")
                     colA, colB = st.columns(2)
@@ -3174,7 +3464,7 @@ def try_acquire_sync_cooldown(cooldown_seconds=MANUAL_SYNC_COOLDOWN_SECONDS):
         return True, 0
 
 
-if HAS_YAHOO_OAUTH and tab_fantasy is not None:
+if tab_fantasy is not None:
     with tab_fantasy:
         sync_cooldown_remaining = None
         col_head, col_sync = st.columns([3.5, 1])
@@ -3189,6 +3479,8 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                 if allowed:
                     with st.spinner("Refreshing live fantasy and scoreboard caches..."):
                         load_live_rosters_and_meta.clear()
+                        load_sleeper_user_leagues.clear()
+                        load_sleeper_league_data.clear()
                         fetch_espn_scoreboard.clear()
                     st.session_state["last_realtime_sync"] = datetime.datetime.now().strftime(
                         "%H:%M:%S"
@@ -3241,16 +3533,19 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                 return "Demo Roster"
             if mode_key == "manual":
                 return "Manual Roster Builder"
+            if mode_key == "sleeper":
+                return "Sleeper Sync"
             if not fantasy_authorized:
                 return "Live Yahoo Sync · Locked"
             return "Live Yahoo Sync" if not live_roster_df.empty else "Live Yahoo Sync · Setup"
 
+        roster_mode_options = ["demo", "manual", "sleeper", "yahoo"]
         if hasattr(st, "segmented_control"):
             if "fantasy_mode_switcher" not in st.session_state:
                 st.session_state.fantasy_mode_switcher = st.session_state.fantasy_roster_mode
             picked_mode = st.segmented_control(
                 "Roster Source Mode",
-                options=["demo", "manual", "yahoo"],
+                options=roster_mode_options,
                 format_func=_format_mode_label,
                 label_visibility="collapsed",
                 key="fantasy_mode_switcher",
@@ -3260,8 +3555,8 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
         else:
             st.session_state.fantasy_roster_mode = st.radio(
                 "Roster Source Mode",
-                options=["demo", "manual", "yahoo"],
-                index=["demo", "manual", "yahoo"].index(st.session_state.fantasy_roster_mode),
+                options=roster_mode_options,
+                index=roster_mode_options.index(st.session_state.fantasy_roster_mode),
                 format_func=_format_mode_label,
                 horizontal=True,
                 label_visibility="collapsed",
@@ -3376,11 +3671,230 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
                             st.session_state.manual_roster_entries = []
                             st.rerun()
 
+            with st.expander("📋 Bulk Import Roster (Paste Text or Upload CSV)", expanded=False):
+                st.caption(
+                    "Paste one player per line (optionally `Player, Slot, Health` such as "
+                    "`Ja'Marr Chase, WR, Healthy` or `Breece Hall, RB, Q`), or upload a CSV with a "
+                    "`Player` column and optional `Fantasy_Slot`, `Health_Status`, `NFL_Team`, and `Real_Pos` columns."
+                )
+                bulk_pasted_text = st.text_area(
+                    "Paste player list or CSV",
+                    height=140,
+                    placeholder=(
+                        "Joe Burrow, QB, Healthy\n"
+                        "Christian McCaffrey, RB, Healthy\n"
+                        "Ja'Marr Chase, WR, Healthy\n"
+                        "Breece Hall, RB, Q"
+                    ),
+                    key="manual_bulk_paste_text",
+                )
+                bulk_uploaded_file = st.file_uploader(
+                    "Or upload a CSV / TXT file",
+                    type=["csv", "txt"],
+                    key="manual_bulk_file_upload",
+                )
+                bulk_import_mode = st.radio(
+                    "Import Mode",
+                    options=["replace", "merge"],
+                    format_func=lambda m: (
+                        "Replace current roster" if m == "replace" else "Merge into current roster"
+                    ),
+                    horizontal=True,
+                    key="manual_bulk_import_mode",
+                )
+                if st.button("Import Roster", type="primary", key="manual_bulk_import_btn"):
+                    raw_bulk_text = ""
+                    if bulk_uploaded_file is not None:
+                        raw_bulk_text = bulk_uploaded_file.getvalue().decode(
+                            "utf-8", errors="replace"
+                        )
+                    elif bulk_pasted_text and bulk_pasted_text.strip():
+                        raw_bulk_text = bulk_pasted_text
+
+                    if not raw_bulk_text.strip():
+                        st.session_state["bulk_import_feedback"] = {
+                            "status": "empty",
+                            "matched_count": 0,
+                            "unmatched": [],
+                            "mode": bulk_import_mode,
+                        }
+                    else:
+                        parsed_bulk = parse_bulk_roster_input(
+                            raw_bulk_text, player_catalog=player_catalog
+                        )
+                        matched_entries = parsed_bulk["matched"]
+                        unmatched_names = parsed_bulk["unmatched"]
+                        if matched_entries:
+                            st.session_state.manual_roster_entries = apply_bulk_roster_import(
+                                st.session_state.manual_roster_entries,
+                                matched_entries,
+                                mode=bulk_import_mode,
+                            )
+                        st.session_state["bulk_import_feedback"] = {
+                            "status": "ok" if matched_entries else "no_matches",
+                            "matched_count": len(matched_entries),
+                            "unmatched": unmatched_names,
+                            "mode": bulk_import_mode,
+                        }
+                        if matched_entries:
+                            st.rerun()
+
+                bulk_fb = st.session_state.get("bulk_import_feedback")
+                if bulk_fb:
+                    if bulk_fb["status"] == "empty":
+                        st.warning(
+                            "Paste player names or upload a CSV file before clicking Import Roster."
+                        )
+                    elif bulk_fb["status"] == "no_matches":
+                        st.warning(
+                            "No players could be matched against the NFL player catalog. "
+                            "Check spelling and try again."
+                        )
+                    elif bulk_fb["status"] == "ok":
+                        action_word = (
+                            "Replaced roster with" if bulk_fb["mode"] == "replace" else "Merged"
+                        )
+                        st.success(f"{action_word} {bulk_fb['matched_count']} matched player(s).")
+                    if bulk_fb.get("unmatched"):
+                        st.warning(
+                            "Unmatched entries (not imported): "
+                            + ", ".join(f"`{name}`" for name in bulk_fb["unmatched"])
+                        )
+
             active_roster_df, active_league_metadata = build_manual_roster_df(
                 st.session_state.manual_roster_entries,
                 player_catalog=player_catalog,
             )
             selected_league = MANUAL_LEAGUE_NAME
+
+        elif active_mode == "sleeper":
+            st.caption(
+                "Zero-auth live sync via Sleeper's public read-only API. Enter your Sleeper username to import your NFL leagues."
+            )
+            with st.container(border=True):
+                c_s_user, c_s_btn = st.columns([3.2, 1.2], vertical_alignment="bottom")
+                with c_s_user:
+                    sleeper_input = st.text_input(
+                        "Sleeper Username",
+                        value=st.session_state.get("sleeper_active_username", ""),
+                        placeholder="Enter your Sleeper username",
+                        key="sleeper_username_input",
+                    )
+                with c_s_btn:
+                    sync_sleeper_clicked = st.button(
+                        "Sync Sleeper Leagues",
+                        type="primary",
+                        width="stretch",
+                        key="sleeper_sync_btn",
+                    )
+
+            if sync_sleeper_clicked:
+                st.session_state["sleeper_active_username"] = sleeper_input.strip()
+
+            active_sleeper_username = st.session_state.get("sleeper_active_username", "").strip()
+            sleeper_error_msg = None
+
+            if not active_sleeper_username:
+                st.info(
+                    "Enter a public Sleeper username above and click **Sync Sleeper Leagues** to load your live starters, bench, and IR alerts."
+                )
+            else:
+                norm_sleeper_user = active_sleeper_username.lower()
+                with st.spinner(
+                    f"Fetching {CURRENT_YEAR} NFL leagues for Sleeper user '{active_sleeper_username}'..."
+                ):
+                    sleeper_leagues_res = load_sleeper_user_leagues(norm_sleeper_user, CURRENT_YEAR)
+
+                if sleeper_leagues_res["status"] != "ok":
+                    sleeper_error_msg = (
+                        sleeper_leagues_res["error"] or "Unable to reach Sleeper API."
+                    )
+                elif not sleeper_leagues_res["leagues"]:
+                    display_handle = (
+                        sleeper_leagues_res["user"].get("display_name") or active_sleeper_username
+                    )
+                    sleeper_error_msg = f"No active {CURRENT_YEAR} NFL fantasy leagues were found for Sleeper user **{display_handle}**."
+                else:
+                    sleeper_user = sleeper_leagues_res["user"]
+                    sleeper_leagues = sleeper_leagues_res["leagues"]
+                    name_counts = {}
+                    for lg in sleeper_leagues:
+                        raw_lg_name = str(
+                            lg.get("name") or f"Sleeper League {lg.get('league_id', '')}"
+                        ).strip()
+                        name_counts[raw_lg_name] = name_counts.get(raw_lg_name, 0) + 1
+
+                    league_label_to_obj = {}
+                    league_labels = []
+                    for lg in sleeper_leagues:
+                        lg_id = str(lg.get("league_id") or "")
+                        raw_lg_name = str(lg.get("name") or f"Sleeper League {lg_id}").strip()
+                        label = (
+                            f"{raw_lg_name} ({lg_id})"
+                            if name_counts[raw_lg_name] > 1
+                            else raw_lg_name
+                        )
+                        league_labels.append(label)
+                        league_label_to_obj[label] = lg
+
+                    picked_sleeper_label = st.selectbox(
+                        "Select Active Sleeper League:",
+                        options=league_labels,
+                        key="sleeper_league_select",
+                    )
+                    picked_league_obj = league_label_to_obj[picked_sleeper_label]
+                    picked_league_id = str(picked_league_obj.get("league_id") or "")
+
+                    with st.spinner("Loading Sleeper league roster and player directory..."):
+                        league_data_res = load_sleeper_league_data(picked_league_id)
+                        players_dir_res = load_sleeper_players_directory()
+
+                    if league_data_res["status"] != "ok":
+                        sleeper_error_msg = (
+                            league_data_res["error"] or "Failed to load Sleeper league rosters."
+                        )
+                    elif players_dir_res["status"] != "ok":
+                        sleeper_error_msg = (
+                            players_dir_res["error"]
+                            or "Failed to load Sleeper NFL players directory."
+                        )
+                    else:
+                        sleeper_df, sleeper_meta = build_sleeper_roster_df(
+                            picked_league_obj,
+                            league_data_res["rosters"],
+                            league_data_res["users"],
+                            players_dir_res["data"],
+                            user_id=sleeper_user["user_id"],
+                            player_catalog=player_catalog,
+                            league_name_override=picked_sleeper_label,
+                        )
+                        if sleeper_df.empty:
+                            sleeper_error_msg = f"No roster was found for **{active_sleeper_username}** in **{picked_sleeper_label}**."
+                        else:
+                            active_roster_df = sleeper_df
+                            active_league_metadata = sleeper_meta
+                            selected_league = picked_sleeper_label
+
+            if sleeper_error_msg:
+                st.warning(sleeper_error_msg)
+                c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
+                with c_sw_demo:
+                    st.button(
+                        "Switch to Demo Roster",
+                        type="primary",
+                        width="stretch",
+                        on_click=_set_fantasy_mode,
+                        args=("demo",),
+                        key="sleeper_fallback_demo_btn",
+                    )
+                with c_sw_manual:
+                    st.button(
+                        "Open Manual Roster Builder",
+                        width="stretch",
+                        on_click=_set_fantasy_mode,
+                        args=("manual",),
+                        key="sleeper_fallback_manual_btn",
+                    )
 
         elif active_mode == "yahoo":
             if render_fantasy_auth_gate():
@@ -3479,7 +3993,9 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
         if not active_roster_df.empty and selected_league:
             league_roster = active_roster_df[active_roster_df["League"] == selected_league].copy()
             locked_nfl_teams = get_locked_nfl_teams(CURRENT_YEAR, selected_week)
-            effective_locked_teams = locked_nfl_teams if active_mode == "yahoo" else set()
+            effective_locked_teams = (
+                locked_nfl_teams if active_mode in ("yahoo", "sleeper") else set()
+            )
 
             league_roster["Matchup_Proj"] = league_roster.apply(
                 lambda r: get_algorithmic_projection(
@@ -3731,6 +4247,11 @@ if HAS_YAHOO_OAUTH and tab_fantasy is not None:
             if active_mode == "yahoo":
                 st.markdown(
                     "<br><small>[Fantasy data provided by Yahoo Fantasy](https://football.fantasysports.yahoo.com/)</small>",
+                    unsafe_allow_html=True,
+                )
+            elif active_mode == "sleeper":
+                st.markdown(
+                    "<br><small>Roster synced via [Sleeper](https://sleeper.com/) public read-only API; player baselines provided by [nflverse](https://github.com/nflverse/nflverse-data).</small>",
                     unsafe_allow_html=True,
                 )
             else:
