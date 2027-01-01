@@ -200,6 +200,8 @@ def remote_fetches(monkeypatch):
             return df
         return real_read_parquet(path, *args, **kwargs)
 
+    last_csv_url = {"url": None}
+
     def fake_read_csv(filepath_or_buffer, *args, **kwargs):
         if isinstance(filepath_or_buffer, str) and filepath_or_buffer.startswith(
             ("http://", "https://")
@@ -212,19 +214,22 @@ def remote_fetches(monkeypatch):
             if usecols is not None and not df.empty:
                 return df[list(usecols)].copy()
             return df
+        if last_csv_url["url"] is not None:
+            url = last_csv_url["url"]
+            last_csv_url["url"] = None
+            fetches.append(("pd.read_csv", url, kwargs.get("usecols")))
         return real_read_csv(filepath_or_buffer, *args, **kwargs)
 
     def fake_requests_get(url, *args, **kwargs):
         if "games.csv" in url:
-            fetches.append(("pd.read_csv", url))
+            last_csv_url["url"] = url
             return _FakeResponse(text=_build_mock_schedule_df().to_csv(index=False))
         if "injuries_" in url:
-            fetches.append(("pd.read_csv", url))
+            last_csv_url["url"] = url
             return _FakeResponse(text=_build_mock_injuries_df().to_csv(index=False))
         if "stats_player_week_" in url:
-            fetches.append(("pd.read_csv", url))
+            last_csv_url["url"] = url
             return _FakeResponse(text=_build_mock_stats_df().to_csv(index=False))
-        fetches.append(("requests.get", url))
         fetches.append(("requests.get", url, None))
         if "open-meteo.com" in url:
             return _FakeResponse(
@@ -243,21 +248,17 @@ def remote_fetches(monkeypatch):
         return _FakeResponse({})
 
     def fake_fetch_fantasy(credentials, allowed_league_ids=None, include_waivers=True):
-        fetches.append(("fantasy_pipeline", (credentials, include_waivers)))
+        fetches.append(("fantasy_pipeline", (credentials, include_waivers), None))
         return _build_mock_roster()
 
     def fake_fetch_waivers(credentials, league_key, positions, count=3):
-        fetches.append(("fantasy_waivers", (league_key, tuple(positions))))
+        fetches.append(("fantasy_waivers", (league_key, tuple(positions)), None))
         return {
             pos: [
                 {"Player": f"Waiver {pos}", "NFL_Team": "MIA", "Position": pos, "Status": "Healthy"}
             ]
             for pos in positions
         }
-
-    def fake_fetch_fantasy(credentials, allowed_league_ids=None):
-        fetches.append(("fantasy_pipeline", credentials, None))
-        return _build_mock_roster()
 
     monkeypatch.setattr(pd, "read_parquet", fake_read_parquet)
     monkeypatch.setattr(pd, "read_csv", fake_read_csv)
@@ -273,17 +274,38 @@ def _get_sync_button(at: AppTest):
     return buttons[0]
 
 
+def _get_tab_news_button(at: AppTest):
+    buttons = [
+        b
+        for b in at.button
+        if (b.key or "").startswith("tab_load_news_btn_")
+        or "Load Team News & Injuries" in (b.label or "")
+    ]
+    assert len(buttons) >= 1, f"Expected Load Team News button in tab_map, found {len(buttons)}"
+    return buttons[0]
+
+
 def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, monkeypatch):
     clock = {"now": 1000.0}
     monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
 
-    # Session 1 cold load populates all caches using projected Parquet assets.
+    # Session 1 cold load populates schedule & stats Parquet caches with ZERO eager injury/news calls.
     at_session_1 = AppTest.from_file(APP_PATH, default_timeout=30).run()
     assert not at_session_1.exception
     initial_parquet_fetches = [(u, c) for m, u, c in remote_fetches if m == "pd.read_parquet"]
     initial_csv_fetches = [u for m, u, _ in remote_fetches if m == "pd.read_csv"]
-    assert len(initial_parquet_fetches) >= 3
+    initial_news_fetches = [u for m, u, _ in remote_fetches if m == "requests.get" and "/news" in u]
+    initial_injury_fetches = [
+        u for _, u, _ in remote_fetches if isinstance(u, str) and "injuries_" in u
+    ]
+    initial_scoreboard_fetches = [
+        u for m, u, _ in remote_fetches if m == "requests.get" and "scoreboard" in u
+    ]
+    assert len(initial_parquet_fetches) == 2
     assert initial_csv_fetches == []
+    assert initial_injury_fetches == []
+    assert initial_news_fetches == []
+    assert len(initial_scoreboard_fetches) == 1
 
     parquet_by_url = dict(initial_parquet_fetches)
     assert parquet_by_url[
@@ -299,18 +321,6 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
         "spread_line",
     ]
     assert parquet_by_url[
-        f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{_CURRENT_YEAR}.parquet"
-    ] == [
-        "team",
-        "week",
-        "full_name",
-        "position",
-        "report_status",
-        "practice_status",
-        "report_primary_injury",
-        "practice_primary_injury",
-    ]
-    assert parquet_by_url[
         f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{_CURRENT_YEAR}.parquet"
     ] == [
         "season_type",
@@ -322,6 +332,26 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
         "position",
         "week",
     ]
+
+    # Clicking the on-demand tab_map news button fetches injuries Parquet and ESPN headlines once.
+    remote_fetches.clear()
+    _get_tab_news_button(at_session_1).click().run()
+    assert not at_session_1.exception
+    on_demand_parquet = {u: c for m, u, c in remote_fetches if m == "pd.read_parquet"}
+    on_demand_news = [u for m, u, _ in remote_fetches if m == "requests.get" and "/news" in u]
+    assert on_demand_parquet[
+        f"https://github.com/nflverse/nflverse-data/releases/download/injuries/injuries_{_CURRENT_YEAR}.parquet"
+    ] == [
+        "team",
+        "week",
+        "full_name",
+        "position",
+        "report_status",
+        "practice_status",
+        "report_primary_injury",
+        "practice_primary_injury",
+    ]
+    assert len(on_demand_news) == 1
 
     # Session 2 hits the shared global cache with zero remote fetches.
     remote_fetches.clear()
@@ -416,8 +446,8 @@ def test_yahoo_mode_skips_upfront_waivers_and_loads_waivers_only_for_unhedged_in
     # Case 1: Healthy starter -> 1 roster fetch with include_waivers=False, 0 waiver fetches.
     at_healthy = AppTest.from_file(APP_PATH, default_timeout=30).run()
     assert not at_healthy.exception
-    roster_calls = [payload for kind, payload in remote_fetches if kind == "fantasy_pipeline"]
-    waiver_calls = [payload for kind, payload in remote_fetches if kind == "fantasy_waivers"]
+    roster_calls = [payload for kind, payload, _ in remote_fetches if kind == "fantasy_pipeline"]
+    waiver_calls = [payload for kind, payload, _ in remote_fetches if kind == "fantasy_waivers"]
     assert len(roster_calls) == 1
     assert roster_calls[0][1] is False
     assert len(waiver_calls) == 0
@@ -427,7 +457,7 @@ def test_yahoo_mode_skips_upfront_waivers_and_loads_waivers_only_for_unhedged_in
     remote_fetches.clear()
 
     def _backed_up_roster(credentials, allowed_league_ids=None, include_waivers=True):
-        remote_fetches.append(("fantasy_pipeline", (credentials, include_waivers)))
+        remote_fetches.append(("fantasy_pipeline", (credentials, include_waivers), None))
         df = pd.DataFrame(
             [
                 {
@@ -460,14 +490,14 @@ def test_yahoo_mode_skips_upfront_waivers_and_loads_waivers_only_for_unhedged_in
     monkeypatch.setattr(fantasy_pipeline, "fetch_complete_fantasy_state", _backed_up_roster)
     at_backed_up = AppTest.from_file(APP_PATH, default_timeout=30).run()
     assert not at_backed_up.exception
-    assert len([p for k, p in remote_fetches if k == "fantasy_waivers"]) == 0
+    assert len([p for k, p, _ in remote_fetches if k == "fantasy_waivers"]) == 0
 
     # Case 3: Unlocked injured starter with ZERO bench backups -> 1 waiver fetch for needed position.
     st.cache_data.clear()
     remote_fetches.clear()
 
     def _unhedged_roster(credentials, allowed_league_ids=None, include_waivers=True):
-        remote_fetches.append(("fantasy_pipeline", (credentials, include_waivers)))
+        remote_fetches.append(("fantasy_pipeline", (credentials, include_waivers), None))
         df = pd.DataFrame(
             [
                 {
@@ -492,7 +522,7 @@ def test_yahoo_mode_skips_upfront_waivers_and_loads_waivers_only_for_unhedged_in
     monkeypatch.setattr(fantasy_pipeline, "fetch_complete_fantasy_state", _unhedged_roster)
     at_unhedged = AppTest.from_file(APP_PATH, default_timeout=30).run()
     assert not at_unhedged.exception
-    waiver_calls = [payload for kind, payload in remote_fetches if kind == "fantasy_waivers"]
+    waiver_calls = [payload for kind, payload, _ in remote_fetches if kind == "fantasy_waivers"]
     assert waiver_calls == [("nfl.l.1", ("QB",))]
     assert any("Waiver QB" in w.value for w in at_unhedged.warning)
 
@@ -500,12 +530,14 @@ def test_yahoo_mode_skips_upfront_waivers_and_loads_waivers_only_for_unhedged_in
     remote_fetches.clear()
     _get_sync_button(at_unhedged).click().run()
     assert not at_unhedged.exception
-    assert len([p for k, p in remote_fetches if k == "fantasy_pipeline"]) == 1
-    assert [p for k, p in remote_fetches if k == "fantasy_waivers"] == [("nfl.l.1", ("QB",))]
+    assert len([p for k, p, _ in remote_fetches if k == "fantasy_pipeline"]) == 1
+    assert [p for k, p, _ in remote_fetches if k == "fantasy_waivers"] == [("nfl.l.1", ("QB",))]
+
+
 def test_cold_start_falls_back_to_projected_csv_when_parquet_unavailable(
     remote_fetches, monkeypatch
 ):
-    """If Parquet reads fail on cold start, all three nflverse loaders fall back to usecols CSV."""
+    """If Parquet reads fail on cold start, schedules & stats fall back to CSV; injuries only on click."""
 
     def failing_read_parquet(path, *args, **kwargs):
         remote_fetches.append(("pd.read_parquet", str(path), kwargs.get("columns")))
@@ -517,10 +549,19 @@ def test_cold_start_falls_back_to_projected_csv_when_parquet_unavailable(
     assert not at.exception
 
     csv_fetches = [(u, usecols) for m, u, usecols in remote_fetches if m == "pd.read_csv"]
-    assert len(csv_fetches) >= 3
+    assert len(csv_fetches) == 2
     assert all(callable(usecols) for _, usecols in csv_fetches)
 
     csv_urls = [u for u, _ in csv_fetches]
     assert any("schedules/games.csv" in u for u in csv_urls)
-    assert any(f"injuries_{_CURRENT_YEAR}.csv" in u for u in csv_urls)
     assert any(f"stats_player_week_{_CURRENT_YEAR}.csv" in u for u in csv_urls)
+    assert not any(f"injuries_{_CURRENT_YEAR}.csv" in u for u in csv_urls)
+
+    # Clicking Load Team News & Injuries triggers projected CSV fallback for injuries.
+    remote_fetches.clear()
+    _get_tab_news_button(at).click().run()
+    assert not at.exception
+    injury_csv_fetches = [(u, usecols) for m, u, usecols in remote_fetches if m == "pd.read_csv"]
+    assert len(injury_csv_fetches) == 1
+    assert f"injuries_{_CURRENT_YEAR}.csv" in injury_csv_fetches[0][0]
+    assert callable(injury_csv_fetches[0][1])
