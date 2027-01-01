@@ -30,9 +30,9 @@ from a11y_helpers import (
     render_accessible_map,
     render_bulleted_alert,
     render_hidden_analytics_iframe,
-    style_slate_edge_cell,
     render_labeled_progress,
     render_section_heading,
+    style_slate_edge_cell,
 )
 from ats_audit import (
     build_edge_tier_table,
@@ -88,7 +88,6 @@ from forecast_state import (
     sync_week_from_slate,
 )
 from nfl_utils import (
-    NFL_ABBR_MAP,
     clean_abbr,
     to_espn_abbr,
 )
@@ -1173,8 +1172,33 @@ def load_team_headlines(team_abbr):
 
 
 def load_team_news(team_abbr, year):
-    """In-memory team filter over cached league injuries plus structured ESPN headlines."""
-    inj_res = load_league_injuries(year)
+    """In-memory team filter over cached league injuries plus structured ESPN headlines.
+
+    Fetches league injuries and team headlines concurrently via a bounded two-worker
+    ThreadPoolExecutor with Streamlit ScriptRunContext attached when available.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+    except ImportError:
+        add_script_run_ctx = None
+        get_script_run_ctx = None
+
+    ctx = get_script_run_ctx() if get_script_run_ctx is not None else None
+
+    def _run_with_ctx(fn, *args):
+        if ctx is not None and add_script_run_ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        return fn(*args)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        inj_future = executor.submit(_run_with_ctx, load_league_injuries, year)
+        news_future = executor.submit(_run_with_ctx, load_team_headlines, team_abbr)
+        inj_res = inj_future.result()
+        news_res = news_future.result()
+
     if inj_res.is_error:
         injuries_payload = feed_error(
             [],
@@ -1231,7 +1255,6 @@ def load_team_news(team_abbr, year):
         else:
             injuries_payload = feed_empty([], source=inj_res.source)
 
-    news_res = load_team_headlines(team_abbr)
     news_payload = FeedResult(
         data=list(news_res.data) if news_res.data else [],
         status=news_res.status,
@@ -1392,6 +1415,36 @@ def get_live_game_data(team_abbr, week_num):
             source=source,
         )
     return feed_empty(None, source=source)
+
+
+def fetch_live_matchup_feeds(lat, lon, roof_type, team_abbr, week_num):
+    """Fetch live stadium weather and ESPN live game data concurrently.
+
+    Uses a bounded two-worker ThreadPoolExecutor with Streamlit ScriptRunContext
+    attached to worker threads when available.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+    except ImportError:
+        add_script_run_ctx = None
+        get_script_run_ctx = None
+
+    ctx = get_script_run_ctx() if get_script_run_ctx is not None else None
+
+    def _run_with_ctx(fn, *args):
+        if ctx is not None and add_script_run_ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        return fn(*args)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        weather_future = executor.submit(
+            _run_with_ctx, get_live_stadium_weather, lat, lon, roof_type
+        )
+        live_future = executor.submit(_run_with_ctx, get_live_game_data, team_abbr, week_num)
+        return weather_future.result(), live_future.result()
 
 
 def safe_progress_val(prob_pct):
@@ -2069,10 +2122,17 @@ if not team_games.empty:
             )
         )
 
-with st.spinner("Fetching live stadium weather..."):
-    weather_res = get_live_stadium_weather(target_lat_weather, target_lon_weather, dest_roof)
+with st.spinner("Fetching live stadium weather & scoreboard..."):
+    weather_res, live_game_res = fetch_live_matchup_feeds(
+        target_lat_weather,
+        target_lon_weather,
+        dest_roof,
+        selected_abbr,
+        selected_week,
+    )
 weather_available = weather_res.is_ok and weather_res.data is not None
 live_weather = weather_res.data if weather_available else None
+live_data = live_game_res.data if live_game_res.is_ok else None
 if not weather_available and st.session_state.get("apply_live_weather", False):
     st.session_state.apply_live_weather = False
 weather_affects_matchup = any(
@@ -2102,6 +2162,7 @@ with st.sidebar.expander("🏟️ Stadium & Facility Profile", expanded=False):
     st.markdown(f"**Roof Type:** `{team_df_row.get('roof', 'N/A')}`")
     st.markdown(f"**Capacity:** `{safe_int(team_df_row.get('capacity', 0), 0):,} seats`")
 
+sidebar_news_dict = None
 with st.sidebar.expander("📰 Live Team Vitals & News", expanded=False):
     if "team_news_requested" not in st.session_state:
         st.session_state.team_news_requested = set()
@@ -2119,9 +2180,9 @@ with st.sidebar.expander("📰 Live Team Vitals & News", expanded=False):
 
     if already_loaded:
         with st.spinner(f"Loading injuries & headlines for {st.session_state.selected_team}..."):
-            news_dict = load_team_news(selected_abbr, CURRENT_YEAR)
-        inj_res = news_dict["injuries"]
-        news_res = news_dict["news"]
+            sidebar_news_dict = load_team_news(selected_abbr, CURRENT_YEAR)
+        inj_res = sidebar_news_dict["injuries"]
+        news_res = sidebar_news_dict["news"]
         t1, t2 = st.tabs(["🏥 Injuries", "📰 Headlines"])
         with t1:
             if inj_res.is_error:
@@ -2478,9 +2539,6 @@ st.sidebar.download_button(
 
 st.sidebar.markdown("---")
 st.sidebar.subheader(f"📡 Week {selected_week} Game Tracker")
-with st.spinner("Checking live scoreboard..."):
-    live_game_res = get_live_game_data(selected_abbr, selected_week)
-live_data = live_game_res.data if live_game_res.is_ok else None
 if live_data and live_data["status"] == "in":
     st.sidebar.markdown(f"**{live_data['away_abbr']} @ {live_data['home_abbr']}**")
     st.sidebar.markdown(f"Live Score: `{live_data['away_score']} - {live_data['home_score']}`")
@@ -2871,9 +2929,7 @@ def resolve_map_tiles(tile_proxy_url=None, carto_api_key=None):
     )
     if resolved_key:
         encoded_key = urllib.parse.quote(resolved_key, safe="")
-        tile_url = (
-            f"https://basemaps.cartocdn.com/rastertiles/light_all/{{z}}/{{x}}/{{y}}.png?key={encoded_key}"
-        )
+        tile_url = f"https://basemaps.cartocdn.com/rastertiles/light_all/{{z}}/{{x}}/{{y}}.png?key={encoded_key}"
         attr = (
             '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors '
             '&copy; <a href="https://carto.com/attributions">CARTO</a>'
@@ -3326,8 +3382,8 @@ with tab_map:
     with col_tracker:
         with st.container(border=True):
             st.markdown(f"### 📡 Week {selected_week} Game Tracker")
-            tab_live_res = get_live_game_data(selected_abbr, selected_week)
-            tab_live_data = tab_live_res.data if tab_live_res.is_ok else None
+            tab_live_res = live_game_res
+            tab_live_data = live_data
             if tab_live_data and tab_live_data["status"] == "in":
                 st.markdown(f"**{tab_live_data['away_abbr']} @ {tab_live_data['home_abbr']}**")
                 st.markdown(
@@ -3374,33 +3430,62 @@ with tab_map:
             )
             st.link_button("🎟️ Get Tickets", team_df_row["ticket_link"])
 
-    # Row 3: Live Team Vitals & News
+    # Row 3: Live Team Vitals & News (on-demand, gated by team_news_requested)
     with st.container(border=True):
         st.markdown(f"### 📰 {st.session_state.selected_team} Live Team Vitals & News")
-        news_dict = load_team_news(selected_abbr, CURRENT_YEAR)
-        tab_inj_res = news_dict["injuries"]
-        tab_news_res = news_dict["news"]
-        col_inj, col_news = st.columns(2)
-        with col_inj:
-            st.markdown("**🏥 Injuries**")
-            if tab_inj_res.is_error:
-                st.warning(f"⚠️ {tab_inj_res.source} unavailable: {tab_inj_res.error_message}")
-            elif tab_inj_res.is_empty or not tab_inj_res.data:
-                st.info("No active impact injuries reported for the latest available week.")
+        if "team_news_requested" not in st.session_state:
+            st.session_state.team_news_requested = set()
+        tab_news_key = f"{selected_abbr}_{CURRENT_YEAR}"
+        tab_already_loaded = tab_news_key in st.session_state.team_news_requested
+        tab_btn_label = (
+            "🔄 Refresh Team News & Injuries"
+            if tab_already_loaded
+            else "📥 Load Team News & Injuries"
+        )
+        tab_refreshed = False
+        if st.button(tab_btn_label, key=f"tab_load_news_btn_{selected_abbr}"):
+            if tab_already_loaded:
+                load_league_injuries.clear()
+                load_team_headlines.clear()
+                tab_refreshed = True
+            st.session_state.team_news_requested.add(tab_news_key)
+            tab_already_loaded = True
+
+        if tab_already_loaded:
+            if sidebar_news_dict is not None and not tab_refreshed:
+                tab_news_dict = sidebar_news_dict
             else:
-                with st.container(height=220):
-                    for item in tab_inj_res.data:
-                        st.markdown(f"- {item}")
-        with col_news:
-            st.markdown("**📰 Headlines**")
-            if tab_news_res.is_error:
-                st.warning(f"⚠️ {tab_news_res.source} unavailable: {tab_news_res.error_message}")
-            elif tab_news_res.is_empty or not tab_news_res.data:
-                st.info("No breaking team headlines right now.")
-            else:
-                with st.container(height=220):
-                    for item in tab_news_res.data:
-                        st.markdown(f"- {item}")
+                with st.spinner(
+                    f"Loading injuries & headlines for {st.session_state.selected_team}..."
+                ):
+                    tab_news_dict = load_team_news(selected_abbr, CURRENT_YEAR)
+            tab_inj_res = tab_news_dict["injuries"]
+            tab_news_res = tab_news_dict["news"]
+            col_inj, col_news = st.columns(2)
+            with col_inj:
+                st.markdown("**🏥 Injuries**")
+                if tab_inj_res.is_error:
+                    st.warning(f"⚠️ {tab_inj_res.source} unavailable: {tab_inj_res.error_message}")
+                elif tab_inj_res.is_empty or not tab_inj_res.data:
+                    st.info("No active impact injuries reported for the latest available week.")
+                else:
+                    with st.container(height=220):
+                        for item in tab_inj_res.data:
+                            st.markdown(f"- {item}")
+            with col_news:
+                st.markdown("**📰 Headlines**")
+                if tab_news_res.is_error:
+                    st.warning(f"⚠️ {tab_news_res.source} unavailable: {tab_news_res.error_message}")
+                elif tab_news_res.is_empty or not tab_news_res.data:
+                    st.info("No breaking team headlines right now.")
+                else:
+                    with st.container(height=220):
+                        for item in tab_news_res.data:
+                            st.markdown(f"- {item}")
+        else:
+            st.caption(
+                "Click **Load Team News & Injuries** to fetch live injury reports and headlines on demand."
+            )
 
 # =====================================================================
 # TAB 2: MODEL PERFORMANCE (ALGORITHMIC PERFORMANCE + CALIBRATION AUDIT)
