@@ -158,15 +158,16 @@ def get_authenticated_session(oauth_credentials):
     # session. Always bind a fresh Bearer session with the active access_token.
     access_token = getattr(oauth, "access_token", None)
     existing_session = getattr(oauth, "session", None)
-    is_mock_session = (
-        existing_session is not None
-        and type(existing_session).__module__.startswith("unittest.mock")
+    is_mock_session = existing_session is not None and type(existing_session).__module__.startswith(
+        "unittest.mock"
     )
     if isinstance(access_token, str) and access_token.strip() and not is_mock_session:
         session = requests.Session()
         session.headers.update({"Authorization": f"Bearer {access_token.strip()}"})
         oauth.session = session
-    elif existing_session is None and hasattr(oauth, "oauth") and hasattr(oauth.oauth, "get_session"):
+    elif (
+        existing_session is None and hasattr(oauth, "oauth") and hasattr(oauth.oauth, "get_session")
+    ):
         oauth.session = oauth.oauth.get_session(token=access_token)
     return oauth
 
@@ -363,7 +364,11 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None, inc
     for team in raw_teams:
         team_meta = team[0] if team and isinstance(team[0], list) else []
         team_key = next(
-            (item["team_key"] for item in team_meta if isinstance(item, dict) and "team_key" in item),
+            (
+                item["team_key"]
+                for item in team_meta
+                if isinstance(item, dict) and "team_key" in item
+            ),
             None,
         )
         if not team_key or ".l." not in team_key or ".t." not in team_key:
@@ -464,8 +469,12 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None, inc
         roster_obj = roster_container.get("roster")
         if not isinstance(roster_obj, dict):
             continue
-        roster_slot_block = roster_obj.get("0") if isinstance(roster_obj.get("0"), dict) else roster_obj
-        roster_data = roster_slot_block.get("players") if isinstance(roster_slot_block, dict) else None
+        roster_slot_block = (
+            roster_obj.get("0") if isinstance(roster_obj.get("0"), dict) else roster_obj
+        )
+        roster_data = (
+            roster_slot_block.get("players") if isinstance(roster_slot_block, dict) else None
+        )
         if not isinstance(roster_data, dict):
             continue
 
