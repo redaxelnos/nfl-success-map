@@ -291,22 +291,10 @@ def test_csv_artifacts_schema_and_sanity():
     fw = pd.read_csv(REPO_ROOT / "feature_weights.csv")
     mm = pd.read_csv(REPO_ROOT / "model_metrics.csv")
 
-    assert list(wp.columns) == [
-        "game_id",
-        "season",
-        "week",
-        "home_team",
-        "away_team",
-        "home_win_prob",
-        "away_win_prob",
-        "model_margin",
-        "market_margin",
-        "home_edge",
-        "result",
-    ]
-    assert list(tr.columns) == ["abbr", "Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"]
-    assert list(fw.columns) == ["Feature", "Importance"]
-    assert {"accuracy", "brier_score", "log_loss", "date"}.issubset(mm.columns)
+    assert list(wp.columns) == um.WEEKLY_PREDICTIONS_COLUMNS
+    assert list(tr.columns) == um.TEAM_RANKINGS_COLUMNS
+    assert list(fw.columns) == um.FEATURE_WEIGHTS_COLUMNS
+    assert list(mm.columns) == um.MODEL_METRICS_COLUMNS
 
     # Feature weights must come from the market-free model
     assert "Spread Line" not in set(fw["Feature"])
@@ -522,3 +510,91 @@ def test_compute_ranking_year_turnover_margin_filters_single_season_and_cleans_a
     assert "STL" not in margins
     # Input raw_pbp must not be mutated in place
     assert list(raw_pbp["posteam"]) == ["KC", "OAK", "STL"]
+
+
+def _make_team_game_row(season, week, team, off_epa, def_succ, to_margin=0.0):
+    row = {
+        "game_id": f"{season}_{week:02d}_{team}",
+        "season": season,
+        "week": week,
+        "team": team,
+    }
+    for col in um.EXPANDED_TEAM_METRICS:
+        row[col] = 0.0
+    row["off_early_pass_epa"] = off_epa
+    row["def_success"] = def_succ
+    row["exp_to_margin"] = to_margin
+    row["actual_to_margin"] = to_margin
+    return row
+
+
+def test_latest_metrics_reflects_final_game_while_training_features_stay_shifted():
+    base_rows = [
+        # Prior season (2025) games for KC and BUF
+        _make_team_game_row(2025, 1, "KC", off_epa=0.10, def_succ=0.40, to_margin=1.0),
+        _make_team_game_row(2025, 2, "KC", off_epa=0.20, def_succ=0.44, to_margin=-1.0),
+        _make_team_game_row(2025, 1, "BUF", off_epa=0.05, def_succ=0.48, to_margin=0.5),
+        _make_team_game_row(2025, 2, "BUF", off_epa=0.15, def_succ=0.42, to_margin=1.5),
+        # Current season (2026) games for KC only (BUF has none -> falls back to 2025)
+        _make_team_game_row(2026, 1, "KC", off_epa=0.12, def_succ=0.46, to_margin=0.0),
+        _make_team_game_row(2026, 2, "KC", off_epa=0.18, def_succ=0.42, to_margin=1.0),
+        _make_team_game_row(2026, 3, "KC", off_epa=0.30, def_succ=0.38, to_margin=2.0),
+    ]
+    team_games_before = pd.DataFrame(base_rows)
+    expanded_before = um.add_pregame_cumulative_features(team_games_before)
+    latest_before = um.build_latest_team_metrics(
+        expanded_before, ["KC", "BUF", "NEW"], ranking_year=2026
+    )
+
+    # KC latest_metrics must be exact unshifted 2026 mean across all 3 games
+    assert latest_before["KC"]["off_early_pass_epa"] == pytest.approx((0.12 + 0.18 + 0.30) / 3)
+    assert latest_before["KC"]["def_success"] == pytest.approx((0.46 + 0.42 + 0.38) / 3)
+    assert latest_before["KC"]["exp_to_margin"] == pytest.approx((0.0 + 1.0 + 2.0) / 3)
+
+    # BUF has no 2026 games -> falls back to exact unshifted 2025 mean across both games
+    assert latest_before["BUF"]["off_early_pass_epa"] == pytest.approx((0.05 + 0.15) / 2)
+    assert latest_before["BUF"]["def_success"] == pytest.approx((0.48 + 0.42) / 2)
+
+    # Team with neither current nor prior season games falls back to 0.0
+    assert latest_before["NEW"]["off_early_pass_epa"] == pytest.approx(0.0)
+    assert latest_before["NEW"]["def_success"] == pytest.approx(0.0)
+
+    # Historical training features for KC 2026 must remain strictly pre-game shifted
+    kc_2026_before = expanded_before[
+        (expanded_before["season"] == 2026) & (expanded_before["team"] == "KC")
+    ].sort_values("week")
+    assert kc_2026_before.iloc[0]["cum_off_early_pass_epa"] == pytest.approx((0.10 + 0.20) / 2)
+    assert kc_2026_before.iloc[1]["cum_off_early_pass_epa"] == pytest.approx(0.12)
+    assert kc_2026_before.iloc[2]["cum_off_early_pass_epa"] == pytest.approx((0.12 + 0.18) / 2)
+
+    # Alter KC's final completed game (2026 week 3) and recompute
+    team_games_after = team_games_before.copy()
+    final_mask = (
+        (team_games_after["season"] == 2026)
+        & (team_games_after["week"] == 3)
+        & (team_games_after["team"] == "KC")
+    )
+    team_games_after.loc[final_mask, "off_early_pass_epa"] = 0.90
+    team_games_after.loc[final_mask, "def_success"] = 0.20
+
+    expanded_after = um.add_pregame_cumulative_features(team_games_after)
+    latest_after = um.build_latest_team_metrics(
+        expanded_after, ["KC", "BUF", "NEW"], ranking_year=2026
+    )
+
+    # Live latest_metrics updates immediately to the exact new 3-game unshifted mean
+    assert latest_after["KC"]["off_early_pass_epa"] == pytest.approx((0.12 + 0.18 + 0.90) / 3)
+    assert latest_after["KC"]["def_success"] == pytest.approx((0.46 + 0.42 + 0.20) / 3)
+    assert latest_after["KC"]["off_early_pass_epa"] != pytest.approx(
+        latest_before["KC"]["off_early_pass_epa"]
+    )
+
+    # Pre-game shifted training features for all 2026 games (including week 3) are unchanged
+    kc_2026_after = expanded_after[
+        (expanded_after["season"] == 2026) & (expanded_after["team"] == "KC")
+    ].sort_values("week")
+    for col in ("cum_off_early_pass_epa", "cum_def_success"):
+        pd.testing.assert_series_equal(
+            kc_2026_before[col].reset_index(drop=True),
+            kc_2026_after[col].reset_index(drop=True),
+        )
