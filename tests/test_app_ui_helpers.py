@@ -330,6 +330,7 @@ def test_render_fantasy_mode_switch_buttons_wires_callbacks_and_optional_keys():
     assert sleeper_call_4.args == ("Sync Sleeper Leagues",)
     assert "key" not in sleeper_call_4.kwargs
 
+
 def _dotted_name(node: ast.AST) -> str | None:
     parts = []
     curr = node

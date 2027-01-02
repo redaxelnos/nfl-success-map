@@ -1204,8 +1204,33 @@ def load_team_headlines(team_abbr):
 
 
 def load_team_news(team_abbr, year):
-    """In-memory team filter over cached league injuries plus structured ESPN headlines."""
-    inj_res = load_league_injuries(year)
+    """In-memory team filter over cached league injuries plus structured ESPN headlines.
+
+    Fetches league injuries and team headlines concurrently via a bounded two-worker
+    ThreadPoolExecutor with Streamlit ScriptRunContext attached when available.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+    except ImportError:
+        add_script_run_ctx = None
+        get_script_run_ctx = None
+
+    ctx = get_script_run_ctx() if get_script_run_ctx is not None else None
+
+    def _run_with_ctx(fn, *args):
+        if ctx is not None and add_script_run_ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        return fn(*args)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        inj_future = executor.submit(_run_with_ctx, load_league_injuries, year)
+        news_future = executor.submit(_run_with_ctx, load_team_headlines, team_abbr)
+        inj_res = inj_future.result()
+        news_res = news_future.result()
+
     if inj_res.is_error:
         injuries_payload = feed_error(
             [],
@@ -1262,7 +1287,6 @@ def load_team_news(team_abbr, year):
         else:
             injuries_payload = feed_empty([], source=inj_res.source)
 
-    news_res = load_team_headlines(team_abbr)
     news_payload = FeedResult(
         data=list(news_res.data) if news_res.data else [],
         status=news_res.status,
@@ -1564,6 +1588,36 @@ def get_live_game_data(team_abbr, week_num):
     return feed_empty(None, source=source)
 
 
+def fetch_live_matchup_feeds(lat, lon, roof_type, team_abbr, week_num):
+    """Fetch live stadium weather and ESPN live game data concurrently.
+
+    Uses a bounded two-worker ThreadPoolExecutor with Streamlit ScriptRunContext
+    attached to worker threads when available.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+    except ImportError:
+        add_script_run_ctx = None
+        get_script_run_ctx = None
+
+    ctx = get_script_run_ctx() if get_script_run_ctx is not None else None
+
+    def _run_with_ctx(fn, *args):
+        if ctx is not None and add_script_run_ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        return fn(*args)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        weather_future = executor.submit(
+            _run_with_ctx, get_live_stadium_weather, lat, lon, roof_type
+        )
+        live_future = executor.submit(_run_with_ctx, get_live_game_data, team_abbr, week_num)
+        return weather_future.result(), live_future.result()
+
+
 def safe_progress_val(prob_pct):
     try:
         val = float(prob_pct) / 100.0
@@ -1608,15 +1662,11 @@ def load_live_rosters_and_meta():
         LookupError,
         TypeError,
     ) as exc:
-        import traceback
-
-        traceback.print_exc()
-        detail = str(exc).strip().replace("\n", " ")[:240]
         return feed_error(
             (pd.DataFrame(), {}),
-            error_message=f"Yahoo Fantasy roster feed error ({type(exc).__name__}): {detail}"
-            if detail
-            else f"Yahoo Fantasy roster feed error ({type(exc).__name__}).",
+            error_message=(
+                f"Yahoo Fantasy roster feed is temporarily unavailable ({type(exc).__name__})."
+            ),
             source=source,
         )
 

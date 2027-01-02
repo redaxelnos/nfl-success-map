@@ -31,6 +31,12 @@ def load_app_functions():
         "load_league_injuries",
         "load_team_headlines",
         "load_team_news",
+        "_build_weather_metrics",
+        "_parse_nws_wind_mph",
+        "_resolve_nws_hourly_url",
+        "_fetch_open_meteo_current",
+        "_fetch_nws_current",
+        "_fetch_live_stadium_weather_cached",
         "get_live_stadium_weather",
         "fetch_espn_scoreboard",
         "get_live_game_data",
@@ -67,6 +73,7 @@ def load_app_functions():
         "os": os,
         "math": math,
         "datetime": datetime,
+        "time": time,
         "pd": pd,
         "requests": requests,
         "st": st,
@@ -225,7 +232,8 @@ def test_decorator_configuration():
     assert get_cache_ttls(funcs["load_league_injuries"]) == [3600]
     assert get_cache_ttls(funcs["_load_nflverse_weekly_stats"]) == [3600]
     assert get_cache_ttls(funcs["load_team_headlines"]) == [3600]
-    assert get_cache_ttls(funcs["get_live_stadium_weather"]) == [900]
+    assert get_cache_ttls(funcs["_fetch_live_stadium_weather_cached"]) == [900]
+    assert get_cache_ttls(funcs["get_live_stadium_weather"]) == []
     # fetch_espn_scoreboard must have exactly ONE @st.cache_data(ttl=30) decorator
     assert get_cache_ttls(funcs["fetch_espn_scoreboard"]) == [30]
 

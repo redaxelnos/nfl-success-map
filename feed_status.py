@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -23,6 +24,10 @@ ADJUSTED_RANKINGS_COLUMNS: list[str] = [
     "BasePlayoff",
     "adjusted_playoff",
 ]
+
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_PLAIN_NEGATIVE_NUMBER_RE = re.compile(r"-\d+(?:\.\d+)?")
+_EMBEDDED_NEWLINE_FORMULA_RE = re.compile(r"(\r\n|\r|\n)(?=[ ]*[=+\-@\t\r])")
 
 
 @dataclass(frozen=True)
@@ -62,6 +67,45 @@ def feed_error(data: Any, error_message: str, source: str = "") -> FeedResult:
     return FeedResult(data=data, status="error", error_message=error_message, source=source)
 
 
+def sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula triggers in CSV string cells.
+
+    Non-string values (such as ``int``, ``float``, ``None``, ``NaN``, and
+    ``pd.NA``) and plain negative numeric strings (such as ``"-3.5"``) are
+    preserved unchanged so numeric columns and negative spreads remain
+    uncorrupted in exported CSV files.
+    """
+    if not isinstance(value, str) or not value:
+        return value
+
+    sanitized = _EMBEDDED_NEWLINE_FORMULA_RE.sub(r"\1'", value)
+
+    if _PLAIN_NEGATIVE_NUMBER_RE.fullmatch(sanitized):
+        return sanitized
+
+    stripped_spaces = sanitized.lstrip(" ")
+    stripped_ws = sanitized.lstrip()
+    if (
+        sanitized.startswith(CSV_FORMULA_PREFIXES)
+        or (stripped_spaces and stripped_spaces.startswith(CSV_FORMULA_PREFIXES))
+        or (stripped_ws and stripped_ws.startswith(CSV_FORMULA_PREFIXES))
+    ):
+        return f"'{sanitized}"
+
+    return sanitized
+
+
+def sanitize_dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of ``df`` with string cells and headers neutralized for CSV export."""
+    sanitized = df.copy()
+    sanitized.columns = [sanitize_csv_cell(col) for col in sanitized.columns]
+    for col in sanitized.columns:
+        dtype = sanitized[col].dtype
+        if pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype):
+            sanitized[col] = sanitized[col].map(sanitize_csv_cell)
+    return sanitized
+
+
 def build_weekly_slate_csv(filtered_slate: pd.DataFrame) -> bytes:
     """Serialize the filtered weekly slate DataFrame to UTF-8 CSV using DISPLAY_COLUMNS."""
     if filtered_slate is None or filtered_slate.empty:
@@ -73,7 +117,7 @@ def build_weekly_slate_csv(filtered_slate: pd.DataFrame) -> bytes:
             if col not in export_df.columns:
                 export_df[col] = pd.NA
         export_df = export_df[DISPLAY_COLUMNS]
-    return export_df.to_csv(index=False).encode("utf-8")
+    return sanitize_dataframe_for_csv(export_df).to_csv(index=False).encode("utf-8")
 
 
 def build_adjusted_rankings_csv(df_teams: pd.DataFrame) -> bytes:
@@ -83,7 +127,7 @@ def build_adjusted_rankings_csv(df_teams: pd.DataFrame) -> bytes:
     else:
         ordered_cols = [col for col in ADJUSTED_RANKINGS_COLUMNS if col in df_teams.columns]
         export_df = df_teams[ordered_cols].copy()
-    return export_df.to_csv(index=False).encode("utf-8")
+    return sanitize_dataframe_for_csv(export_df).to_csv(index=False).encode("utf-8")
 
 
 def build_scenario_payload(

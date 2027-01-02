@@ -21,6 +21,7 @@ from a11y_helpers import (
     create_accessible_team_marker,
 )
 from nfl_utils import clean_abbr
+from power_rankings import TEAM_CONF, TEAM_DIV
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_PATH = REPO_ROOT / "app.py"
@@ -94,6 +95,8 @@ def _load_cached_app_helpers():
         "pd": pd,
         "st": st,
         "clean_abbr": clean_abbr,
+        "TEAM_CONF": TEAM_CONF,
+        "TEAM_DIV": TEAM_DIV,
         "DEFAULT_MAP_ACCESSIBLE_TITLE": DEFAULT_MAP_ACCESSIBLE_TITLE,
         "add_map_a11y_attributes": add_map_a11y_attributes,
         "create_accessible_team_marker": create_accessible_team_marker,
