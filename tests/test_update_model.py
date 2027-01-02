@@ -128,8 +128,8 @@ def test_spread_sign_alignment_and_null_home_edge():
     )
     assert lined["model_margin"].corr(lined["market_margin"]) > 0.7
     np.testing.assert_allclose(
-        lined["home_edge"].values,
-        (lined["model_margin"] - lined["market_margin"]).values,
+        lined["home_edge"].to_numpy(),
+        (lined["model_margin"] - lined["market_margin"]).to_numpy(),
         atol=1e-9,
     )
 
@@ -318,8 +318,8 @@ def test_csv_artifacts_schema_and_sanity():
     assert len(with_line) > 0
     assert with_line["model_margin"].corr(with_line["market_margin"]) > 0.5
     np.testing.assert_allclose(
-        with_line["home_edge"].values,
-        (with_line["model_margin"] - with_line["market_margin"]).values,
+        with_line["home_edge"].to_numpy(),
+        (with_line["model_margin"] - with_line["market_margin"]).to_numpy(),
         atol=1e-6,
     )
 

@@ -12,10 +12,12 @@ select = [
     "B",
     "BLE",
     "C4",
+    "PD011",
     "PERF",
     "RUF",
     "S110",
     "S112",
+    "UP",
 ]
 
 [tool.ruff.format]

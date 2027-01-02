@@ -1988,14 +1988,12 @@ def get_pipeline_freshness_label(manifest_file="data_manifest.json", metrics_df=
     """Resolve true pipeline freshness from data_manifest.json, falling back to model_metrics.csv date."""
     if os.path.exists(manifest_file):
         try:
-            with open(manifest_file, "r", encoding="utf-8") as mf:
+            with open(manifest_file, encoding="utf-8") as mf:
                 manifest = json.load(mf)
             raw_ts = manifest.get("last_run_utc")
             if raw_ts:
                 parsed_ts = datetime.datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
-                formatted_ts = parsed_ts.astimezone(datetime.timezone.utc).strftime(
-                    "%b %d, %Y %H:%M UTC"
-                )
+                formatted_ts = parsed_ts.astimezone(datetime.UTC).strftime("%b %d, %Y %H:%M UTC")
                 latest_week = manifest.get("latest_completed_week")
                 if latest_week is not None and int(latest_week) > 0:
                     return f"Last Pipeline Run: {formatted_ts} (Through Week {int(latest_week)})"
@@ -2867,9 +2865,9 @@ df_teams["adjusted_playoff"] = df_teams.apply(
     lambda row: calculate_adjusted_playoff(row, selected_abbr, inj_val, active_wea_val, trv_val),
     axis=1,
 )
-current_adjusted_score = df_teams.loc[df_teams["abbr"] == selected_abbr, "adjusted_playoff"].values[
-    0
-]
+current_adjusted_score = df_teams.loc[
+    df_teams["abbr"] == selected_abbr, "adjusted_playoff"
+].to_numpy()[0]
 with st.sidebar.container(border=True):
     st.metric("🎯 Adjusted Playoff Odds", f"{current_adjusted_score}%")
 st.sidebar.download_button(
