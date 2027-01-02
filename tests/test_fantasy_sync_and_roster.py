@@ -896,6 +896,7 @@ def test_app_sleeper_sync_and_bulk_import_end_to_end(monkeypatch):
     ):
         # 1. Switch to Sleeper Sync without any Yahoo secrets and sync a live league
         at = AppTest.from_file(str(repo_root / "app.py"), default_timeout=30)
+        at.session_state["active_view"] = "Fantasy Manager"
         at.session_state["fantasy_roster_mode"] = "sleeper"
         at.session_state["fantasy_mode_switcher"] = "sleeper"
         at.session_state["sleeper_active_username"] = "sleeper_hero"
@@ -906,6 +907,7 @@ def test_app_sleeper_sync_and_bulk_import_end_to_end(monkeypatch):
 
         # 2. Invalid Sleeper username shows inline warning and recovery buttons without crashing
         at_err = AppTest.from_file(str(repo_root / "app.py"), default_timeout=30)
+        at_err.session_state["active_view"] = "Fantasy Manager"
         at_err.session_state["fantasy_roster_mode"] = "sleeper"
         at_err.session_state["fantasy_mode_switcher"] = "sleeper"
         at_err.session_state["sleeper_active_username"] = "missing_user"
@@ -916,6 +918,7 @@ def test_app_sleeper_sync_and_bulk_import_end_to_end(monkeypatch):
 
         # 3. Bulk paste import inside Manual Roster Builder populates manual_roster_entries
         at_bulk = AppTest.from_file(str(repo_root / "app.py"), default_timeout=30)
+        at_bulk.session_state["active_view"] = "Fantasy Manager"
         at_bulk.session_state["fantasy_roster_mode"] = "manual"
         at_bulk.session_state["fantasy_mode_switcher"] = "manual"
         at_bulk.run()
@@ -1077,6 +1080,7 @@ def test_app_bulk_import_rejects_oversized_and_truncates_unmatched_warnings(monk
     with patch("pandas.read_csv", side_effect=fake_read_csv):
         # 1. Oversized line count shows user-facing warning without crashing or modifying roster
         at_over = AppTest.from_file(str(repo_root / "app.py"), default_timeout=30)
+        at_over.session_state["active_view"] = "Fantasy Manager"
         at_over.session_state["fantasy_roster_mode"] = "manual"
         at_over.session_state["fantasy_mode_switcher"] = "manual"
         at_over.run()
@@ -1093,6 +1097,7 @@ def test_app_bulk_import_rejects_oversized_and_truncates_unmatched_warnings(monk
 
         # 2. Unmatched preview truncates to MAX_UNMATCHED_PREVIEW with (+N more) summary
         at_trunc = AppTest.from_file(str(repo_root / "app.py"), default_timeout=30)
+        at_trunc.session_state["active_view"] = "Fantasy Manager"
         at_trunc.session_state["fantasy_roster_mode"] = "manual"
         at_trunc.session_state["fantasy_mode_switcher"] = "manual"
         at_trunc.run()

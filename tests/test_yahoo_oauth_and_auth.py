@@ -66,13 +66,17 @@ def _mock_offline_network():
     )
 
 
-def _run_apptest_in_workdir(workdir, secrets_dict=None, mock_user=None):
+def _run_apptest_in_workdir(
+    workdir, secrets_dict=None, mock_user=None, active_view="Fantasy Manager"
+):
     prev_cwd = os.getcwd()
     prev_umask = os.umask(0o022)
     os.chdir(workdir)
     try:
         st.cache_data.clear()
         at = AppTest.from_file(APP_PATH, default_timeout=30)
+        if active_view is not None:
+            at.session_state["active_view"] = active_view
         if secrets_dict is not None:
             for key, val in secrets_dict.items():
                 at.secrets[key] = val
@@ -186,9 +190,18 @@ class TestAppSecretsAndLeagueAuthGate:
 
             # Public sections remain visible and unauthenticated visitors default to Demo Roster
             assert any("Official NFL Schedule" in t.value for t in at.title)
-            assert any("Model Calibration & Accuracy Audit" in h.value for h in at.header)
             assert at.session_state["fantasy_roster_mode"] == "demo"
             assert not any("Force Real-Time Sync" in (b.label or "") for b in at.button)
+
+            # Model Performance view remains publicly accessible without auth
+            at_perf = _run_apptest_in_workdir(
+                tmp_path,
+                secrets_dict={"yahoo": MOCK_YAHOO_CREDS},
+                active_view="Model Performance",
+            )
+            assert not at_perf.exception
+            assert any("Model Calibration & Accuracy Audit" in h.value for h in at_perf.header)
+            mock_fetch.assert_not_called()
 
             # Switching to locked Live Yahoo Sync displays the auth gate and all three fallback buttons
             at.session_state["fantasy_roster_mode"] = "yahoo"
