@@ -2077,6 +2077,136 @@ def _compute_spread_edge(
     }
 
 
+def _compute_matchup_context(
+    *,
+    has_matchup,
+    selected_week,
+    selected_abbr,
+    selected_team,
+    home_abbr,
+    away_abbr,
+    is_home,
+    opp_name,
+    loc,
+    venue_name,
+    dest_surface,
+    dest_roof,
+    travel_distance_miles,
+    actual_away_flight,
+    hfa_points,
+    away_team_name,
+    away_usual_surface,
+    away_usual_roof,
+    team_dict,
+    official_schedule,
+    inj_val,
+    wea_val,
+    trv_val,
+    apply_live_weather,
+    weather_available,
+    live_weather,
+    weather_affects_matchup,
+    ml_file="weekly_predictions.csv",
+    default_win_prob=50.0,
+):
+    ctx = {
+        "has_game": False,
+        "opp_name": opp_name,
+        "loc": loc,
+        "venue_name": venue_name,
+        "dest_surface": dest_surface,
+        "dest_roof": dest_roof,
+        "travel_distance_miles": travel_distance_miles,
+        "live_weather": live_weather,
+        "weather_affects_matchup": weather_affects_matchup,
+        "away_team_name": away_team_name,
+        "away_usual_surface": away_usual_surface,
+        "away_usual_roof": away_usual_roof,
+        "used_ml": False,
+        "win_prob": default_win_prob,
+        "spread_edge": None,
+    }
+    if not has_matchup:
+        return ctx
+
+    used_ml = False
+    raw_home_prob = 0.50
+    game_match = pd.DataFrame()
+
+    ml_mtime = _get_file_mtime_ns(ml_file)
+    if ml_mtime is not None:
+        try:
+            ml_df = load_weekly_predictions_csv(ml_file, ml_mtime)
+            game_match = ml_df[
+                (ml_df["week"] == selected_week)
+                & (ml_df["home_team"] == home_abbr)
+                & (ml_df["away_team"] == away_abbr)
+            ]
+            if not game_match.empty:
+                raw_home_prob = float(game_match.iloc[0]["home_win_prob"])
+                used_ml = True
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            pd.errors.ParserError,
+            pd.errors.EmptyDataError,
+        ):
+            used_ml = False
+
+    if not used_ml:
+        home_power = float(team_dict.get(home_abbr, {}).get("Rating", 1500))
+        away_power = float(team_dict.get(away_abbr, {}).get("Rating", 1500))
+        diff = (home_power + hfa_points) - away_power
+        raw_home_prob = 1.0 / (10.0 ** (-diff / 400.0) + 1.0)
+
+    raw_home_prob = max(0.01, min(0.99, raw_home_prob))
+    home_log_odds = math.log(raw_home_prob / (1.0 - raw_home_prob))
+
+    _, active_wea_val = resolve_live_weather_state(
+        apply_live_weather,
+        weather_available,
+        live_weather,
+        wea_val,
+    )
+
+    dist_penalty = (
+        (min(actual_away_flight, 3000) / 500.0) * 0.08 * (1.0 + trv_val * 0.15)
+        if actual_away_flight > 0
+        else 0.0
+    )
+    inj_shift = (inj_val * 0.08) if not is_home else -(inj_val * 0.08)
+    wea_shift = (active_wea_val * 0.03) if weather_affects_matchup else 0.0
+
+    net_home_advantage_shift = dist_penalty + inj_shift + wea_shift
+    adj_home_log_odds = home_log_odds + net_home_advantage_shift
+    adj_home_prob = round((1.0 / (1.0 + math.exp(-adj_home_log_odds))) * 100.0, 1)
+    adj_away_prob = round(100.0 - adj_home_prob, 1)
+
+    win_prob = adj_home_prob if is_home else adj_away_prob
+
+    spread_edge = _compute_spread_edge(
+        used_ml,
+        game_match,
+        official_schedule,
+        selected_abbr,
+        is_home,
+        selected_team,
+        opp_name,
+    )
+
+    ctx.update(
+        {
+            "has_game": True,
+            "used_ml": used_ml,
+            "win_prob": win_prob,
+            "spread_edge": spread_edge,
+        }
+    )
+    return ctx
+
+
 def _render_spread_edge_section(
     edge,
     selected_team,
@@ -2578,57 +2708,6 @@ vit_col3, vit_col4 = st.sidebar.columns(2)
 vit_col3.metric("Turnover Margin", to_display)
 vit_col4.metric("Strength of Sched", sos_display)
 st.sidebar.metric("Elo Rating", rating_display)
-st.sidebar.link_button("🎟️ Get Tickets", team_df_row["ticket_link"])
-
-with st.sidebar.expander("🏟️ Stadium & Facility Profile", expanded=False):
-    st.markdown(f"**Venue:** `{team_df_row.get('stadium', 'N/A')}`")
-    st.markdown(f"**Field Surface:** `{team_df_row.get('surface', 'N/A')}`")
-    st.markdown(f"**Roof Type:** `{team_df_row.get('roof', 'N/A')}`")
-    st.markdown(f"**Capacity:** `{safe_int(team_df_row.get('capacity', 0), 0):,} seats`")
-
-with st.sidebar.expander("📰 Live Team Vitals & News", expanded=False):
-    if "team_news_requested" not in st.session_state:
-        st.session_state.team_news_requested = set()
-    news_key = f"{selected_abbr}_{CURRENT_YEAR}"
-    already_loaded = news_key in st.session_state.team_news_requested
-    btn_label = (
-        "🔄 Refresh Team News & Injuries" if already_loaded else "📥 Load Team News & Injuries"
-    )
-    if st.button(btn_label, key=f"load_news_btn_{selected_abbr}"):
-        if already_loaded:
-            load_league_injuries.clear()
-            load_team_headlines.clear()
-        st.session_state.team_news_requested.add(news_key)
-        already_loaded = True
-
-    if already_loaded:
-        with st.spinner(f"Loading injuries & headlines for {st.session_state.selected_team}..."):
-            news_dict = load_team_news(selected_abbr, CURRENT_YEAR)
-        inj_res = news_dict["injuries"]
-        news_res = news_dict["news"]
-        t1, t2 = st.tabs(["🏥 Injuries", "📰 Headlines"])
-        with t1:
-            if inj_res.is_error:
-                st.warning(f"⚠️ {inj_res.source} unavailable: {inj_res.error_message}")
-            elif inj_res.is_empty or not inj_res.data:
-                st.info("No active impact injuries reported for the latest available week.")
-            else:
-                with st.container(height=220):
-                    for item in inj_res.data:
-                        st.markdown(f"- {item}")
-        with t2:
-            if news_res.is_error:
-                st.warning(f"⚠️ {news_res.source} unavailable: {news_res.error_message}")
-            elif news_res.is_empty or not news_res.data:
-                st.info("No breaking team headlines right now.")
-            else:
-                with st.container(height=220):
-                    for item in news_res.data:
-                        st.markdown(f"- {item}")
-    else:
-        st.caption(
-            "Click **Load Team News & Injuries** to fetch live injury reports and headlines on demand."
-        )
 
 st.sidebar.markdown("---")
 ctrl_head_col, ctrl_reset_col = st.sidebar.columns([2, 1])
@@ -2731,132 +2810,37 @@ st.sidebar.download_button(
     key="download_adjusted_rankings_csv",
 )
 
-with st.sidebar.expander("🏈 Official Schedule & Travel Distance", expanded=True):
-    if has_matchup:
-        st.markdown(f"**Opponent:** {opp_name} ({loc})")
-        st.markdown(f"🏟️ **Venue:** `{venue_name}`")
-        st.markdown(f"🌱 **Field Surface:** `{dest_surface}`")
-        st.markdown(
-            f"✈️ **Flight Distance:** `{travel_distance_miles:,.1f} miles`"
-            if travel_distance_miles > 0
-            else "🏠 **No Travel Required**"
-        )
-
-        if weather_available and live_weather is not None:
-            st.markdown(
-                f"🌤️ **Live Stadium Weather:** `{live_weather['temp']}°F | {live_weather['wind']} mph wind | {live_weather['condition']}`"
-            )
-        else:
-            st.warning(
-                f"🌤️ **Live Stadium Weather Unavailable ({weather_res.source}):** {weather_res.error_message}"
-            )
-
-        if away_usual_surface != dest_surface and "Unknown" not in [
-            away_usual_surface,
-            dest_surface,
-        ]:
-            st.caption(
-                f"⚠️ **Surface Change:** The {away_team_name} normally play on {away_usual_surface}, but this game is on {dest_surface}."
-            )
-        if weather_affects_matchup:
-            st.caption(
-                f"❄️ **Weather Exposure:** The {away_team_name} are an indoor/dome team traveling outdoors."
-            )
-        else:
-            st.caption(
-                "Info: **Weather Odds Scope:** Weather penalty has zero effect on matchup win odds unless an indoor/dome away team plays outdoors."
-            )
-
-        ml_file = "weekly_predictions.csv"
-        used_ml = False
-        raw_home_prob = 0.50
-        game_match = pd.DataFrame()
-
-        ml_mtime = _get_file_mtime_ns(ml_file)
-        if ml_mtime is not None:
-            try:
-                ml_df = load_weekly_predictions_csv(ml_file, ml_mtime)
-                game_match = ml_df[
-                    (ml_df["week"] == selected_week)
-                    & (ml_df["home_team"] == home_abbr)
-                    & (ml_df["away_team"] == away_abbr)
-                ]
-                if not game_match.empty:
-                    raw_home_prob = float(game_match.iloc[0]["home_win_prob"])
-                    used_ml = True
-                    st.caption("🤖 *Baseline odds: Machine Learning Pipeline*")
-            except (
-                OSError,
-                ValueError,
-                KeyError,
-                TypeError,
-                pd.errors.ParserError,
-                pd.errors.EmptyDataError,
-            ):
-                used_ml = False
-
-        if not used_ml:
-            home_power = float(team_dict.get(home_abbr, {}).get("Rating", 1500))
-            away_power = float(team_dict.get(away_abbr, {}).get("Rating", 1500))
-            diff = (home_power + hfa_points) - away_power
-            raw_home_prob = 1.0 / (10.0 ** (-diff / 400.0) + 1.0)
-            st.caption("🧮 *Baseline odds: Elo Zero-Sum Engine*")
-
-        raw_home_prob = max(0.01, min(0.99, raw_home_prob))
-        home_log_odds = math.log(raw_home_prob / (1.0 - raw_home_prob))
-
-        _, active_wea_val = resolve_live_weather_state(
-            apply_live_weather,
-            weather_available,
-            live_weather,
-            wea_val,
-        )
-
-        dist_penalty = (
-            (min(actual_away_flight, 3000) / 500.0) * 0.08 * (1.0 + trv_val * 0.15)
-            if actual_away_flight > 0
-            else 0.0
-        )
-        inj_shift = (inj_val * 0.08) if not is_home else -(inj_val * 0.08)
-        wea_shift = (active_wea_val * 0.03) if weather_affects_matchup else 0.0
-
-        net_home_advantage_shift = dist_penalty + inj_shift + wea_shift
-        adj_home_log_odds = home_log_odds + net_home_advantage_shift
-        adj_home_prob = round((1.0 / (1.0 + math.exp(-adj_home_log_odds))) * 100.0, 1)
-        adj_away_prob = round(100.0 - adj_home_prob, 1)
-
-        win_prob = adj_home_prob if is_home else adj_away_prob
-        st.metric(label="Adjusted Matchup Win Likelihood", value=f"{win_prob}%")
-
-        sidebar_spread_edge = _compute_spread_edge(
-            used_ml,
-            game_match,
-            official_schedule,
-            selected_abbr,
-            is_home,
-            st.session_state.selected_team,
-            opp_name,
-        )
-        if sidebar_spread_edge is not None:
-            st.markdown("---")
-            st.markdown("#### 💰 Market Discrepancy & Spread Edge")
-            with st.container():
-                _render_spread_edge_section(
-                    sidebar_spread_edge,
-                    st.session_state.selected_team,
-                    delta_team_label=st.session_state.selected_team,
-                    column_layout=3,
-                    chart_height=150,
-                )
-    else:
-        if schedule_result.is_empty:
-            st.info(
-                f"No regular-season schedule games found for {CURRENT_YEAR}. Use the top sidebar Week selector to inspect Game Tracker and Fantasy projections."
-            )
-        else:
-            st.warning(
-                f"⚠️ **{schedule_result.source} Unavailable:** {schedule_result.error_message} Use the top sidebar Week selector to inspect Game Tracker and Fantasy projections."
-            )
+matchup_ctx = _compute_matchup_context(
+    has_matchup=has_matchup,
+    selected_week=selected_week,
+    selected_abbr=selected_abbr,
+    selected_team=st.session_state.selected_team,
+    home_abbr=home_abbr,
+    away_abbr=away_abbr,
+    is_home=is_home,
+    opp_name=opp_name,
+    loc=loc,
+    venue_name=venue_name,
+    dest_surface=dest_surface,
+    dest_roof=dest_roof,
+    travel_distance_miles=travel_distance_miles,
+    actual_away_flight=actual_away_flight,
+    hfa_points=hfa_points,
+    away_team_name=away_team_name,
+    away_usual_surface=away_usual_surface,
+    away_usual_roof=away_usual_roof,
+    team_dict=team_dict,
+    official_schedule=official_schedule,
+    inj_val=inj_val,
+    wea_val=wea_val,
+    trv_val=trv_val,
+    apply_live_weather=apply_live_weather,
+    weather_available=weather_available,
+    live_weather=live_weather,
+    weather_affects_matchup=weather_affects_matchup,
+    default_win_prob=win_prob,
+)
+win_prob = matchup_ctx["win_prob"]
 
 st.sidebar.download_button(
     label="⬇️ Export What-If Scenario (JSON)",
@@ -2872,7 +2856,7 @@ st.sidebar.download_button(
         apply_live_weather=bool(apply_live_weather and weather_available),
         active_weather_penalty=active_wea_val,
         adjusted_playoff_odds=current_adjusted_score,
-        adjusted_matchup_win_prob=win_prob,
+        adjusted_matchup_win_prob=matchup_ctx["win_prob"],
         weather_available=weather_available,
     ),
     file_name=f"nfl_scenario_{selected_abbr}_w{selected_week}.json",
@@ -2880,40 +2864,6 @@ st.sidebar.download_button(
     width="stretch",
     key="download_what_if_scenario_json",
 )
-
-st.sidebar.markdown("---")
-st.sidebar.subheader(f"📡 Week {selected_week} Game Tracker")
-with st.spinner("Checking live scoreboard..."):
-    live_game_res = get_live_game_data(selected_abbr, selected_week)
-live_data = live_game_res.data if live_game_res.is_ok else None
-if live_data and live_data["status"] == "in":
-    st.sidebar.markdown(f"**{live_data['away_abbr']} @ {live_data['home_abbr']}**")
-    st.sidebar.markdown(f"Live Score: `{live_data['away_score']} - {live_data['home_score']}`")
-    st.sidebar.caption(f"Clock: {live_data['clock']}")
-    current_wp = live_data["wp"] if live_data["wp"] is not None else win_prob
-    st.sidebar.metric(label="In-Game Live Win Probability", value=f"{current_wp}%")
-    st.sidebar.progress(
-        safe_progress_val(current_wp),
-        text=f"In-game win probability: {current_wp}%",
-    )
-    if live_data.get("possession"):
-        st.sidebar.caption(f"Last Play: {live_data['possession']}")
-elif live_data and live_data["status"] == "post":
-    st.sidebar.markdown(f"**{live_data['away_abbr']} @ {live_data['home_abbr']}**")
-    st.sidebar.markdown(f"Final Score: `{live_data['away_score']} - {live_data['home_score']}`")
-    st.sidebar.success("Game Final.")
-else:
-    if live_game_res.is_error:
-        st.sidebar.warning(
-            f"⚠️ **Live Scoreboard Unavailable ({live_game_res.source}):** {live_game_res.error_message}"
-        )
-    else:
-        st.sidebar.info(f"⏳ **Upcoming Matchup:** vs. {opp_name}")
-    st.sidebar.metric(label="Projected Pre-Game Win Likelihood", value=f"{win_prob}%")
-    st.sidebar.progress(
-        safe_progress_val(win_prob),
-        text=f"Projected pre-game win likelihood: {win_prob}%",
-    )
 
 # =====================================================================
 # MATCHUP CONTEXT & FORECAST CALCULATION
@@ -3085,116 +3035,6 @@ if not full_slate_df.empty:
             st.session_state._last_handled_slate_selection = None
 else:
     st.info("`weekly_predictions.csv` was not found or has no predictions for the current season.")
-
-# =====================================================================
-# ALGORITHMIC PERFORMANCE (OUT-OF-TIME BACKTESTED)
-# =====================================================================
-matchup_ctx = {
-    "has_game": False,
-    "opp_name": opp_name,
-    "loc": loc,
-    "venue_name": venue_name,
-    "dest_surface": dest_surface,
-    "dest_roof": dest_roof,
-    "travel_distance_miles": travel_distance_miles,
-    "live_weather": live_weather,
-    "weather_affects_matchup": weather_affects_matchup,
-    "away_team_name": away_team_name,
-    "away_usual_surface": away_usual_surface,
-    "away_usual_roof": away_usual_roof,
-    "used_ml": False,
-    "win_prob": win_prob,
-    "spread_edge": None,
-}
-
-if has_matchup:
-    ml_file = "weekly_predictions.csv"
-    used_ml = False
-    raw_home_prob = 0.50
-    game_match = pd.DataFrame()
-
-    ml_mtime = _get_file_mtime_ns(ml_file)
-    if ml_mtime is not None:
-        try:
-            ml_df = load_weekly_predictions_csv(ml_file, ml_mtime)
-            game_match = ml_df[
-                (ml_df["week"] == selected_week)
-                & (ml_df["home_team"] == home_abbr)
-                & (ml_df["away_team"] == away_abbr)
-            ]
-            if not game_match.empty:
-                raw_home_prob = float(game_match.iloc[0]["home_win_prob"])
-                used_ml = True
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ):
-            used_ml = False
-
-    if not used_ml:
-        home_power = float(team_dict.get(home_abbr, {}).get("Rating", 1500))
-        away_power = float(team_dict.get(away_abbr, {}).get("Rating", 1500))
-        diff = (home_power + hfa_points) - away_power
-        raw_home_prob = 1.0 / (10.0 ** (-diff / 400.0) + 1.0)
-
-    raw_home_prob = max(0.01, min(0.99, raw_home_prob))
-    home_log_odds = math.log(raw_home_prob / (1.0 - raw_home_prob))
-
-    _, active_wea_val = resolve_live_weather_state(
-        apply_live_weather,
-        weather_available,
-        live_weather,
-        wea_val,
-    )
-
-    dist_penalty = (
-        (min(actual_away_flight, 3000) / 500.0) * 0.08 * (1.0 + trv_val * 0.15)
-        if actual_away_flight > 0
-        else 0.0
-    )
-    inj_shift = (inj_val * 0.08) if not is_home else -(inj_val * 0.08)
-    wea_shift = (active_wea_val * 0.03) if weather_affects_matchup else 0.0
-
-    net_home_advantage_shift = dist_penalty + inj_shift + wea_shift
-    adj_home_log_odds = home_log_odds + net_home_advantage_shift
-    adj_home_prob = round((1.0 / (1.0 + math.exp(-adj_home_log_odds))) * 100.0, 1)
-    adj_away_prob = round(100.0 - adj_home_prob, 1)
-
-    win_prob = adj_home_prob if is_home else adj_away_prob
-
-    spread_edge = _compute_spread_edge(
-        used_ml,
-        game_match,
-        official_schedule,
-        selected_abbr,
-        is_home,
-        st.session_state.selected_team,
-        opp_name,
-    )
-
-    matchup_ctx.update(
-        {
-            "has_game": True,
-            "opp_name": opp_name,
-            "loc": loc,
-            "venue_name": venue_name,
-            "dest_surface": dest_surface,
-            "dest_roof": dest_roof,
-            "travel_distance_miles": travel_distance_miles,
-            "live_weather": live_weather,
-            "weather_affects_matchup": weather_affects_matchup,
-            "away_team_name": away_team_name,
-            "away_usual_surface": away_usual_surface,
-            "away_usual_roof": away_usual_roof,
-            "used_ml": used_ml,
-            "win_prob": win_prob,
-            "spread_edge": spread_edge,
-        }
-    )
 
 # =====================================================================
 # TOP-LEVEL TABBED NAVIGATION
@@ -3660,7 +3500,8 @@ with tab_map:
     with col_tracker:
         with st.container(border=True):
             st.markdown(f"### 📡 Week {selected_week} Game Tracker")
-            tab_live_res = get_live_game_data(selected_abbr, selected_week)
+            with st.spinner("Checking live scoreboard..."):
+                tab_live_res = get_live_game_data(selected_abbr, selected_week)
             tab_live_data = tab_live_res.data if tab_live_res.is_ok else None
             if tab_live_data and tab_live_data["status"] == "in":
                 st.markdown(f"**{tab_live_data['away_abbr']} @ {tab_live_data['home_abbr']}**")
@@ -3668,7 +3509,11 @@ with tab_map:
                     f"Live Score: `{tab_live_data['away_score']} - {tab_live_data['home_score']}`"
                 )
                 st.caption(f"Clock: {tab_live_data['clock']}")
-                current_wp = tab_live_data["wp"] if tab_live_data["wp"] is not None else win_prob
+                current_wp = (
+                    tab_live_data["wp"]
+                    if tab_live_data["wp"] is not None
+                    else matchup_ctx["win_prob"]
+                )
                 st.metric(label="In-Game Live Win Probability", value=f"{current_wp}%")
                 render_labeled_progress(
                     safe_progress_val(current_wp),
@@ -3689,10 +3534,12 @@ with tab_map:
                     )
                 else:
                     st.info(f"⏳ **Upcoming Matchup:** vs. {opp_name}")
-                st.metric(label="Projected Pre-Game Win Likelihood", value=f"{win_prob}%")
+                st.metric(
+                    label="Projected Pre-Game Win Likelihood", value=f"{matchup_ctx['win_prob']}%"
+                )
                 render_labeled_progress(
-                    safe_progress_val(win_prob),
-                    text=f"Projected pre-game win likelihood: {win_prob}%",
+                    safe_progress_val(matchup_ctx["win_prob"]),
+                    text=f"Projected pre-game win likelihood: {matchup_ctx['win_prob']}%",
                 )
 
     with col_stadium:
@@ -3708,33 +3555,64 @@ with tab_map:
             )
             st.link_button("🎟️ Get Tickets", team_df_row["ticket_link"])
 
-    # Row 3: Live Team Vitals & News
+    # Row 3: Live Team Vitals & News (on-demand loading)
     with st.container(border=True):
-        st.markdown(f"### 📰 {st.session_state.selected_team} Live Team Vitals & News")
-        news_dict = load_team_news(selected_abbr, CURRENT_YEAR)
-        tab_inj_res = news_dict["injuries"]
-        tab_news_res = news_dict["news"]
-        col_inj, col_news = st.columns(2)
-        with col_inj:
-            st.markdown("**🏥 Injuries**")
-            if tab_inj_res.is_error:
-                st.warning(f"⚠️ {tab_inj_res.source} unavailable: {tab_inj_res.error_message}")
-            elif tab_inj_res.is_empty or not tab_inj_res.data:
-                st.info("No active impact injuries reported for the latest available week.")
-            else:
-                with st.container(height=220):
-                    for item in tab_inj_res.data:
-                        st.markdown(f"- {item}")
-        with col_news:
-            st.markdown("**📰 Headlines**")
-            if tab_news_res.is_error:
-                st.warning(f"⚠️ {tab_news_res.source} unavailable: {tab_news_res.error_message}")
-            elif tab_news_res.is_empty or not tab_news_res.data:
-                st.info("No breaking team headlines right now.")
-            else:
-                with st.container(height=220):
-                    for item in tab_news_res.data:
-                        st.markdown(f"- {item}")
+        if "team_news_requested" not in st.session_state:
+            st.session_state.team_news_requested = set()
+        news_key = f"{selected_abbr}_{CURRENT_YEAR}"
+
+        def _request_team_news(target_key=news_key):
+            if target_key in st.session_state.team_news_requested:
+                load_league_injuries.clear()
+                load_team_headlines.clear()
+            st.session_state.team_news_requested.add(target_key)
+
+        already_loaded = news_key in st.session_state.team_news_requested
+        btn_label = (
+            "🔄 Refresh Team News & Injuries" if already_loaded else "📥 Load Team News & Injuries"
+        )
+
+        news_head_col, news_btn_col = st.columns([3, 1], vertical_alignment="center")
+        news_head_col.markdown(f"### 📰 {st.session_state.selected_team} Live Team Vitals & News")
+        news_btn_col.button(
+            btn_label,
+            key=f"load_news_btn_{selected_abbr}",
+            width="stretch",
+            on_click=_request_team_news,
+        )
+
+        if already_loaded:
+            with st.spinner(
+                f"Loading injuries & headlines for {st.session_state.selected_team}..."
+            ):
+                news_dict = load_team_news(selected_abbr, CURRENT_YEAR)
+            tab_inj_res = news_dict["injuries"]
+            tab_news_res = news_dict["news"]
+            col_inj, col_news = st.columns(2)
+            with col_inj:
+                st.markdown("**🏥 Injuries**")
+                if tab_inj_res.is_error:
+                    st.warning(f"⚠️ {tab_inj_res.source} unavailable: {tab_inj_res.error_message}")
+                elif tab_inj_res.is_empty or not tab_inj_res.data:
+                    st.info("No active impact injuries reported for the latest available week.")
+                else:
+                    with st.container(height=220):
+                        for item in tab_inj_res.data:
+                            st.markdown(f"- {item}")
+            with col_news:
+                st.markdown("**📰 Headlines**")
+                if tab_news_res.is_error:
+                    st.warning(f"⚠️ {tab_news_res.source} unavailable: {tab_news_res.error_message}")
+                elif tab_news_res.is_empty or not tab_news_res.data:
+                    st.info("No breaking team headlines right now.")
+                else:
+                    with st.container(height=220):
+                        for item in tab_news_res.data:
+                            st.markdown(f"- {item}")
+        else:
+            st.caption(
+                "Click **Load Team News & Injuries** to fetch live injury reports and headlines on demand."
+            )
 
 # =====================================================================
 # TAB 2: POWER RANKINGS (32-TEAM ELO LEADERBOARD + EPA TIERS CHART)
