@@ -212,7 +212,17 @@ def test_real_2026_weekly_predictions_matches_verified_ats_and_mae_benchmarks(
 ):
     graded = grade_predictions_ats(real_predictions_df, official_schedule=None, season=2026)
 
-    overall = summarize_ats_performance(graded, min_edge=0.0)
+    # Full-season graded count advances as Week 17+ games complete
+    live_overall = summarize_ats_performance(graded, min_edge=0.0)
+    assert live_overall["games"] >= 240
+    assert (
+        live_overall["wins"] + live_overall["losses"] + live_overall["pushes"]
+        == live_overall["games"]
+    )
+
+    # Immutable Weeks 1-16 ledger must continue matching the verified ATS & MAE benchmarks
+    graded_w16 = graded[graded["week"] <= 16]
+    overall = summarize_ats_performance(graded_w16, min_edge=0.0)
     assert overall["games"] == 240
     assert overall["wins"] == 119
     assert overall["losses"] == 112
@@ -225,7 +235,7 @@ def test_real_2026_weekly_predictions_matches_verified_ats_and_mae_benchmarks(
     assert overall["mae_delta"] < 0
     assert overall["is_small_sample"] is False
 
-    tier_df = build_edge_tier_table(graded)
+    tier_df = build_edge_tier_table(graded_w16)
     assert list(tier_df["Edge Tier"]) == list(MIN_EDGE_THRESHOLDS.keys())
     by_tier = tier_df.set_index("Edge Tier")
 
@@ -247,7 +257,7 @@ def test_real_2026_weekly_predictions_matches_verified_ats_and_mae_benchmarks(
     assert int(by_tier.loc[">= 3.0 pts", "decided_games"]) < SMALL_SAMPLE_THRESHOLD
     assert "Small sample" in str(by_tier.loc[">= 3.0 pts", "Sample Note"])
 
-    badge = format_slate_ats_badge(summarize_ats_performance(graded, min_edge=2.0))
+    badge = format_slate_ats_badge(summarize_ats_performance(graded_w16, min_edge=2.0))
     assert badge == "Season >= 2.0 pts ATS: 33-15 (68.8%, +31.2% ROI)"
 
 
@@ -296,14 +306,15 @@ def test_sign_convention_parity_between_ats_audit_and_slate_board(real_predictio
 
 def test_weekly_ats_trend_and_team_summary(real_predictions_df):
     graded = grade_predictions_ats(real_predictions_df, official_schedule=None, season=2026)
+    overall = summarize_ats_performance(graded, min_edge=0.0)
     trend = build_weekly_ats_trend(graded)
 
-    assert len(trend) == 16
+    assert len(trend) >= 16
     assert list(trend.index[:3]) == ["Wk 01", "Wk 02", "Wk 03"]
-    assert trend["Wins"].sum() == 119
-    assert trend["Losses"].sum() == 112
-    assert trend["Pushes"].sum() == 9
-    expected_final_profit = round(119 * WIN_PROFIT_UNITS_AT_110 - 112, 2)
+    assert trend["Wins"].sum() == overall["wins"]
+    assert trend["Losses"].sum() == overall["losses"]
+    assert trend["Pushes"].sum() == overall["pushes"]
+    expected_final_profit = round(overall["wins"] * WIN_PROFIT_UNITS_AT_110 - overall["losses"], 2)
     assert trend["Cumulative Profit (Units)"].iloc[-1] == pytest.approx(
         expected_final_profit, abs=0.01
     )

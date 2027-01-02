@@ -77,6 +77,41 @@ PBP_COLUMNS = [
 ]
 MANIFEST_FILE = "data_manifest.json"
 
+WEEKLY_PREDICTIONS_COLUMNS = [
+    "game_id",
+    "season",
+    "week",
+    "home_team",
+    "away_team",
+    "home_win_prob",
+    "away_win_prob",
+    "model_margin",
+    "market_margin",
+    "home_edge",
+    "result",
+]
+TEAM_RANKINGS_COLUMNS = [
+    "abbr",
+    "Off",
+    "Def",
+    "TO",
+    "SOS",
+    "Rating",
+    "BasePlayoff",
+    "OffEPA",
+    "DefEPA",
+    "Conf",
+    "Div",
+]
+MODEL_METRICS_COLUMNS = ["accuracy", "brier_score", "log_loss", "date"]
+FEATURE_WEIGHTS_COLUMNS = ["Feature", "Importance"]
+OUTPUT_CSV_SCHEMAS = {
+    "weekly_predictions.csv": WEEKLY_PREDICTIONS_COLUMNS,
+    "team_rankings.csv": TEAM_RANKINGS_COLUMNS,
+    "model_metrics.csv": MODEL_METRICS_COLUMNS,
+    "feature_weights.csv": FEATURE_WEIGHTS_COLUMNS,
+}
+
 TEAM_MODEL_FEATURES = (
     "off_early_pass_epa",
     "off_rush_epa",
@@ -87,6 +122,10 @@ TEAM_MODEL_FEATURES = (
     "def_success",
     "def_explosive",
     "exp_to_margin",
+)
+EXPANDED_TEAM_METRICS = (
+    *TEAM_MODEL_FEATURES,
+    "actual_to_margin",
 )
 
 
@@ -220,6 +259,55 @@ def load_nflverse_pbp(years, pbp_url_template=None):
     return pbp_df
 
 
+def add_pregame_cumulative_features(team_games, cols=EXPANDED_TEAM_METRICS):
+    """Compute strictly pre-game shifted expanding means for historical training rows."""
+    expanded = team_games.sort_values(["season", "week"]).reset_index(drop=True).copy()
+    cols_list = list(cols)
+
+    for c in cols_list:
+        expanded[f"cum_{c}"] = expanded.groupby(["season", "team"])[c].transform(
+            lambda x: x.expanding().mean().shift(1)
+        )
+
+    season_means = expanded.groupby(["season", "team"])[cols_list].mean().reset_index()
+    season_means["season"] += 1
+    season_means = season_means.rename(columns={c: f"prev_{c}" for c in cols_list})
+
+    expanded = pd.merge(expanded, season_means, on=["season", "team"], how="left")
+    for c in cols_list:
+        expanded[f"cum_{c}"] = expanded[f"cum_{c}"].fillna(expanded[f"prev_{c}"]).fillna(0)
+    return expanded
+
+
+def build_latest_team_metrics(team_games, all_teams, ranking_year, cols=EXPANDED_TEAM_METRICS):
+    """Build live team metrics from unshifted completed-game season means.
+
+    Uses ``curr[c].mean()`` across all completed games in ``ranking_year`` so every
+    team's most recent completed game is reflected immediately, falling back to
+    ``prev[c].mean()`` from ``ranking_year - 1`` when ``curr`` is empty (or ``0.0``
+    if neither season has data).
+    """
+    cols_list = list(cols)
+    latest_metrics = {}
+    for t in all_teams:
+        curr = team_games[(team_games["season"] == ranking_year) & (team_games["team"] == t)]
+        if not curr.empty:
+            source = curr
+        else:
+            source = team_games[
+                (team_games["season"] == ranking_year - 1) & (team_games["team"] == t)
+            ]
+
+        if not source.empty:
+            means = source[cols_list].mean()
+            latest_metrics[t] = {
+                c: float(means[c]) if pd.notna(means[c]) else 0.0 for c in cols_list
+            }
+        else:
+            latest_metrics[t] = dict.fromkeys(cols_list, 0.0)
+    return latest_metrics
+
+
 def compute_ranking_year_turnover_margin(raw_pbp, ranking_year):
     """Compute per-team turnover margin for ranking_year without copying unused seasons."""
     to_pbp = raw_pbp[raw_pbp["season"] == ranking_year].copy()
@@ -299,7 +387,7 @@ def extract_feature_weights(team_rating_pipe, team_features=TEAM_EFFICIENCY_FEAT
         base_name = feat.replace("home_", "").replace("away_", "").replace("_", " ").title()
         imp_dict[base_name] = imp_dict.get(base_name, 0.0) + abs(float(w))
     return (
-        pd.DataFrame(list(imp_dict.items()), columns=["Feature", "Importance"])
+        pd.DataFrame(list(imp_dict.items()), columns=FEATURE_WEIGHTS_COLUMNS)
         .sort_values("Importance", ascending=False)
         .reset_index(drop=True)
     )
@@ -611,6 +699,8 @@ def main(backfill=False):
         team_games["off_ints"] + team_games["off_fumbles_lost"]
     )
 
+    cols_to_expand = list(EXPANDED_TEAM_METRICS)
+    team_games = add_pregame_cumulative_features(team_games, cols_to_expand)
     team_games = team_games.sort_values(["season", "week"]).reset_index(drop=True)
 
     cols_to_expand = [
@@ -686,7 +776,7 @@ def main(backfill=False):
     # Extract feature weights from the market-free team efficiency model
     try:
         w_df = extract_feature_weights(team_rating_pipe, team_features)
-        w_df.to_csv("feature_weights.csv", index=False)
+        w_df[FEATURE_WEIGHTS_COLUMNS].to_csv("feature_weights.csv", index=False)
     except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
         print(f"Could not export feature weights: {e}")
 
@@ -716,23 +806,12 @@ def main(backfill=False):
                 m_df = new_metric
         else:
             m_df = new_metric
-        m_df.to_csv(metrics_file, index=False)
+        m_df[MODEL_METRICS_COLUMNS].to_csv(metrics_file, index=False)
 
     # -------------------------------------------------------------------------
     # PART C: POWER RATINGS (MARKET-FREE NEUTRAL-SITE)
     # -------------------------------------------------------------------------
-    latest_metrics = {}
-    for t in all_teams:
-        curr = team_games[(team_games["season"] == ranking_year) & (team_games["team"] == t)]
-        if not curr.empty:
-            latest_metrics[t] = {c: curr[f"cum_{c}"].iloc[-1] for c in cols_to_expand}
-        else:
-            prev = team_games[
-                (team_games["season"] == ranking_year - 1) & (team_games["team"] == t)
-            ]
-            latest_metrics[t] = {
-                c: prev[f"cum_{c}"].iloc[-1] if not prev.empty else 0.0 for c in cols_to_expand
-            }
+    latest_metrics = build_latest_team_metrics(team_games, all_teams, ranking_year, cols_to_expand)
 
     avg_features = X.mean().to_dict()
     ratings = {}
@@ -771,20 +850,9 @@ def main(backfill=False):
             season_games, prob_pipe, margin_pipe, feature_medians, features
         )
 
-        out_cols = [
-            "game_id",
-            "season",
-            "week",
-            "home_team",
-            "away_team",
-            "home_win_prob",
-            "away_win_prob",
-            "model_margin",
-            "market_margin",
-            "home_edge",
-            "result",
+        fresh_preds = season_games[
+            [c for c in WEEKLY_PREDICTIONS_COLUMNS if c in season_games.columns]
         ]
-        fresh_preds = season_games[[c for c in out_cols if c in season_games.columns]]
 
         # IMMUTABLE LEDGER LOGIC: Never overwrite past predictions unless --backfill is passed.
         pred_file = "weekly_predictions.csv"
@@ -792,7 +860,9 @@ def main(backfill=False):
             fresh_preds, sched, pred_file=pred_file, backfill=backfill
         )
 
-        final_preds.to_csv(pred_file, index=False)
+        final_preds[[c for c in WEEKLY_PREDICTIONS_COLUMNS if c in final_preds.columns]].to_csv(
+            pred_file, index=False
+        )
         print("Exported Immutable Prediction Ledger to weekly_predictions.csv.")
 
         # Playoff Seeding & Monte Carlo Simulation
@@ -860,31 +930,12 @@ def main(backfill=False):
     if not rank_df.empty:
         rank_df["Off"] = rank_df["raw_off"].rank(ascending=False, method="min").astype(int)
         rank_df["Def"] = rank_df["raw_def"].rank(ascending=True, method="min").astype(int)
-        rank_df[
-            [
-                "abbr",
-                "Off",
-                "Def",
-                "TO",
-                "SOS",
-                "Rating",
-                "BasePlayoff",
-                "OffEPA",
-                "DefEPA",
-                "Conf",
-                "Div",
-            ]
-        ].to_csv("team_rankings.csv", index=False)
+        rank_df[TEAM_RANKINGS_COLUMNS].to_csv("team_rankings.csv", index=False)
 
     # -------------------------------------------------------------------------
     # PART F: WRITE DATA FRESHNESS MANIFEST
     # -------------------------------------------------------------------------
-    output_files = [
-        "weekly_predictions.csv",
-        "team_rankings.csv",
-        "model_metrics.csv",
-        "feature_weights.csv",
-    ]
+    output_files = list(OUTPUT_CSV_SCHEMAS.keys())
     row_counts = {}
     for filename in output_files:
         if os.path.exists(filename):

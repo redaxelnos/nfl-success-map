@@ -330,21 +330,25 @@ def test_filters_and_summary_counts_update_immediately(real_predictions_df):
 def test_full_season_parity_with_predictions_and_sidebar_math(real_predictions_df):
     slate = build_weekly_slate_df(real_predictions_df, official_schedule=None, season=2026)
 
-    # Concrete Week 17 acceptance checks
+    # Concrete Week 17 acceptance checks (locked completed game + live upcoming line parity)
     bal_cin = slate[slate["game_id"] == "2026_17_BAL_CIN"].iloc[0]
     assert bal_cin["Market Spread"] == "CIN -10.5"
     assert bal_cin["Model Spread"] == "CIN -11.8"
     assert bal_cin["Spread Edge (pts)"] == pytest.approx(1.3, abs=0.05)
     assert bal_cin["Recommended Side"] == "CIN"
 
+    latest_preds = _latest_season_predictions(real_predictions_df, season=2026)
+    ind_cle_src = latest_preds[latest_preds["game_id"] == "2026_17_IND_CLE"].iloc[0]
     ind_cle = slate[slate["game_id"] == "2026_17_IND_CLE"].iloc[0]
-    assert ind_cle["Market Spread"] == "CLE -4.5"
-    assert ind_cle["Model Spread"] == "CLE -4.0"
-    assert ind_cle["Spread Edge (pts)"] == pytest.approx(0.5, abs=0.05)
-    assert ind_cle["Recommended Side"] == "IND"
+    assert ind_cle["Market Spread"] == format_team_spread(
+        "CLE", -float(ind_cle_src["market_margin"])
+    )
+    assert ind_cle["Model Spread"] == format_team_spread("CLE", -float(ind_cle_src["model_margin"]))
+    assert ind_cle["Spread Edge (pts)"] == pytest.approx(
+        round(abs(float(ind_cle_src["home_edge"])), 1), abs=0.05
+    )
 
     # Full-season parity against weekly_predictions.csv home_edge and app.py sidebar formula
-    latest_preds = _latest_season_predictions(real_predictions_df, season=2026)
     published_preds = latest_preds[latest_preds["market_margin"].notna()].copy()
     assert len(published_preds) == 256
 

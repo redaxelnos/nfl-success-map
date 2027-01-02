@@ -36,9 +36,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_PATH = REPO_ROOT / "app.py"
 
 
+LEGACY_TEAM_RANKINGS_COLUMNS = ["abbr", "Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"]
+
+
 def _make_legacy_32_team_df() -> pd.DataFrame:
     """Build a 32-team DataFrame matching the legacy 7-column team_rankings.csv schema."""
-    rankings = pd.read_csv(REPO_ROOT / "team_rankings.csv")
+    rankings = pd.read_csv(REPO_ROOT / "team_rankings.csv")[LEGACY_TEAM_RANKINGS_COLUMNS].copy()
     rankings["team"] = rankings["abbr"].apply(lambda a: f"Team {a}")
     return rankings
 
