@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import csv
 import datetime
 import io
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pandas as pd
 import pytest
 import requests
@@ -30,8 +32,10 @@ from feed_status import (
     feed_empty,
     feed_error,
     feed_ok,
+    sanitize_csv_cell,
+    sanitize_dataframe_for_csv,
 )
-from slate_board import DISPLAY_COLUMNS
+from slate_board import DISPLAY_COLUMNS, build_weekly_slate_df, filter_weekly_slate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_PATH = REPO_ROOT / "app.py"
@@ -450,6 +454,211 @@ def test_what_if_scenario_json_export_schema():
     assert parsed["weather_available"] is False
     assert parsed["adjusted_playoff_odds"] == 78.4
     assert parsed["adjusted_matchup_win_prob"] == 58.2
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("=1+1", "'=1+1"),
+        ("+1+1", "'+1+1"),
+        ("-1+1", "'-1+1"),
+        ("@SUM(1,1)", "'@SUM(1,1)"),
+        ("\t=1+1", "'\t=1+1"),
+        ("\r=1+1", "'\r'=1+1"),
+        ("  =1+1", "'  =1+1"),
+        (" \tKC", "' \tKC"),
+        ("safe\n=1+1", "safe\n'=1+1"),
+        ("safe\r\n  +1+1", "safe\r\n'  +1+1"),
+        ("-3.5", "-3.5"),
+        ("-2", "-2"),
+        ("DEN @ KC", "DEN @ KC"),
+        ("", ""),
+        (-3, -3),
+        (-3.5, -3.5),
+        (None, None),
+    ],
+)
+def test_sanitize_csv_cell_neutralizes_formulas_and_preserves_numbers(raw, expected):
+    assert sanitize_csv_cell(raw) == expected
+
+
+def test_sanitize_csv_cell_preserves_missing_scalars():
+    nan_result = sanitize_csv_cell(np.nan)
+    assert isinstance(nan_result, float) and np.isnan(nan_result)
+    assert sanitize_csv_cell(pd.NA) is pd.NA
+
+
+def test_sanitize_dataframe_for_csv_sanitizes_headers_and_preserves_dtypes():
+    original = pd.DataFrame(
+        {
+            "=Header": pd.Series(["=1+1", None, pd.NA, "Safe"], dtype="object"),
+            "notes": pd.Series(["+1+1", pd.NA, "-3.5", "safe\n=1+1"], dtype="string"),
+            "TO": [-3, -2, 0, 4],
+            "Spread Edge (pts)": [4.5, np.nan, 1.2, 0.0],
+        }
+    )
+    sanitized = sanitize_dataframe_for_csv(original)
+
+    # Original DataFrame is not mutated
+    assert list(original.columns) == ["=Header", "notes", "TO", "Spread Edge (pts)"]
+    assert original["=Header"].iloc[0] == "=1+1"
+
+    assert list(sanitized.columns) == ["'=Header", "notes", "TO", "Spread Edge (pts)"]
+    assert sanitized["'=Header"].iloc[0] == "'=1+1"
+    assert pd.isna(sanitized["'=Header"].iloc[1])
+    assert pd.isna(sanitized["'=Header"].iloc[2])
+    assert sanitized["'=Header"].iloc[3] == "Safe"
+
+    assert sanitized["notes"].iloc[0] == "'+1+1"
+    assert pd.isna(sanitized["notes"].iloc[1])
+    assert sanitized["notes"].iloc[2] == "-3.5"
+    assert sanitized["notes"].iloc[3] == "safe\n'=1+1"
+
+    assert pd.api.types.is_integer_dtype(sanitized["TO"])
+    assert pd.api.types.is_float_dtype(sanitized["Spread Edge (pts)"])
+    assert sanitized["TO"].iloc[0] == -3
+    assert pd.isna(sanitized["Spread Edge (pts)"].iloc[1])
+
+    csv_text = sanitized.to_csv(index=False)
+    rows = list(csv.DictReader(io.StringIO(csv_text)))
+    assert rows[1]["'=Header"] == ""
+    assert rows[2]["'=Header"] == ""
+    assert rows[1]["notes"] == ""
+
+
+def test_weekly_slate_csv_neutralizes_formula_injection_and_preserves_numbers():
+    preds_df = pd.DataFrame(
+        [
+            {
+                "game_id": "2026_01_F1_F2",
+                "week": 1,
+                "home_team": "=1+1",
+                "away_team": "+1+1",
+                "model_margin": 4.5,
+                "market_margin": 2.0,
+                "home_win_prob": 0.654,
+                "away_win_prob": 0.346,
+            },
+            {
+                "game_id": "2026_01_F3_F4",
+                "week": 1,
+                "home_team": "@SUM(1,1)",
+                "away_team": "safe\n=1+1",
+                "model_margin": -1.5,
+                "market_margin": 1.0,
+                "home_win_prob": 0.421,
+                "away_win_prob": 0.579,
+            },
+        ]
+    )
+    slate_df = build_weekly_slate_df(preds_df, official_schedule=None, season=2026)
+    filtered = filter_weekly_slate(slate_df, week=1)
+    # Add extra rows testing leading space, leading tab, minus formula, plain negative string, and missing values
+    extra = pd.DataFrame(
+        [
+            {
+                "Matchup": "  =1+1",
+                "Market Spread": "-3.5",
+                "Model Spread": "-1+1",
+                "Spread Edge (pts)": 3.5,
+                "Recommended Side": "\t=1+1",
+                "Home Win %": 60.0,
+                "Away Win %": 40.0,
+                "Line Status": pd.NA,
+            }
+        ]
+    )
+    combined = pd.concat([filtered[DISPLAY_COLUMNS], extra], ignore_index=True)
+
+    slate_csv = build_weekly_slate_csv(combined).decode("utf-8")
+    rows = list(csv.DictReader(io.StringIO(slate_csv)))
+    assert list(rows[0].keys()) == DISPLAY_COLUMNS
+
+    by_status_or_matchup = {r["Matchup"]: r for r in rows}
+    first = by_status_or_matchup["'+1+1 @ =1+1"]
+    assert first["Market Spread"].startswith("'=1+1")
+    assert first["Model Spread"].startswith("'=1+1")
+    assert first["Recommended Side"] == "'=1+1"
+    assert float(first["Spread Edge (pts)"]) == pytest.approx(2.5)
+
+    second = by_status_or_matchup["safe\n'=1+1 @ @SUM(1,1)"]
+    assert second["Market Spread"].startswith("'@SUM(1,1)")
+    assert second["Model Spread"].startswith("'@SUM(1,1)")
+    assert second["Recommended Side"] == "safe\n'=1+1"
+
+    third = by_status_or_matchup["'  =1+1"]
+    assert third["Market Spread"] == "-3.5"
+    assert third["Model Spread"] == "'-1+1"
+    assert third["Recommended Side"] == "'\t=1+1"
+    assert third["Line Status"] == ""
+    assert float(third["Spread Edge (pts)"]) == pytest.approx(3.5)
+
+    # Empty DataFrame still yields valid UTF-8 header row
+    empty_csv = build_weekly_slate_csv(pd.DataFrame()).decode("utf-8").strip()
+    assert empty_csv == ",".join(DISPLAY_COLUMNS)
+
+
+def test_adjusted_rankings_csv_neutralizes_formula_injection_and_preserves_numbers():
+    df_teams = pd.DataFrame(
+        [
+            {
+                "abbr": "=1+1",
+                "team": "+1+1",
+                "Off": 1,
+                "Def": 3,
+                "TO": -3,
+                "SOS": "-3.5",
+                "Rating": 1525.4,
+                "BasePlayoff": 72.5,
+                "adjusted_playoff": 68.4,
+            },
+            {
+                "abbr": "@SUM(1,1)",
+                "team": "safe\n=1+1",
+                "Off": 4,
+                "Def": 2,
+                "TO": -2,
+                "SOS": "-1+1",
+                "Rating": 1490.0,
+                "BasePlayoff": 50.0,
+                "adjusted_playoff": 48.2,
+            },
+            {
+                "abbr": "  =1+1",
+                "team": "\t=1+1",
+                "Off": 8,
+                "Def": 9,
+                "TO": 5,
+                "SOS": None,
+                "Rating": 1450.0,
+                "BasePlayoff": 35.0,
+                "adjusted_playoff": 31.0,
+            },
+        ]
+    )
+
+    rankings_csv = build_adjusted_rankings_csv(df_teams).decode("utf-8")
+    rows = list(csv.DictReader(io.StringIO(rankings_csv)))
+    assert list(rows[0].keys()) == ADJUSTED_RANKINGS_COLUMNS
+
+    assert rows[0]["abbr"] == "'=1+1"
+    assert rows[0]["team"] == "'+1+1"
+    assert rows[0]["TO"] == "-3"
+    assert rows[0]["SOS"] == "-3.5"
+    assert float(rows[0]["adjusted_playoff"]) == pytest.approx(68.4)
+
+    assert rows[1]["abbr"] == "'@SUM(1,1)"
+    assert rows[1]["team"] == "safe\n'=1+1"
+    assert rows[1]["TO"] == "-2"
+    assert rows[1]["SOS"] == "'-1+1"
+
+    assert rows[2]["abbr"] == "'  =1+1"
+    assert rows[2]["team"] == "'\t=1+1"
+    assert rows[2]["SOS"] == ""
+
+    # Empty DataFrame still yields valid UTF-8 header row
+    empty_csv = build_adjusted_rankings_csv(pd.DataFrame()).decode("utf-8").strip()
+    assert empty_csv == ",".join(ADJUSTED_RANKINGS_COLUMNS)
 
 
 # ---------------------------------------------------------------------
