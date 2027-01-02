@@ -167,14 +167,7 @@ def test_resolve_map_tiles_reads_from_streamlit_secrets_and_handles_missing_secr
     assert ns_broken["resolve_map_tiles"]() == ("CartoDB positron", None)
 
 
-def test_apptest_offline_rendered_map_has_no_credential_query_params(monkeypatch):
-    monkeypatch.delenv("TILE_PROXY_URL", raising=False)
-    captured_maps = []
-
-    def fake_st_folium(fig, *args, **kwargs):
-        captured_maps.append(fig)
-        return {}
-
+def _build_fake_fantasy_module():
     fake_fantasy_module = types.ModuleType("fantasy_pipeline")
     fake_fantasy_module.fetch_complete_fantasy_state = lambda *args, **kwargs: (
         _ for _ in ()
@@ -201,6 +194,34 @@ def test_apptest_offline_rendered_map_has_no_credential_query_params(monkeypatch
         "K": 1,
         "DEF": 1,
     }
+    fake_fantasy_module.SLEEPER_SLOT_MAP = {
+        "QB": "QB",
+        "RB": "RB",
+        "WR": "WR",
+        "TE": "TE",
+        "FLEX": "W/R/T",
+        "SUPER_FLEX": "S-FLEX",
+        "K": "K",
+        "DEF": "DEF",
+        "BN": "BN",
+        "IR": "IR",
+    }
+    fake_fantasy_module.extract_sleeper_league_settings = lambda *args, **kwargs: dict(
+        fake_fantasy_module.DEFAULT_LEAGUE_SETTINGS
+    )
+    fake_fantasy_module.normalize_sleeper_injury_status = lambda status: str(status or "Healthy")
+    return fake_fantasy_module
+
+
+def test_apptest_offline_rendered_map_has_no_credential_query_params(monkeypatch):
+    monkeypatch.delenv("TILE_PROXY_URL", raising=False)
+    captured_maps = []
+
+    def fake_st_folium(fig, *args, **kwargs):
+        captured_maps.append(fig)
+        return {}
+
+    fake_fantasy_module = _build_fake_fantasy_module()
 
     mock_response = MagicMock()
     mock_response.status_code = 503
@@ -220,3 +241,82 @@ def test_apptest_offline_rendered_map_has_no_credential_query_params(monkeypatch
     assert captured_maps, "Expected st_folium to be called with a folium.Map object"
     rendered_html = captured_maps[0].get_root().render()
     _assert_no_embedded_credentials(rendered_html)
+
+
+@pytest.mark.parametrize(
+    ("env_key", "fake_secrets"),
+    [
+        ("STITCH_TEST_CARTO_KEY_MARKER", {}),
+        (None, {"CARTO_API_KEY": "STITCH_TEST_CARTO_KEY_MARKER"}),
+        (None, {"carto": {"api_key": "STITCH_TEST_CARTO_KEY_MARKER"}}),
+        (None, {"carto": {"key": "STITCH_TEST_CARTO_KEY_MARKER"}}),
+        (None, {"carto": {"CARTO_API_KEY": "STITCH_TEST_CARTO_KEY_MARKER"}}),
+    ],
+)
+@pytest.mark.parametrize(
+    "proxy_url",
+    [
+        None,
+        "https://tiles.example.com/carto/{z}/{x}/{y}.png?key=secret123",
+    ],
+)
+def test_resolve_map_tiles_never_embeds_carto_api_key(
+    monkeypatch, env_key, fake_secrets, proxy_url
+):
+    if env_key is None:
+        monkeypatch.delenv("CARTO_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("CARTO_API_KEY", env_key)
+
+    if proxy_url is None:
+        monkeypatch.delenv("TILE_PROXY_URL", raising=False)
+    else:
+        monkeypatch.setenv("TILE_PROXY_URL", proxy_url)
+
+    ns = _load_map_helpers(fake_secrets=fake_secrets)
+    assert ns["resolve_map_tiles"]() == ("CartoDB positron", None)
+
+    fig = ns["build_nfl_map"](SAMPLE_MARKERS)
+    rendered_html = fig.get_root().render()
+    tile_urls = _assert_no_embedded_credentials(rendered_html)
+    assert tile_urls and all("STITCH_TEST_CARTO_KEY_MARKER" not in u for u in tile_urls)
+    assert "STITCH_TEST_CARTO_KEY_MARKER" not in rendered_html
+
+
+def test_apptest_offline_ignores_carto_api_key_in_env_and_secrets(monkeypatch):
+    marker = "STITCH_TEST_CARTO_KEY_MARKER"
+    monkeypatch.delenv("TILE_PROXY_URL", raising=False)
+    monkeypatch.setenv("CARTO_API_KEY", marker)
+    captured_maps = []
+
+    def fake_st_folium(fig, *args, **kwargs):
+        captured_maps.append(fig)
+        return {}
+
+    fake_fantasy_module = _build_fake_fantasy_module()
+
+    mock_response = MagicMock()
+    mock_response.status_code = 503
+    mock_response.json.return_value = {}
+
+    fake_secrets = {
+        "CARTO_API_KEY": marker,
+        "carto": {"api_key": marker, "key": marker, "CARTO_API_KEY": marker},
+    }
+
+    with (
+        patch.dict(sys.modules, {"fantasy_pipeline": fake_fantasy_module}),
+        patch("streamlit.secrets", fake_secrets),
+        patch("streamlit_folium.st_folium", side_effect=fake_st_folium),
+        patch("a11y_helpers.st_folium", side_effect=fake_st_folium),
+        patch("requests.get", return_value=mock_response),
+    ):
+        at = AppTest.from_file(str(APP_PATH), default_timeout=30)
+        at.run()
+
+    assert not at.exception, f"AppTest raised unexpected exceptions: {at.exception}"
+    assert captured_maps, "Expected st_folium to be called with a folium.Map object"
+    rendered_html = captured_maps[0].get_root().render()
+    tile_urls = _assert_no_embedded_credentials(rendered_html)
+    assert tile_urls and all(marker not in u for u in tile_urls)
+    assert marker not in rendered_html
