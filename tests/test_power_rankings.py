@@ -50,7 +50,7 @@ def _make_epa_32_team_df() -> pd.DataFrame:
     """Build a 32-team DataFrame with the expanded 11-column schema including OffEPA/DefEPA."""
     df = _make_legacy_32_team_df()
     df["OffEPA"] = ((33 - df["Off"]) / 100.0) - 0.16
-    df["DefEPA"] = 0.36 + (df["Def"] / 200.0)
+    df["DefEPA"] = (df["Def"] - 16.5) / 100.0
     df["Conf"] = df["abbr"].map(TEAM_CONF)
     df["Div"] = df["abbr"].map(TEAM_DIV)
     df["adjusted_playoff"] = df["BasePlayoff"]
@@ -185,9 +185,16 @@ def test_epa_tiers_chart_spec_epa_mode_wcag_contrast_and_accessibility(theme):
     assert used_epa is True
     assert len(table_df) == 16
     assert "Off EPA/Play" in table_df.columns
-    assert "Def Success Rate" in table_df.columns
+    assert "Def EPA/Play Allowed" in table_df.columns
+    assert "Def Success Rate" not in table_df.columns
     assert "AFC" in caption and "NFC" in caption
+    assert "Offensive EPA per Play" in caption
+    assert "Defensive EPA per Play Allowed" in caption
+    assert "Success Rate" not in caption
+    assert "Early-Down Pass" not in caption
     assert "Offensive vs. Defensive EPA Tiers" in summary
+    assert "Off EPA/Play" in summary
+    assert "Def EPA/Play Allowed" in summary
 
     layers = spec["layer"]
     # Reference lines present (vertical + horizontal dashed rules)
@@ -216,6 +223,13 @@ def test_epa_tiers_chart_spec_epa_mode_wcag_contrast_and_accessibility(theme):
         for layer in layers
         if layer["mark"]["type"] == "point" and layer["mark"].get("filled")
     )
+    assert point_layer["encoding"]["x"]["title"] == "Offensive EPA / Play (Higher = Better)"
+    assert point_layer["encoding"]["y"]["title"] == "Defensive EPA / Play Allowed (Lower = Better)"
+    tooltip_by_field = {t["field"]: t for t in point_layer["encoding"]["tooltip"]}
+    assert tooltip_by_field["x_val"]["title"] == "Off EPA/Play"
+    assert tooltip_by_field["x_val"]["format"] == "+.3f"
+    assert tooltip_by_field["y_val"]["title"] == "Def EPA/Play Allowed"
+    assert tooltip_by_field["y_val"]["format"] == "+.3f"
     palette = point_layer["encoding"]["color"]["scale"]["range"]
     shapes = point_layer["encoding"]["shape"]["scale"]["range"]
     assert len(set(shapes)) == 2
