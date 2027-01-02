@@ -736,15 +736,15 @@ def test_apptest_degraded_feeds_show_warnings_and_disable_weather_checkbox(monke
         news_btns[0].click().run()
         assert not at.exception
 
-    # Warning banners appear across degraded feeds
+    # Warning banners appear across degraded Matchup Map feeds (without eager Fantasy fetches)
     all_warnings = [w.value for w in at.warning] + [w.value for w in at.sidebar.warning]
     combined_warnings = "\n".join(all_warnings)
     assert "Official Schedule" in combined_warnings or "schedule" in combined_warnings.lower()
     assert "Live Scoreboard Unavailable" in combined_warnings
     assert "nflverse Injury Report" in combined_warnings
     assert "ESPN Team Headlines" in combined_warnings
-    assert "nflverse Player Stats" in combined_warnings
-    assert "Yahoo Fantasy Rosters" in combined_warnings
+    assert "nflverse Player Stats" not in combined_warnings
+    assert "Yahoo Fantasy Rosters" not in combined_warnings
 
     # Must NEVER show false healthy / upcoming / fabricated weather states on outage
     all_info = "\n".join([i.value for i in at.info] + [i.value for i in at.sidebar.info])
@@ -764,6 +764,13 @@ def test_apptest_degraded_feeds_show_warnings_and_disable_weather_checkbox(monke
     weather_sliders = [s for s in at.sidebar.slider if "Weather Severity" in s.label]
     assert len(weather_sliders) == 1
     assert weather_sliders[0].disabled is False
+
+    # Switching to Fantasy Manager surfaces nflverse Player Stats and Yahoo Fantasy Rosters warnings
+    at.segmented_control(key="active_view_selector").set_value("Fantasy Manager").run()
+    assert not at.exception
+    fantasy_warnings = "\n".join(w.value for w in at.warning)
+    assert "nflverse Player Stats" in fantasy_warnings
+    assert "Yahoo Fantasy Rosters" in fantasy_warnings
 
     # Verify all three download buttons exist in app.py with expected filenames
     app_src = APP_PATH.read_text(encoding="utf-8")

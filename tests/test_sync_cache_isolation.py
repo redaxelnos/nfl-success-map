@@ -289,7 +289,8 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     clock = {"now": 1000.0}
     monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
 
-    # Session 1 cold load populates schedule & stats Parquet caches with ZERO eager injury/news calls.
+    # Session 1 cold load on default Matchup Map populates schedule Parquet cache with ZERO eager
+    # fantasy stats, Yahoo, injury, or news calls.
     at_session_1 = AppTest.from_file(APP_PATH, default_timeout=30).run()
     assert not at_session_1.exception
     initial_parquet_fetches = [(u, c) for m, u, c in remote_fetches if m == "pd.read_parquet"]
@@ -301,7 +302,7 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     initial_scoreboard_fetches = [
         u for m, u, _ in remote_fetches if m == "requests.get" and "scoreboard" in u
     ]
-    assert len(initial_parquet_fetches) == 2
+    assert len(initial_parquet_fetches) == 1
     assert initial_csv_fetches == []
     assert initial_injury_fetches == []
     assert initial_news_fetches == []
@@ -319,18 +320,6 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
         "away_team",
         "result",
         "spread_line",
-    ]
-    assert parquet_by_url[
-        f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{_CURRENT_YEAR}.parquet"
-    ] == [
-        "season_type",
-        "player_display_name",
-        "fantasy_points_ppr",
-        "fantasy_points",
-        "receptions",
-        "team",
-        "position",
-        "week",
     ]
 
     # Clicking the on-demand tab_map news button fetches injuries Parquet and ESPN headlines once.
@@ -353,9 +342,29 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     ]
     assert len(on_demand_news) == 1
 
-    # Session 2 hits the shared global cache with zero remote fetches.
+    # Switching Session 1 to Fantasy Manager populates stats_player Parquet cache on demand.
     remote_fetches.clear()
-    at_session_2 = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at_session_1.segmented_control(key="active_view_selector").set_value("Fantasy Manager").run()
+    assert not at_session_1.exception
+    fantasy_parquet = {u: c for m, u, c in remote_fetches if m == "pd.read_parquet"}
+    assert fantasy_parquet[
+        f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{_CURRENT_YEAR}.parquet"
+    ] == [
+        "season_type",
+        "player_display_name",
+        "fantasy_points_ppr",
+        "fantasy_points",
+        "receptions",
+        "team",
+        "position",
+        "week",
+    ]
+
+    # Session 2 opening Fantasy Manager hits the shared global cache with zero remote fetches.
+    remote_fetches.clear()
+    at_session_2 = AppTest.from_file(APP_PATH, default_timeout=30)
+    at_session_2.session_state["active_view"] = "Fantasy Manager"
+    at_session_2.run()
     assert not at_session_2.exception
     assert len(remote_fetches) == 0
 
@@ -441,9 +450,13 @@ def test_force_sync_enforces_session_scoped_cooldown_across_sessions(remote_fetc
     clock = {"now": 1500.0}
     monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
 
-    at_session_1 = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at_session_1 = AppTest.from_file(APP_PATH, default_timeout=30)
+    at_session_1.session_state["active_view"] = "Fantasy Manager"
+    at_session_1.run()
     assert not at_session_1.exception
-    at_session_2 = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at_session_2 = AppTest.from_file(APP_PATH, default_timeout=30)
+    at_session_2.session_state["active_view"] = "Fantasy Manager"
+    at_session_2.run()
     assert not at_session_2.exception
 
     # Click 1 on session 1 refreshes live endpoints with zero nflverse reloads.
@@ -497,6 +510,7 @@ def test_force_sync_hidden_in_static_locked_and_empty_sleeper_modes(remote_fetch
     """Force Real-Time Sync renders only in authorized Yahoo or active Sleeper modes."""
     for static_mode in ("demo", "manual", "sleeper"):
         at = AppTest.from_file(APP_PATH, default_timeout=30)
+        at.session_state["active_view"] = "Fantasy Manager"
         at.session_state["fantasy_roster_mode"] = static_mode
         at.session_state["fantasy_mode_switcher"] = static_mode
         at.run()
@@ -508,6 +522,7 @@ def test_force_sync_hidden_in_static_locked_and_empty_sleeper_modes(remote_fetch
     # Locked Yahoo mode (unauthorized visitor) must also hide Force Real-Time Sync.
     monkeypatch.setattr(st, "user", SimpleNamespace(is_logged_in=False, email=None))
     at_locked = AppTest.from_file(APP_PATH, default_timeout=30)
+    at_locked.session_state["active_view"] = "Fantasy Manager"
     at_locked.session_state["fantasy_roster_mode"] = "yahoo"
     at_locked.session_state["fantasy_mode_switcher"] = "yahoo"
     at_locked.run()
@@ -553,7 +568,9 @@ def test_force_sync_scopes_cooldown_and_cache_clearing_per_source_mode(remote_fe
     monkeypatch.setattr(requests, "get", sleeper_aware_get)
 
     # Start in authorized Yahoo mode, then warm Sleeper cache in the same session.
-    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at = AppTest.from_file(APP_PATH, default_timeout=30)
+    at.session_state["active_view"] = "Fantasy Manager"
+    at.run()
     assert not at.exception
     assert at.session_state["fantasy_roster_mode"] == "yahoo"
 
@@ -609,6 +626,7 @@ def test_force_sync_scopes_cooldown_and_cache_clearing_per_source_mode(remote_fe
 def test_demo_and_manual_modes_issue_zero_yahoo_calls(remote_fetches, mode):
     """Authorized users in Demo or Manual mode must trigger zero Yahoo roster or waiver calls."""
     at = AppTest.from_file(APP_PATH, default_timeout=30)
+    at.session_state["active_view"] = "Fantasy Manager"
     at.session_state["fantasy_roster_mode"] = mode
     at.session_state["fantasy_mode_switcher"] = mode
     at.run()
@@ -625,7 +643,9 @@ def test_yahoo_mode_skips_upfront_waivers_and_loads_waivers_only_for_unhedged_in
 ):
     """Yahoo mode passes include_waivers=False and fetches waivers only for unhedged unlocked injured starters."""
     # Case 1: Healthy starter -> 1 roster fetch with include_waivers=False, 0 waiver fetches.
-    at_healthy = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at_healthy = AppTest.from_file(APP_PATH, default_timeout=30)
+    at_healthy.session_state["active_view"] = "Fantasy Manager"
+    at_healthy.run()
     assert not at_healthy.exception
     roster_calls = [payload for kind, payload, _ in remote_fetches if kind == "fantasy_pipeline"]
     waiver_calls = [payload for kind, payload, _ in remote_fetches if kind == "fantasy_waivers"]
@@ -669,7 +689,9 @@ def test_yahoo_mode_skips_upfront_waivers_and_loads_waivers_only_for_unhedged_in
         return df, meta
 
     monkeypatch.setattr(fantasy_pipeline, "fetch_complete_fantasy_state", _backed_up_roster)
-    at_backed_up = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at_backed_up = AppTest.from_file(APP_PATH, default_timeout=30)
+    at_backed_up.session_state["active_view"] = "Fantasy Manager"
+    at_backed_up.run()
     assert not at_backed_up.exception
     assert len([p for k, p, _ in remote_fetches if k == "fantasy_waivers"]) == 0
 
@@ -701,7 +723,9 @@ def test_yahoo_mode_skips_upfront_waivers_and_loads_waivers_only_for_unhedged_in
         return df, meta
 
     monkeypatch.setattr(fantasy_pipeline, "fetch_complete_fantasy_state", _unhedged_roster)
-    at_unhedged = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    at_unhedged = AppTest.from_file(APP_PATH, default_timeout=30)
+    at_unhedged.session_state["active_view"] = "Fantasy Manager"
+    at_unhedged.run()
     assert not at_unhedged.exception
     waiver_calls = [payload for kind, payload, _ in remote_fetches if kind == "fantasy_waivers"]
     assert waiver_calls == [("nfl.l.1", ("QB",))]
@@ -730,12 +754,12 @@ def test_cold_start_falls_back_to_projected_csv_when_parquet_unavailable(
     assert not at.exception
 
     csv_fetches = [(u, usecols) for m, u, usecols in remote_fetches if m == "pd.read_csv"]
-    assert len(csv_fetches) == 2
+    assert len(csv_fetches) == 1
     assert all(callable(usecols) for _, usecols in csv_fetches)
 
     csv_urls = [u for u, _ in csv_fetches]
     assert any("schedules/games.csv" in u for u in csv_urls)
-    assert any(f"stats_player_week_{_CURRENT_YEAR}.csv" in u for u in csv_urls)
+    assert not any(f"stats_player_week_{_CURRENT_YEAR}.csv" in u for u in csv_urls)
     assert not any(f"injuries_{_CURRENT_YEAR}.csv" in u for u in csv_urls)
 
     # Clicking Load Team News & Injuries triggers projected CSV fallback for injuries.
@@ -746,6 +770,15 @@ def test_cold_start_falls_back_to_projected_csv_when_parquet_unavailable(
     assert len(injury_csv_fetches) == 1
     assert f"injuries_{_CURRENT_YEAR}.csv" in injury_csv_fetches[0][0]
     assert callable(injury_csv_fetches[0][1])
+
+    # Switching to Fantasy Manager triggers projected CSV fallback for player stats.
+    remote_fetches.clear()
+    at.segmented_control(key="active_view_selector").set_value("Fantasy Manager").run()
+    assert not at.exception
+    stats_csv_fetches = [(u, usecols) for m, u, usecols in remote_fetches if m == "pd.read_csv"]
+    assert len(stats_csv_fetches) == 1
+    assert f"stats_player_week_{_CURRENT_YEAR}.csv" in stats_csv_fetches[0][0]
+    assert callable(stats_csv_fetches[0][1])
 
 
 def test_tab_map_renders_tab_load_news_btn_and_parallelizes_live_matchup_feeds(

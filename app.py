@@ -2001,10 +2001,15 @@ def get_algorithmic_projection(
     team_data_dict,
     fallback_sched_df=None,
     scoring_format=DEFAULT_SCORING_FORMAT,
+    matchup_info=None,
 ):
     cleaned_player = clean_player_name(player)
-    matchup = get_opponent_def_rank(
-        nfl_team, week, sched_df, team_data_dict, fallback_sched_df=fallback_sched_df
+    matchup = (
+        matchup_info
+        if matchup_info is not None
+        else get_opponent_def_rank(
+            nfl_team, week, sched_df, team_data_dict, fallback_sched_df=fallback_sched_df
+        )
     )
     if matchup["is_bye"] or status in ["O", "IR", "D", "IR-R", "PUP", "SUSP"]:
         return 0.0
@@ -3209,11 +3214,30 @@ def resolve_map_tiles(tile_proxy_url=None):
     return "CartoDB positron", None
 
 
-top_tabs = st.tabs(tab_labels)
-tab_map = top_tabs[0]
-tab_rankings = top_tabs[1]
-tab_perf = top_tabs[2]
-tab_fantasy = top_tabs[3]
+if st.session_state.get("active_view") not in tab_labels:
+    st.session_state.active_view = "Matchup Map"
+
+if hasattr(st, "segmented_control"):
+    if st.session_state.get("active_view_selector") not in tab_labels:
+        st.session_state.active_view_selector = st.session_state.active_view
+    picked_view = st.segmented_control(
+        "Active View",
+        options=tab_labels,
+        label_visibility="collapsed",
+        key="active_view_selector",
+    )
+    if picked_view in tab_labels:
+        st.session_state.active_view = picked_view
+else:
+    st.session_state.active_view = st.radio(
+        "Active View",
+        options=tab_labels,
+        index=tab_labels.index(st.session_state.active_view),
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+
+active_view = st.session_state.active_view
 
 
 @st.cache_resource(max_entries=32, show_spinner=False)
@@ -3422,9 +3446,9 @@ def build_nfl_map(
 
 
 # =====================================================================
-# TAB 1: MATCHUP MAP (HERO MAP + WIDE-COLUMN MATCHUP BREAKDOWN)
+# VIEW 1: MATCHUP MAP (HERO MAP + WIDE-COLUMN MATCHUP BREAKDOWN)
 # =====================================================================
-with tab_map:
+if active_view == "Matchup Map":
     _render_map_header_and_legend(
         selected_week=selected_week,
         has_matchup=has_matchup,
@@ -3711,9 +3735,9 @@ with tab_map:
             )
 
 # =====================================================================
-# TAB 2: POWER RANKINGS (32-TEAM ELO LEADERBOARD + EPA TIERS CHART)
+# VIEW 2: POWER RANKINGS (32-TEAM ELO LEADERBOARD + EPA TIERS CHART)
 # =====================================================================
-with tab_rankings:
+elif active_view == "Power Rankings":
     league_rankings_df = prepare_power_rankings_df(df_teams)
 
     pr_col_conf, pr_col_div, pr_col_search, pr_col_export = st.columns(
@@ -3830,9 +3854,9 @@ with tab_rankings:
         )
 
 # =====================================================================
-# TAB 3: MODEL PERFORMANCE (ALGORITHMIC PERFORMANCE + CALIBRATION AUDIT)
+# VIEW 3: MODEL PERFORMANCE (ALGORITHMIC PERFORMANCE + CALIBRATION AUDIT)
 # =====================================================================
-with tab_perf:
+elif active_view == "Model Performance":
     _render_algorithmic_performance_section()
 
     st.markdown("---")
@@ -4253,8 +4277,8 @@ def try_acquire_sync_cooldown(
     return True, 0
 
 
-if tab_fantasy is not None:
-    with tab_fantasy:
+if active_view == "Fantasy Manager":
+    with st.container():
         sync_cooldown_remaining = None
         col_head, col_sync = st.columns([3.5, 1])
         with col_head:
@@ -4864,21 +4888,29 @@ if tab_fantasy is not None:
             )
             league_roster["Opponent"] = matchup_infos.apply(lambda info: info["opponent"])
             league_roster["Is_Bye"] = matchup_infos.apply(lambda info: bool(info["is_bye"]))
-            league_roster["Matchup_Proj"] = league_roster.apply(
-                lambda r: get_algorithmic_projection(
-                    r["Player"],
-                    r["NFL_Team"],
-                    r["Real_Pos"],
-                    r["Health_Status"],
+            league_roster["Matchup_Proj"] = [
+                get_algorithmic_projection(
+                    player,
+                    nfl_team,
+                    pos,
+                    status,
                     real_ppg_data,
                     selected_week,
                     official_schedule,
                     team_dict,
                     fallback_sched_df=fallback_sched_df,
                     scoring_format=active_scoring_format,
-                ),
-                axis=1,
-            )
+                    matchup_info=info,
+                )
+                for player, nfl_team, pos, status, info in zip(
+                    league_roster["Player"],
+                    league_roster["NFL_Team"],
+                    league_roster["Real_Pos"],
+                    league_roster["Health_Status"],
+                    matchup_infos,
+                    strict=True,
+                )
+            ]
 
             current_meta = active_league_metadata.get(selected_league, {})
             league_limits = current_meta.get("settings", {"IR": 1, "BN": 6})
