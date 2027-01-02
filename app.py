@@ -47,6 +47,8 @@ from fantasy_roster import (
     DEFAULT_SCORING_FORMAT,
     DEMO_LEAGUE_NAME,
     MANUAL_LEAGUE_NAME,
+    MAX_BULK_IMPORT_BYTES,
+    MAX_UNMATCHED_PREVIEW,
     SCORING_FORMATS,
     STREAMING_POSITIONS,
     VALID_HEALTH_STATUSES,
@@ -65,6 +67,7 @@ from fantasy_roster import (
     evaluate_bye_week_starters,
     find_top_streaming_upgrade,
     format_projected_waiver_targets,
+    format_unmatched_preview,
     get_demo_roster_entries,
     get_eligible_slots_for_pos,
     get_fallback_player_catalog,
@@ -1675,7 +1678,7 @@ def load_sleeper_players_directory():
         }
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=600, max_entries=128, show_spinner=False)
 def load_sleeper_user_leagues(normalized_username, season):
     """Caches a Sleeper user profile and NFL leagues for 10 minutes, keyed by normalized username and season."""
     if fetch_sleeper_user is None or fetch_sleeper_leagues is None:
@@ -1715,7 +1718,7 @@ def load_sleeper_user_leagues(normalized_username, season):
         }
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=600, max_entries=128, show_spinner=False)
 def load_sleeper_league_data(league_id):
     """Caches rosters and manager profiles for a Sleeper league for 10 minutes."""
     if fetch_sleeper_league_rosters is None or fetch_sleeper_league_users is None:
@@ -4399,6 +4402,7 @@ if tab_fantasy is not None:
                 bulk_pasted_text = st.text_area(
                     "Paste player list or CSV",
                     height=140,
+                    max_chars=MAX_BULK_IMPORT_BYTES,
                     placeholder=(
                         "Joe Burrow, QB, Healthy\n"
                         "Christian McCaffrey, RB, Healthy\n"
@@ -4423,44 +4427,84 @@ if tab_fantasy is not None:
                 )
                 if st.button("Import Roster", type="primary", key="manual_bulk_import_btn"):
                     raw_bulk_text = ""
+                    bulk_error_msg = None
                     if bulk_uploaded_file is not None:
-                        raw_bulk_text = bulk_uploaded_file.getvalue().decode(
-                            "utf-8", errors="replace"
-                        )
+                        uploaded_size = getattr(bulk_uploaded_file, "size", None)
+                        if uploaded_size is not None and uploaded_size > MAX_BULK_IMPORT_BYTES:
+                            bulk_error_msg = (
+                                f"Uploaded file exceeds the {MAX_BULK_IMPORT_BYTES:,}-byte "
+                                f"({MAX_BULK_IMPORT_BYTES // 1024} KB) limit."
+                            )
+                        else:
+                            uploaded_bytes = bulk_uploaded_file.getvalue()
+                            if len(uploaded_bytes) > MAX_BULK_IMPORT_BYTES:
+                                bulk_error_msg = (
+                                    f"Uploaded file exceeds the {MAX_BULK_IMPORT_BYTES:,}-byte "
+                                    f"({MAX_BULK_IMPORT_BYTES // 1024} KB) limit."
+                                )
+                            else:
+                                raw_bulk_text = uploaded_bytes.decode("utf-8", errors="replace")
                     elif bulk_pasted_text and bulk_pasted_text.strip():
                         raw_bulk_text = bulk_pasted_text
 
-                    if not raw_bulk_text.strip():
+                    if bulk_error_msg:
+                        st.session_state["bulk_import_feedback"] = {
+                            "status": "error",
+                            "error": bulk_error_msg,
+                            "matched_count": 0,
+                            "unmatched": [],
+                            "unmatched_total": 0,
+                            "mode": bulk_import_mode,
+                        }
+                    elif not raw_bulk_text.strip():
                         st.session_state["bulk_import_feedback"] = {
                             "status": "empty",
                             "matched_count": 0,
                             "unmatched": [],
+                            "unmatched_total": 0,
                             "mode": bulk_import_mode,
                         }
                     else:
-                        parsed_bulk = parse_bulk_roster_input(
-                            raw_bulk_text, player_catalog=player_catalog
-                        )
-                        matched_entries = parsed_bulk["matched"]
-                        unmatched_names = parsed_bulk["unmatched"]
-                        if matched_entries:
-                            st.session_state.manual_roster_entries = apply_bulk_roster_import(
-                                st.session_state.manual_roster_entries,
-                                matched_entries,
-                                mode=bulk_import_mode,
+                        try:
+                            parsed_bulk = parse_bulk_roster_input(
+                                raw_bulk_text, player_catalog=player_catalog
                             )
-                        st.session_state["bulk_import_feedback"] = {
-                            "status": "ok" if matched_entries else "no_matches",
-                            "matched_count": len(matched_entries),
-                            "unmatched": unmatched_names,
-                            "mode": bulk_import_mode,
-                        }
-                        if matched_entries:
-                            st.rerun()
+                        except ValueError as exc:
+                            st.session_state["bulk_import_feedback"] = {
+                                "status": "error",
+                                "error": str(exc),
+                                "matched_count": 0,
+                                "unmatched": [],
+                                "unmatched_total": 0,
+                                "mode": bulk_import_mode,
+                            }
+                        else:
+                            matched_entries = parsed_bulk["matched"]
+                            unmatched_names = parsed_bulk["unmatched"]
+                            if matched_entries:
+                                st.session_state.manual_roster_entries = apply_bulk_roster_import(
+                                    st.session_state.manual_roster_entries,
+                                    matched_entries,
+                                    mode=bulk_import_mode,
+                                )
+                            st.session_state["bulk_import_feedback"] = {
+                                "status": "ok" if matched_entries else "no_matches",
+                                "matched_count": len(matched_entries),
+                                "unmatched": unmatched_names[:MAX_UNMATCHED_PREVIEW],
+                                "unmatched_total": len(unmatched_names),
+                                "mode": bulk_import_mode,
+                            }
+                            if matched_entries:
+                                st.rerun()
 
                 bulk_fb = st.session_state.get("bulk_import_feedback")
                 if bulk_fb:
-                    if bulk_fb["status"] == "empty":
+                    if bulk_fb["status"] == "error":
+                        st.warning(
+                            bulk_fb.get("error")
+                            or "Bulk roster import exceeds the allowed size or line limit."
+                        )
+                    elif bulk_fb["status"] == "empty":
                         st.warning(
                             "Paste player names or upload a CSV file before clicking Import Roster."
                         )
@@ -4476,8 +4520,11 @@ if tab_fantasy is not None:
                         st.success(f"{action_word} {bulk_fb['matched_count']} matched player(s).")
                     if bulk_fb.get("unmatched"):
                         st.warning(
-                            "Unmatched entries (not imported): "
-                            + ", ".join(f"`{name}`" for name in bulk_fb["unmatched"])
+                            format_unmatched_preview(
+                                bulk_fb["unmatched"],
+                                max_entries=MAX_UNMATCHED_PREVIEW,
+                                total_count=bulk_fb.get("unmatched_total"),
+                            )
                         )
 
             active_roster_df, active_league_metadata = build_manual_roster_df(
@@ -4496,6 +4543,7 @@ if tab_fantasy is not None:
                     sleeper_input = st.text_input(
                         "Sleeper Username",
                         value=st.session_state.get("sleeper_active_username", ""),
+                        max_chars=64,
                         placeholder="Enter your Sleeper username",
                         key="sleeper_username_input",
                     )
