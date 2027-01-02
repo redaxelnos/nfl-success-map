@@ -87,3 +87,16 @@ Run pre-commit hooks or auto-format with Ruff locally:
 pre-commit run --all-files
 ruff format .
 ```
+
+## Automated Data-Refresh Pull Requests
+
+- `.github/workflows/update.yml` opens or updates pull requests on branch `automated/nfl-model-update` for updated CSV outputs and `data_manifest.json`.
+- **Permissions**: The workflow keeps `GITHUB_TOKEN` read-only (`permissions: contents: read`) and mints a short-lived GitHub App token via `actions/create-github-app-token` using `vars.DATA_REFRESH_APP_ID` and `secrets.DATA_REFRESH_APP_PRIVATE_KEY` (`contents: write`, `pull-requests: write`). If running on a fork or falling back to `GITHUB_TOKEN`, enable **Settings -> Actions -> General -> Workflow permissions -> Allow GitHub Actions to create and approve pull requests** in GitHub repository settings; otherwise PR creation fails with `GitHub Actions is not permitted to create or approve pull requests`.
+- **Failure fallback**: If token generation or PR creation fails, the workflow emits an actionable `::error::` annotation and uploads the updated CSVs and `data_manifest.json` as a 7-day fallback artifact (`nfl-model-update-fallback`) while still failing the run.
+- **Manual `workflow_dispatch` verification**:
+
+```bash
+gh workflow run update.yml --ref main
+```
+
+- **CI trigger note**: Pull requests created with the default `GITHUB_TOKEN` do not automatically trigger `.github/workflows/ci.yml`. If a refresh PR is opened with `GITHUB_TOKEN`, close and reopen the PR or push a follow-up/empty commit to run `ci.yml` before merging (PRs opened with the configured GitHub App token trigger `ci.yml` automatically).

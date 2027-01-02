@@ -320,3 +320,40 @@ def test_update_workflow_uses_github_app_token_and_read_only_github_token():
         "peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77"
     )
     assert pr_step["with"]["token"] == "${{ steps.app-token.outputs.token }}"
+
+
+def test_update_workflow_has_pr_failure_annotation_and_artifact_fallback():
+    import yaml
+
+    wf_path = REPO_ROOT / ".github" / "workflows" / "update.yml"
+    parsed_wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    steps = parsed_wf["jobs"]["update"]["steps"]
+
+    pr_idx = next(
+        i
+        for i, step in enumerate(steps)
+        if str(step.get("uses", "")).startswith("peter-evans/create-pull-request@")
+    )
+    assert steps[pr_idx].get("id") == "create-pr"
+
+    trailing_steps = steps[pr_idx + 1 :]
+    annotation_step = next(
+        step
+        for step in trailing_steps
+        if "Allow GitHub Actions to create and approve pull requests" in str(step.get("run", ""))
+    )
+    assert "::error" in annotation_step["run"]
+    assert "failure()" in str(annotation_step.get("if", ""))
+    assert "steps.create-pr.outcome == 'failure'" in str(annotation_step.get("if", ""))
+
+    upload_step = next(
+        step
+        for step in trailing_steps
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    )
+    assert upload_step["uses"] == (
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    )
+    assert "failure()" in str(upload_step.get("if", ""))
+    assert upload_step["with"]["retention-days"] == 7
+    assert "data_manifest.json" in str(upload_step["with"]["path"])
