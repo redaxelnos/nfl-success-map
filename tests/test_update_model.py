@@ -338,3 +338,187 @@ def test_csv_artifacts_schema_and_sanity():
     assert tr["Rating"].corr(tr["Off"]) < 0
     assert tr["Rating"].corr(tr["Def"]) < 0
     assert tr["BasePlayoff"].between(0.0, 100.0).all()
+
+
+def _make_schedule_sample():
+    return pd.DataFrame(
+        [
+            {
+                "game_id": "2025_01_KC_BAL",
+                "season": 2025,
+                "game_type": "REG",
+                "week": 1,
+                "home_team": "BAL",
+                "away_team": "KC",
+                "result": -3.0,
+                "spread_line": -1.5,
+                "total_line": 46.5,
+                "unused_extra_col": "drop_me",
+            },
+            {
+                "game_id": "2026_01_BUF_MIA",
+                "season": 2026,
+                "game_type": "REG",
+                "week": 1,
+                "home_team": "MIA",
+                "away_team": "BUF",
+                "result": 7.0,
+                "spread_line": 2.5,
+                "total_line": 48.0,
+                "unused_extra_col": "drop_me",
+            },
+        ]
+    )
+
+
+def test_load_nflverse_schedules_parquet_projection_and_custom_overrides(tmp_path, monkeypatch):
+    sample = _make_schedule_sample()
+    parquet_path = tmp_path / "games.parquet"
+    csv_path = tmp_path / "games.csv"
+    sample.to_parquet(parquet_path, index=False)
+    sample.to_csv(csv_path, index=False)
+
+    parquet_calls = []
+    real_read_parquet = pd.read_parquet
+
+    def spy_read_parquet(path, *args, **kwargs):
+        parquet_calls.append((path, kwargs.get("columns")))
+        return real_read_parquet(path, *args, **kwargs)
+
+    monkeypatch.setattr(um.pd, "read_parquet", spy_read_parquet)
+
+    df_pq = um.load_nflverse_schedules([2026], schedule_url=str(parquet_path))
+    assert list(df_pq.columns) == um.SCHEDULE_COLUMNS
+    assert list(df_pq["game_id"]) == ["2026_01_BUF_MIA"]
+    assert parquet_calls == [(str(parquet_path), um.SCHEDULE_COLUMNS)]
+
+    # Custom CSV override via NFLVERSE_SCHEDULE_URL should project with usecols=SCHEDULE_COLUMNS
+    monkeypatch.setenv("NFLVERSE_SCHEDULE_URL", str(csv_path))
+    df_csv = um.load_nflverse_schedules([2025])
+    assert list(df_csv.columns) == um.SCHEDULE_COLUMNS
+    assert list(df_csv["game_id"]) == ["2025_01_KC_BAL"]
+
+
+def test_load_nflverse_schedules_falls_back_to_projected_csv(monkeypatch):
+    monkeypatch.delenv("NFLVERSE_SCHEDULE_URL", raising=False)
+    sample = _make_schedule_sample()
+    attempted = []
+
+    def fake_read_parquet(url, columns=None, **_kwargs):
+        attempted.append(("parquet", url, columns))
+        raise OSError("simulated parquet outage")
+
+    def fake_read_csv(url, usecols=None, **_kwargs):
+        attempted.append(("csv", url, usecols))
+        return sample[usecols].copy()
+
+    monkeypatch.setattr(um.pd, "read_parquet", fake_read_parquet)
+    monkeypatch.setattr(um.pd, "read_csv", fake_read_csv)
+
+    result = um.load_nflverse_schedules([2025, 2026])
+    assert list(result.columns) == um.SCHEDULE_COLUMNS
+    assert len(result) == 2
+    assert attempted == [
+        ("parquet", um.DEFAULT_NFLVERSE_SCHEDULE_URL, um.SCHEDULE_COLUMNS),
+        ("csv", um.FALLBACK_NFLVERSE_SCHEDULE_CSV_URL, um.SCHEDULE_COLUMNS),
+    ]
+
+
+def test_load_nflverse_pbp_concurrent_preserves_year_order_and_csv_fallback(monkeypatch):
+    import time
+
+    monkeypatch.delenv("NFLVERSE_PBP_URL_TEMPLATE", raising=False)
+    years = [2023, 2024, 2025, 2026]
+    delays = {2023: 0.08, 2024: 0.05, 2025: 0.02, 2026: 0.0}
+
+    def _season_row(year):
+        row = dict.fromkeys(um.PBP_COLUMNS, 0)
+        row.update(
+            {
+                "game_id": f"{year}_01_KC_BUF",
+                "season": year,
+                "week": 1,
+                "posteam": "KC",
+                "defteam": "BUF",
+            }
+        )
+        return pd.DataFrame([row])
+
+    def fake_read_parquet(url, columns=None, **_kwargs):
+        assert columns == um.PBP_COLUMNS
+        year = next(y for y in years if str(y) in url)
+        time.sleep(delays[year])
+        if year == 2024:
+            raise OSError("simulated 2024 parquet failure")
+        return _season_row(year)
+
+    def fake_read_csv(url, usecols=None, **_kwargs):
+        assert usecols == um.PBP_COLUMNS
+        assert "2024" in url
+        return _season_row(2024)
+
+    monkeypatch.setattr(um.pd, "read_parquet", fake_read_parquet)
+    monkeypatch.setattr(um.pd, "read_csv", fake_read_csv)
+
+    pbp_df = um.load_nflverse_pbp(years)
+    assert list(pbp_df["season"]) == years
+    assert list(pbp_df["game_id"]) == [f"{y}_01_KC_BUF" for y in years]
+
+
+def test_load_nflverse_pbp_worker_error_propagates_failing_season(monkeypatch):
+    monkeypatch.delenv("NFLVERSE_PBP_URL_TEMPLATE", raising=False)
+
+    def fake_read_parquet(url, columns=None, **_kwargs):
+        if "2025" in url:
+            raise OSError("connection reset for 2025")
+        row = dict.fromkeys(um.PBP_COLUMNS, 0)
+        row["season"] = 2024
+        return pd.DataFrame([row])
+
+    def fake_read_csv(url, usecols=None, **_kwargs):
+        raise OSError("csv fallback unavailable for 2025")
+
+    monkeypatch.setattr(um.pd, "read_parquet", fake_read_parquet)
+    monkeypatch.setattr(um.pd, "read_csv", fake_read_csv)
+
+    with pytest.raises(RuntimeError, match="Failed to load nflverse play-by-play data for 2025"):
+        um.load_nflverse_pbp([2024, 2025])
+
+
+def test_compute_ranking_year_turnover_margin_filters_single_season_and_cleans_abbr():
+    raw_pbp = pd.DataFrame(
+        [
+            # Earlier season rows must be ignored completely
+            {
+                "season": 2025,
+                "posteam": "KC",
+                "defteam": "OAK",
+                "interception": 5.0,
+                "fumble_lost": 3.0,
+            },
+            # ranking_year rows with legacy abbreviations (OAK -> LV, STL -> LAR)
+            {
+                "season": 2026,
+                "posteam": "OAK",
+                "defteam": "STL",
+                "interception": 1.0,
+                "fumble_lost": 1.0,
+            },
+            {
+                "season": 2026,
+                "posteam": "STL",
+                "defteam": "OAK",
+                "interception": 1.0,
+                "fumble_lost": 0.0,
+            },
+        ]
+    )
+
+    margins = um.compute_ranking_year_turnover_margin(raw_pbp, ranking_year=2026)
+    # In 2026: LAR (STL) took 2 and gave 1 => +1; LV (OAK) took 1 and gave 2 => -1
+    assert margins == {"LAR": pytest.approx(1.0), "LV": pytest.approx(-1.0)}
+    assert "KC" not in margins
+    assert "OAK" not in margins
+    assert "STL" not in margins
+    # Input raw_pbp must not be mutated in place
+    assert list(raw_pbp["posteam"]) == ["KC", "OAK", "STL"]
