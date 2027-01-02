@@ -522,3 +522,256 @@ def test_compute_ranking_year_turnover_margin_filters_single_season_and_cleans_a
     assert "STL" not in margins
     # Input raw_pbp must not be mutated in place
     assert list(raw_pbp["posteam"]) == ["KC", "OAK", "STL"]
+
+
+def test_aggregate_team_side_computes_overall_off_and_def_epa_without_altering_model_features():
+    pbp = pd.DataFrame(
+        [
+            # Early-down pass (epa = +1.0, success = 1)
+            {
+                "game_id": "2026_01_KC_BUF",
+                "season": 2026,
+                "week": 1,
+                "posteam": "KC",
+                "defteam": "BUF",
+                "epa": 1.0,
+                "early_pass_epa": 1.0,
+                "rush_epa": np.nan,
+                "success": 1,
+                "is_explosive": 1,
+                "interception": 0,
+                "fumble": 0,
+                "fumble_lost": 0,
+            },
+            # Late-down pass (epa = -0.5, success = 0; excluded from early_pass_epa)
+            {
+                "game_id": "2026_01_KC_BUF",
+                "season": 2026,
+                "week": 1,
+                "posteam": "KC",
+                "defteam": "BUF",
+                "epa": -0.5,
+                "early_pass_epa": np.nan,
+                "rush_epa": np.nan,
+                "success": 0,
+                "is_explosive": 0,
+                "interception": 0,
+                "fumble": 0,
+                "fumble_lost": 0,
+            },
+            # Rush play (epa = +0.1, success = 1; excluded from early_pass_epa)
+            {
+                "game_id": "2026_01_KC_BUF",
+                "season": 2026,
+                "week": 1,
+                "posteam": "KC",
+                "defteam": "BUF",
+                "epa": 0.1,
+                "early_pass_epa": np.nan,
+                "rush_epa": 0.1,
+                "success": 1,
+                "is_explosive": 0,
+                "interception": 0,
+                "fumble": 0,
+                "fumble_lost": 0,
+            },
+        ]
+    )
+
+    game_off = um._aggregate_team_side(pbp, "posteam", "off")
+    game_def = um._aggregate_team_side(pbp, "defteam", "def")
+
+    expected_mean_epa = (1.0 - 0.5 + 0.1) / 3.0
+    assert game_off.loc[0, "off_epa"] == pytest.approx(expected_mean_epa)
+    assert game_off.loc[0, "off_early_pass_epa"] == pytest.approx(1.0)
+    assert game_def.loc[0, "def_epa"] == pytest.approx(expected_mean_epa)
+    assert game_def.loc[0, "def_success"] == pytest.approx(2.0 / 3.0)
+
+    # TEAM_MODEL_FEATURES and MODEL_FEATURES must remain unchanged
+    assert "off_epa" not in um.TEAM_MODEL_FEATURES
+    assert "def_epa" not in um.TEAM_MODEL_FEATURES
+    assert len(um.TEAM_MODEL_FEATURES) == 9
+    assert len(um.MODEL_FEATURES) == 20
+
+
+def _build_completed_season_from_win_targets(win_targets, pt_diff_targets=None):
+    """Build synthetic completed games whose win totals and point diffs match targets."""
+    pt_diff_targets = pt_diff_targets or {}
+    rows = []
+    game_idx = 0
+    for team, wins in sorted(win_targets.items()):
+        extra_diff = pt_diff_targets.get(team, 0.0)
+        for w in range(wins):
+            margin = 7.0 + (extra_diff if w == 0 else 0.0)
+            rows.append(
+                {
+                    "game_id": f"2026_W{game_idx:03d}_{team}_OPP",
+                    "home_team": team,
+                    "away_team": "NON_LEAGUE_OPP",
+                    "result": margin,
+                    "home_win_prob": 0.5,
+                }
+            )
+            game_idx += 1
+        if wins == 0 and extra_diff != 0.0:
+            rows.append(
+                {
+                    "game_id": f"2026_W{game_idx:03d}_{team}_OPP",
+                    "home_team": team,
+                    "away_team": "NON_LEAGUE_OPP",
+                    "result": -abs(extra_diff) if extra_diff < 0 else -1.0,
+                    "home_win_prob": 0.5,
+                }
+            )
+            game_idx += 1
+    return pd.DataFrame(rows)
+
+
+def test_simulate_playoff_probabilities_division_winner_seeding_and_week18_resolution():
+    all_teams = sorted(um.TEAM_CONF.keys())
+    # AFC:
+    # - AFC East: BUF (13), MIA (11), NE (9), NYJ (4)
+    # - AFC North: BAL (12), CIN (10), PIT (9), CLE (3)
+    # - AFC West: KC (12), LAC (10), DEN (5), LV (2)
+    # - AFC South (weak division): HOU (8), IND (6), JAX (5), TEN (3)
+    # Without division bids, 9-win NE or PIT would beat 8-win HOU.
+    # With NFL seeding, HOU wins AFC South (automatic bid) and MIA (11), CIN (10), LAC (10)
+    # claim the 3 AFC wild-card bids, leaving 9-win NE and PIT out.
+    win_targets = {
+        # AFC
+        "BUF": 13,
+        "MIA": 11,
+        "NE": 9,
+        "NYJ": 4,
+        "BAL": 12,
+        "CIN": 10,
+        "PIT": 9,
+        "CLE": 3,
+        "KC": 12,
+        "LAC": 10,
+        "DEN": 5,
+        "LV": 2,
+        "HOU": 8,
+        "IND": 6,
+        "JAX": 5,
+        "TEN": 3,
+        # NFC
+        "PHI": 14,
+        "DAL": 11,
+        "WAS": 9,
+        "NYG": 4,
+        "DET": 13,
+        "GB": 10,
+        "MIN": 10,
+        "CHI": 5,
+        "SF": 12,
+        "LAR": 9,
+        "SEA": 6,
+        "ARI": 3,
+        "TB": 7,  # Weak NFC South winner
+        "ATL": 6,
+        "NO": 5,
+        "CAR": 2,
+    }
+    completed_df = _build_completed_season_from_win_targets(win_targets)
+
+    # Post-Week 18 (no upcoming games): resolves to binary 100.0% / 0.0%
+    final_probs = um.simulate_playoff_probabilities(completed_df, all_teams, seed=42)
+    assert set(final_probs.values()) == {0.0, 100.0}
+
+    expected_afc = {"BUF", "BAL", "KC", "HOU", "MIA", "CIN", "LAC"}
+    expected_nfc = {"PHI", "DET", "SF", "TB", "DAL", "GB", "MIN"}
+    actual_afc = {t for t in um.AFC_TEAMS if final_probs[t] == 100.0}
+    actual_nfc = {t for t in um.NFC_TEAMS if final_probs[t] == 100.0}
+    assert actual_afc == expected_afc
+    assert actual_nfc == expected_nfc
+    assert final_probs["HOU"] == 100.0
+    assert final_probs["NE"] == 0.0
+    assert final_probs["PIT"] == 0.0
+    assert final_probs["TB"] == 100.0
+    assert final_probs["WAS"] == 0.0
+
+    # Mid-season Monte Carlo path with deterministic upcoming game must also honor division bids
+    upcoming_row = pd.DataFrame(
+        [
+            {
+                "game_id": "2026_18_NYJ_CLE",
+                "home_team": "NYJ",
+                "away_team": "CLE",
+                "result": np.nan,
+                "home_win_prob": 1.0,
+            }
+        ]
+    )
+    mid_season_df = pd.concat([completed_df, upcoming_row], ignore_index=True)
+    sim_probs = um.simulate_playoff_probabilities(mid_season_df, all_teams, n_sims=500, seed=42)
+    assert sim_probs["HOU"] == pytest.approx(100.0)
+    assert sim_probs["NE"] == pytest.approx(0.0)
+    assert sim_probs["TB"] == pytest.approx(100.0)
+    assert sum(sim_probs[t] for t in um.AFC_TEAMS) == pytest.approx(700.0)
+    assert sum(sim_probs[t] for t in um.NFC_TEAMS) == pytest.approx(700.0)
+
+
+def test_simulate_playoff_probabilities_tiebreaks_and_empty_season_fallback():
+    all_teams = sorted(um.TEAM_CONF.keys())
+
+    # Empty season keeps 50.0% fallback for all 32 teams
+    empty_df = pd.DataFrame(
+        columns=["game_id", "home_team", "away_team", "result", "home_win_prob"]
+    )
+    fallback_probs = um.simulate_playoff_probabilities(empty_df, all_teams)
+    assert all(prob == pytest.approx(50.0) for prob in fallback_probs.values())
+
+    # Point differential breaks win ties in post-Week 18 resolution
+    win_targets = dict.fromkeys(all_teams, 8)
+    # Give BUF, BAL, HOU, KC clear division leads; tie MIA and NE at 9 wins for a wild card
+    win_targets.update({"BUF": 12, "BAL": 12, "HOU": 12, "KC": 12, "CIN": 11, "LAC": 11})
+    win_targets.update({"MIA": 9, "NE": 9})
+    pt_diffs = {"MIA": 30.0, "NE": 5.0}
+    tied_df = _build_completed_season_from_win_targets(win_targets, pt_diffs)
+
+    probs_run1 = um.simulate_playoff_probabilities(tied_df, all_teams, seed=42)
+    probs_run2 = um.simulate_playoff_probabilities(tied_df, all_teams, seed=42)
+    assert probs_run1 == probs_run2
+    assert probs_run1["MIA"] == 100.0
+    assert probs_run1["NE"] == 0.0
+
+
+def test_evaluate_out_of_sample_prob_model_parity_with_production_prob_pipe():
+    df = _make_synthetic_training_data(200, seed=19)
+    # Inject missing spread_line and an extreme test-only total_line to verify train-only medians
+    df.loc[5, "spread_line"] = np.nan
+    df.loc[170, "spread_line"] = np.nan
+    df.loc[175, "total_line"] = np.nan
+    df.loc[180:, "total_line"] = 999.0
+
+    tscv = TimeSeriesSplit(n_splits=5)
+    eval_res = um.evaluate_out_of_sample_prob_model(df, tscv, um.MODEL_FEATURES)
+
+    eval_pipe = eval_res["eval_pipe"]
+    prod_prob_pipe = um.build_prediction_pipelines(tscv)[0]
+    assert eval_pipe.named_steps["model"].scoring == prod_prob_pipe.named_steps["model"].scoring
+    assert eval_pipe.named_steps["model"].scoring == "neg_log_loss"
+    assert (
+        eval_pipe.named_steps["model"].random_state
+        == prod_prob_pipe.named_steps["model"].random_state
+    )
+    assert eval_pipe.named_steps["model"].random_state == 42
+
+    # neutral_spread=True imputes missing spread_line to 0.0 in both train and test
+    assert eval_res["X_train"].loc[5, "spread_line"] == pytest.approx(0.0)
+    assert eval_res["X_test"].loc[170, "spread_line"] == pytest.approx(0.0)
+
+    # Medians must be computed strictly on the 80% training slice (not polluted by 999.0 in test)
+    train_expected_total_med = float(df.iloc[:160]["total_line"].median())
+    assert eval_res["eval_medians"]["total_line"] == pytest.approx(train_expected_total_med)
+    assert eval_res["X_test"].loc[175, "total_line"] == pytest.approx(train_expected_total_med)
+
+    # Predictions match production prob_pipe fit on the identical train-imputed features
+    prod_prob_pipe.fit(eval_res["X_train"], df.iloc[:160]["home_win"])
+    expected_probs = prod_prob_pipe.predict_proba(eval_res["X_test"])[:, 1]
+    actual_probs = eval_pipe.predict_proba(eval_res["X_test"])[:, 1]
+    np.testing.assert_allclose(actual_probs, expected_probs, atol=1e-12)
+    assert 0.0 <= eval_res["accuracy"] <= 1.0
+    assert 0.0 <= eval_res["brier_score"] <= 1.0
+    assert eval_res["log_loss"] >= 0.0
