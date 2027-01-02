@@ -616,3 +616,184 @@ def test_requirements_txt_unchanged():
         "streamlit-folium",
     }.issubset(pinned_packages)
     assert "yfpy" not in pinned_packages
+
+
+# ---------------------------------------------------------------------
+# 7. Auto dark-mode CSS fallback & automatic chart palette injection
+#    (SC 1.4.3, SC 1.4.11)
+# ---------------------------------------------------------------------
+def test_detect_streamlit_theme_auto_fallback(monkeypatch):
+    class _ThemeObj:
+        def __init__(self, theme_type):
+            self.type = theme_type
+
+    class _ContextObj:
+        def __init__(self, theme):
+            self.theme = theme
+
+    monkeypatch.setattr(a11y_helpers.st, "context", _ContextObj(None), raising=False)
+    monkeypatch.setattr(a11y_helpers.st, "get_option", lambda _key: None, raising=False)
+    assert a11y_helpers.detect_streamlit_theme(default="auto") == "auto"
+    assert a11y_helpers.detect_streamlit_theme() == "light"
+
+    monkeypatch.setattr(a11y_helpers.st, "context", _ContextObj(_ThemeObj("light")), raising=False)
+    assert a11y_helpers.detect_streamlit_theme(default="auto") == "light"
+
+    monkeypatch.setattr(a11y_helpers.st, "context", _ContextObj(_ThemeObj("dark")), raising=False)
+    assert a11y_helpers.detect_streamlit_theme(default="auto") == "dark"
+
+    class _BrokenContext:
+        @property
+        def theme(self):
+            raise RuntimeError("context unavailable")
+
+    monkeypatch.setattr(a11y_helpers.st, "context", _BrokenContext(), raising=False)
+    monkeypatch.setattr(a11y_helpers.st, "get_option", lambda _key: None, raising=False)
+    assert a11y_helpers.detect_streamlit_theme(default="auto") == "auto"
+
+
+def test_build_slate_summary_html_auto_theme_uses_css_custom_properties():
+    auto_html = a11y_helpers.build_slate_summary_html(
+        16, 14, 5, theme="auto", ats_badge="Season ATS: 24-12 (66.7%)"
+    )
+    style_part, body_part = auto_html.split("</style>", 1)
+
+    assert 'class="a11y-slate-summary a11y-theme-auto"' in body_part
+    assert "a11y-theme-light" not in auto_html
+    assert 'role="status"' in body_part
+    assert 'aria-live="polite"' in body_part
+    assert 'aria-atomic="true"' in body_part
+
+    for prop in (
+        "--a11y-slate-text:",
+        "--a11y-slate-muted:",
+        "--a11y-slate-divider:",
+        "--a11y-slate-badge-bg:",
+        "--a11y-slate-badge-fg:",
+    ):
+        assert prop in style_part
+
+    media_dark_block = style_part.split("@media (prefers-color-scheme: dark)", 1)[1]
+    assert ".a11y-slate-summary.a11y-theme-auto" in media_dark_block
+    assert "#C7CBD6" in media_dark_block
+    assert "#FAFAFA" in media_dark_block
+    assert "#143D2B" in media_dark_block
+    assert "#86EFAC" in media_dark_block
+
+    # Explicit light theme must not be overridden by OS dark mode
+    light_html = a11y_helpers.build_slate_summary_html(16, 14, 5, theme="light")
+    light_media_block = light_html.split("@media (prefers-color-scheme: dark)", 1)[1]
+    assert ".a11y-slate-summary.a11y-theme-auto" in light_media_block
+    assert ".a11y-theme-light" not in light_media_block
+
+
+def test_build_map_legend_html_auto_theme_uses_css_custom_properties():
+    auto_html = a11y_helpers.build_map_legend_html(
+        selected_week=7, has_matchup=True, travel_distance_miles=1245.0, theme="auto"
+    )
+    style_part, body_part = auto_html.split("</style>", 1)
+
+    assert 'class="a11y-map-legend a11y-theme-auto"' in body_part
+    assert "a11y-theme-light" not in auto_html
+    assert 'role="group"' in body_part
+    assert 'aria-label="Map legend"' in body_part
+
+    for prop in (
+        "--a11y-legend-text:",
+        "--a11y-legend-selected:",
+        "--a11y-legend-opponent:",
+        "--a11y-legend-arc:",
+    ):
+        assert prop in style_part
+
+    media_dark_block = style_part.split("@media (prefers-color-scheme: dark)", 1)[1]
+    assert ".a11y-map-legend.a11y-theme-auto" in media_dark_block
+    assert "#E6E9F0" in media_dark_block
+    assert "#FF5C77" in media_dark_block
+    assert "#63B3ED" in media_dark_block
+
+
+def test_extended_chart_palettes_meet_wcag_aa_contrast():
+    for color in a11y_helpers.CHART_PALETTE_EXTENDED_LIGHT:
+        assert a11y_helpers.contrast_ratio(color, a11y_helpers.LIGHT_SURFACE_BG) >= 3.0
+    for color in a11y_helpers.CHART_PALETTE_EXTENDED_DARK:
+        assert a11y_helpers.contrast_ratio(color, a11y_helpers.DARK_SURFACE_BG) >= 3.0
+
+
+def test_render_accessible_chart_injects_accessible_palette_when_color_omitted(monkeypatch):
+    line_mock = MagicMock()
+    bar_mock = MagicMock()
+    monkeypatch.setattr(a11y_helpers.st, "line_chart", line_mock)
+    monkeypatch.setattr(a11y_helpers.st, "bar_chart", bar_mock)
+    monkeypatch.setattr(a11y_helpers.st, "caption", MagicMock())
+    monkeypatch.setattr(a11y_helpers.st, "markdown", MagicMock())
+
+    cal_df = pd.DataFrame(
+        {"Log Loss": [0.65, 0.62], "Brier Score": [0.23, 0.21]},
+        index=["2026-09-15", "2026-10-15"],
+    )
+    single_df = pd.DataFrame({"Accuracy %": [61.0, 64.2]}, index=["2026-09-15", "2026-10-15"])
+    multi_df = pd.DataFrame({"A": [1.0, 2.0], "B": [2.0, 3.0], "C": [3.0, 4.0]})
+
+    # Light mode
+    monkeypatch.setattr(a11y_helpers, "detect_streamlit_theme", lambda default="light": "light")
+    a11y_helpers.render_accessible_chart("line", cal_df, title="Calibration")
+    assert line_mock.call_args.kwargs["color"] == ["#002B5C", "#D97706"]
+
+    a11y_helpers.render_accessible_chart("line", single_df, title="Accuracy")
+    assert line_mock.call_args.kwargs["color"] == ["#002B5C"]
+
+    a11y_helpers.render_accessible_chart("bar", multi_df, title="Multi")
+    multi_light_colors = bar_mock.call_args.kwargs["color"]
+    assert len(multi_light_colors) == 3
+    assert multi_light_colors[:2] == ["#002B5C", "#D97706"]
+    assert all(
+        a11y_helpers.contrast_ratio(c, a11y_helpers.LIGHT_SURFACE_BG) >= 3.0
+        for c in multi_light_colors
+    )
+
+    # Dark mode
+    monkeypatch.setattr(a11y_helpers, "detect_streamlit_theme", lambda default="light": "dark")
+    a11y_helpers.render_accessible_chart("line", cal_df, title="Calibration")
+    assert line_mock.call_args.kwargs["color"] == ["#2B6CB0", "#F6E05E"]
+
+    a11y_helpers.render_accessible_chart("line", single_df, title="Accuracy")
+    assert line_mock.call_args.kwargs["color"] == ["#2B6CB0"]
+
+    a11y_helpers.render_accessible_chart("bar", multi_df, title="Multi")
+    multi_dark_colors = bar_mock.call_args.kwargs["color"]
+    assert len(multi_dark_colors) == 3
+    assert multi_dark_colors[:2] == ["#2B6CB0", "#F6E05E"]
+    assert all(
+        a11y_helpers.contrast_ratio(c, a11y_helpers.DARK_SURFACE_BG) >= 3.0
+        for c in multi_dark_colors
+    )
+
+    # Explicit color= must be preserved unchanged
+    a11y_helpers.render_accessible_chart("bar", single_df, title="Custom", color="#1f77b4")
+    assert bar_mock.call_args.kwargs["color"] == "#1f77b4"
+
+
+def test_app_py_uses_auto_theme_fallback_for_map_legend_and_slate_summary():
+    source = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    auto_theme_calls = 0
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "detect_streamlit_theme"
+        ):
+            for kw in node.keywords:
+                if (
+                    kw.arg == "default"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value == "auto"
+                ):
+                    auto_theme_calls += 1
+
+    assert auto_theme_calls >= 2, (
+        "Expected app.py to pass default='auto' to detect_streamlit_theme for both "
+        "map legend and Weekly Slate summary bar"
+    )

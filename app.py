@@ -2542,7 +2542,7 @@ def _render_map_header_and_legend(
     travel_distance_miles,
     theme=None,
 ):
-    active_theme = detect_streamlit_theme() if theme is None else theme
+    active_theme = detect_streamlit_theme(default="auto") if theme is None else theme
     map_hdr_col, map_legend_col = st.columns([2, 3])
     with map_hdr_col:
         render_section_heading("Interactive NFL Landscape", level=2)
@@ -3065,6 +3065,7 @@ if not full_slate_df.empty:
         )
 
     active_theme = detect_streamlit_theme()
+    summary_theme = detect_streamlit_theme(default="auto")
 
     filtered_slate = filter_weekly_slate(
         full_slate_df,
@@ -3083,7 +3084,7 @@ if not full_slate_df.empty:
                 total_games=summary["total_games"],
                 published_lines=summary["published_lines"],
                 actionable_edges=summary["actionable_edges"],
-                theme=active_theme,
+                theme=summary_theme,
                 ats_badge=season_ats_badge,
             ),
             unsafe_allow_html=True,
