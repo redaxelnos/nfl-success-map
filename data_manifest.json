@@ -2,8 +2,7 @@
   "schema_version": 2,
   "contract_version": "2.0",
   "repository": "redaxelnos/nfl-success-map",
-  "generated_at_utc": "2026-12-30T03:04:55Z",
-  "last_run_utc": "2026-12-30T03:04:55Z",
+  "generated_at_utc": "2027-01-02T18:41:12Z",
   "last_run_utc": "2027-01-02T18:41:12Z",
   "season": 2026,
   "seasons_ingested": [
@@ -25,11 +24,11 @@
       "file": "weekly_predictions.csv",
       "source_name": "nflverse Play-by-Play & Schedule Walk-Forward Predictions",
       "upstream_url": "https://github.com/nflverse/nflverse-data/releases",
-      "vintage": "2026 Season (Week 16)",
+      "vintage": "2026 Season (Week 17)",
       "record_count": 272,
-      "refreshed_at_utc": "2026-12-30T03:04:55Z",
+      "refreshed_at_utc": "2027-01-02T18:41:12Z",
       "max_age_days": 14,
-      "sha256": "1391cd082894b55779e5a0c5e7dc1db0bb3e203636fa232a3351d89d9db3ffa6",
+      "sha256": "330a1cad8e5b7f5332060a136a9833b6cd97658a1c90f6a5fff922a3c18f9849",
       "provenance_status": "verified"
     },
     {
@@ -37,11 +36,11 @@
       "file": "team_rankings.csv",
       "source_name": "nflverse EPA Team Power Rankings",
       "upstream_url": "https://github.com/nflverse/nflverse-data/releases",
-      "vintage": "2026 Season (Week 16)",
+      "vintage": "2026 Season (Week 17)",
       "record_count": 32,
-      "refreshed_at_utc": "2026-12-30T03:04:55Z",
+      "refreshed_at_utc": "2027-01-02T18:41:12Z",
       "max_age_days": 14,
-      "sha256": "de79741f2e8ba00222ff39724c743c7f97efceb73e88f027c4a13aa001326eae",
+      "sha256": "f24a06d6bf98c86048c4e94dff422f8028ff46681c66ced55461b9449218d170",
       "provenance_status": "verified"
     },
     {
@@ -49,11 +48,11 @@
       "file": "model_metrics.csv",
       "source_name": "Out-of-Time Walk-Forward Model Calibration Metrics",
       "upstream_url": "https://github.com/nflverse/nflverse-data/releases",
-      "vintage": "2026 Season (Week 16)",
-      "record_count": 15,
-      "refreshed_at_utc": "2026-12-30T03:04:55Z",
+      "vintage": "2026 Season (Week 17)",
+      "record_count": 16,
+      "refreshed_at_utc": "2027-01-02T18:41:12Z",
       "max_age_days": 14,
-      "sha256": "85f4d8421f0c0a99b535ece0a4ada07581615adac707126e09dfad85292a7d31",
+      "sha256": "9869580f24c944d6405f92e95c8e127b7d565bec46d97a911350754b4e5790b1",
       "provenance_status": "verified"
     },
     {
@@ -61,11 +60,11 @@
       "file": "feature_weights.csv",
       "source_name": "Logistic Win-Probability Model Feature Weights",
       "upstream_url": "https://github.com/nflverse/nflverse-data/releases",
-      "vintage": "2026 Season (Week 16)",
+      "vintage": "2026 Season (Week 17)",
       "record_count": 9,
-      "refreshed_at_utc": "2026-12-30T03:04:55Z",
+      "refreshed_at_utc": "2027-01-02T18:41:12Z",
       "max_age_days": 14,
-      "sha256": "853618188b88d93f8014f4302a462b4e140bac11cf65a9c4523f46d6b5f60e30",
+      "sha256": "6b0d85ba06700bf75dc84b3a35647c3466e62bb16a50a6f0e5b0d9b40a2b117c",
       "provenance_status": "verified"
     }
   ]
