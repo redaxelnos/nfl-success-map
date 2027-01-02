@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import datetime
 import json
+import math
 import os
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -13,6 +14,7 @@ import pandas as pd
 import pytest
 
 import a11y_helpers
+from forecast_state import resolve_live_weather_state
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_PATH = REPO_ROOT / "app.py"
@@ -20,6 +22,7 @@ APP_PATH = REPO_ROOT / "app.py"
 TARGET_HELPERS = (
     "_format_spread",
     "_compute_spread_edge",
+    "_compute_matchup_context",
     "_render_spread_edge_section",
     "_load_algorithmic_metrics",
     "_render_algorithmic_performance_section",
@@ -67,6 +70,7 @@ def _load_helpers(namespace_overrides=None):
     namespace = {
         "datetime": datetime,
         "json": json,
+        "math": math,
         "os": os,
         "pd": pd,
         "st": st_mock,
@@ -76,6 +80,8 @@ def _load_helpers(namespace_overrides=None):
         "build_map_legend_html": a11y_helpers.build_map_legend_html,
         "detect_streamlit_theme": MagicMock(return_value="light"),
         "load_model_metrics_csv": lambda path, _mtime: pd.read_csv(path),
+        "load_weekly_predictions_csv": lambda path, _mtime: pd.read_csv(path),
+        "resolve_live_weather_state": resolve_live_weather_state,
     }
     if namespace_overrides:
         namespace.update(namespace_overrides)
@@ -323,3 +329,169 @@ def test_render_fantasy_mode_switch_buttons_wires_callbacks_and_optional_keys():
     _, sleeper_call_4, _ = ns["st"].button.call_args_list
     assert sleeper_call_4.args == ("Sync Sleeper Leagues",)
     assert "key" not in sleeper_call_4.kwargs
+
+def _dotted_name(node: ast.AST) -> str | None:
+    parts = []
+    curr = node
+    while isinstance(curr, ast.Attribute):
+        parts.append(curr.attr)
+        curr = curr.value
+    if isinstance(curr, ast.Name):
+        parts.append(curr.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def test_app_py_consolidates_matchup_panels_and_gates_team_news():
+    """Verify single call sites for matchup panels and on-demand load_team_news gating."""
+    source = APP_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(APP_PATH))
+
+    parent_map: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[child] = parent
+
+    spread_edge_calls = []
+    live_game_calls = []
+    matchup_ctx_calls = []
+    get_tickets_calls = []
+    load_news_calls = []
+    sidebar_expander_calls = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _dotted_name(node.func)
+        if name == "_render_spread_edge_section":
+            spread_edge_calls.append(node)
+        elif name == "get_live_game_data":
+            live_game_calls.append(node)
+        elif name == "_compute_matchup_context":
+            matchup_ctx_calls.append(node)
+        elif name == "load_team_news":
+            load_news_calls.append(node)
+        elif name in {"st.link_button", "st.sidebar.link_button"}:
+            if (
+                node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and "Get Tickets" in node.args[0].value
+            ):
+                get_tickets_calls.append((name, node.lineno))
+        elif name == "st.sidebar.expander":
+            sidebar_expander_calls.append(node.lineno)
+
+    assert len(spread_edge_calls) == 1, (
+        f"Expected 1 _render_spread_edge_section call, found {[n.lineno for n in spread_edge_calls]}"
+    )
+    assert len(live_game_calls) == 1, (
+        f"Expected 1 get_live_game_data call, found {[n.lineno for n in live_game_calls]}"
+    )
+    assert len(matchup_ctx_calls) == 1, (
+        f"Expected 1 _compute_matchup_context call, found {[n.lineno for n in matchup_ctx_calls]}"
+    )
+    assert len(get_tickets_calls) == 1, (
+        f"Expected 1 Get Tickets link_button call, found {get_tickets_calls}"
+    )
+    assert get_tickets_calls[0][0] == "st.link_button", (
+        f"Get Tickets must live in tab_map (st.link_button), not {get_tickets_calls[0][0]}"
+    )
+    assert sidebar_expander_calls == [], (
+        f"Legacy matchup expanders must be removed from st.sidebar, found at lines {sidebar_expander_calls}"
+    )
+
+    assert len(load_news_calls) == 1, (
+        f"Expected 1 load_team_news call, found {[n.lineno for n in load_news_calls]}"
+    )
+
+    # Verify load_team_news is guarded inside an `if` block tied to team_news_requested
+    news_call = load_news_calls[0]
+    enclosing_if = None
+    enclosing_with_container = None
+    cur: ast.AST | None = news_call
+    while cur is not None:
+        if isinstance(cur, ast.If) and enclosing_if is None:
+            enclosing_if = cur
+        if (
+            isinstance(cur, ast.With)
+            and enclosing_if is not None
+            and enclosing_with_container is None
+        ):
+            enclosing_with_container = cur
+        cur = parent_map.get(cur)
+
+    assert enclosing_if is not None, "load_team_news must be guarded inside an if-statement"
+    container_source = ast.unparse(enclosing_with_container or enclosing_if)
+    assert "team_news_requested" in container_source, (
+        "load_team_news guard must be wired to st.session_state.team_news_requested"
+    )
+    assert "Load Team News & Injuries" in container_source, (
+        "On-demand news container must render the Load Team News & Injuries button"
+    )
+
+
+def test_compute_matchup_context_ml_elo_and_no_matchup(tmp_path):
+    preds_csv = tmp_path / "weekly_predictions.csv"
+    preds_csv.write_text(
+        "week,home_team,away_team,home_win_prob,model_margin,game_id\n"
+        "1,BAL,KC,0.60,4.5,2026_01_KC_BAL\n",
+        encoding="utf-8",
+    )
+    sched = pd.DataFrame([{"game_id": "2026_01_KC_BAL", "spread_line": 2.5}])
+    team_dict = {"BAL": {"Rating": 1600}, "KC": {"Rating": 1550}}
+
+    ns = _load_helpers()
+    compute_ctx = ns["_compute_matchup_context"]
+
+    common = {
+        "selected_week": 1,
+        "selected_abbr": "BAL",
+        "selected_team": "Baltimore Ravens",
+        "home_abbr": "BAL",
+        "away_abbr": "KC",
+        "is_home": True,
+        "opp_name": "Kansas City Chiefs",
+        "loc": "Home",
+        "venue_name": "M&T Bank Stadium",
+        "dest_surface": "Grass",
+        "dest_roof": "Open",
+        "travel_distance_miles": 0.0,
+        "actual_away_flight": 964.0,
+        "hfa_points": 45,
+        "away_team_name": "Kansas City Chiefs",
+        "away_usual_surface": "Grass",
+        "away_usual_roof": "Open",
+        "team_dict": team_dict,
+        "official_schedule": sched,
+        "inj_val": 0,
+        "wea_val": 0,
+        "trv_val": 0,
+        "apply_live_weather": False,
+        "weather_available": False,
+        "live_weather": None,
+        "weather_affects_matchup": False,
+        "ml_file": str(preds_csv),
+    }
+
+    no_game = compute_ctx(has_matchup=False, **common)
+    assert no_game["has_game"] is False
+    assert no_game["used_ml"] is False
+    assert no_game["win_prob"] == 50.0
+    assert no_game["spread_edge"] is None
+
+    ml_ctx = compute_ctx(has_matchup=True, **common)
+    assert ml_ctx["has_game"] is True
+    assert ml_ctx["used_ml"] is True
+    assert ml_ctx["win_prob"] > 60.0
+    assert ml_ctx["spread_edge"] is not None
+    assert ml_ctx["spread_edge"]["team_edge"] == pytest.approx(2.0)
+
+    elo_ctx = compute_ctx(
+        has_matchup=True,
+        **{**common, "ml_file": str(tmp_path / "missing.csv")},
+    )
+    assert elo_ctx["has_game"] is True
+    assert elo_ctx["used_ml"] is False
+    assert elo_ctx["spread_edge"] is None
+    assert 50.0 < elo_ctx["win_prob"] < 99.0
