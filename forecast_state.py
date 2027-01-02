@@ -73,6 +73,30 @@ def queue_map_team_selection(
     return False
 
 
+def queue_power_rankings_selection(
+    state: MutableMapping[str, Any],
+    selected_team: str | None,
+    selection_token: Any = None,
+) -> bool:
+    """Queue a team switch from the Power Rankings leaderboard before ``st.rerun()``.
+
+    Deduplicates repeated reruns while a dataframe row remains selected via
+    ``_last_handled_rankings_selection``, then delegates to
+    ``queue_map_team_selection`` so the sidebar selector and forecast sliders
+    stay synchronized.
+    """
+    if not selected_team:
+        state["_last_handled_rankings_selection"] = None
+        return False
+
+    token = selected_team if selection_token is None else selection_token
+    if state.get("_last_handled_rankings_selection") == token:
+        return False
+
+    state["_last_handled_rankings_selection"] = token
+    return queue_map_team_selection(state, selected_team)
+
+
 def sync_pending_team_and_forecast_state(
     state: MutableMapping[str, Any],
     team_names: Collection[str],

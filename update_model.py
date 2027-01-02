@@ -13,7 +13,21 @@ from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from nfl_utils import clean_abbr
+from nfl_utils import (
+    AFC_TEAMS as AFC_TEAMS,
+)
+from nfl_utils import (
+    NFC_TEAMS as NFC_TEAMS,
+)
+from nfl_utils import (
+    TEAM_CONF as TEAM_CONF,
+)
+from nfl_utils import (
+    TEAM_DIV as TEAM_DIV,
+)
+from nfl_utils import (
+    clean_abbr,
+)
 
 DEFAULT_NFLVERSE_SCHEDULE_URL = (
     "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv"
@@ -45,44 +59,6 @@ PBP_COLUMNS = [
     "fumble_lost",
 ]
 MANIFEST_FILE = "data_manifest.json"
-AFC_TEAMS = {
-    "BAL",
-    "BUF",
-    "CIN",
-    "CLE",
-    "DEN",
-    "HOU",
-    "IND",
-    "JAX",
-    "KC",
-    "LAC",
-    "LV",
-    "MIA",
-    "NE",
-    "NYJ",
-    "PIT",
-    "TEN",
-}
-NFC_TEAMS = {
-    "ARI",
-    "ATL",
-    "CAR",
-    "CHI",
-    "DAL",
-    "DET",
-    "GB",
-    "LAR",
-    "MIN",
-    "NO",
-    "NYG",
-    "PHI",
-    "SEA",
-    "SF",
-    "TB",
-    "WAS",
-}
-TEAM_CONF = dict.fromkeys(AFC_TEAMS, "AFC")
-TEAM_CONF.update(dict.fromkeys(NFC_TEAMS, "NFC"))
 
 TEAM_MODEL_FEATURES = (
     "off_early_pass_epa",
@@ -704,6 +680,18 @@ def main(backfill=False):
             "abbr": t,
             "raw_off": latest_metrics[t]["off_early_pass_epa"],
             "raw_def": latest_metrics[t]["def_success"],
+            "OffEPA": (
+                round(float(latest_metrics[t]["off_early_pass_epa"]), 4)
+                if pd.notna(latest_metrics[t]["off_early_pass_epa"])
+                else np.nan
+            ),
+            "DefEPA": (
+                round(float(latest_metrics[t]["def_success"]), 4)
+                if pd.notna(latest_metrics[t]["def_success"])
+                else np.nan
+            ),
+            "Conf": TEAM_CONF.get(t, ""),
+            "Div": TEAM_DIV.get(t, ""),
             "TO": int(to_margin.get(t, 0)),
             "SOS": team_sos.get(t, ".500"),
             "Rating": round(ratings[t], 1),
@@ -716,9 +704,21 @@ def main(backfill=False):
     if not rank_df.empty:
         rank_df["Off"] = rank_df["raw_off"].rank(ascending=False, method="min").astype(int)
         rank_df["Def"] = rank_df["raw_def"].rank(ascending=True, method="min").astype(int)
-        rank_df[["abbr", "Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"]].to_csv(
-            "team_rankings.csv", index=False
-        )
+        rank_df[
+            [
+                "abbr",
+                "Off",
+                "Def",
+                "TO",
+                "SOS",
+                "Rating",
+                "BasePlayoff",
+                "OffEPA",
+                "DefEPA",
+                "Conf",
+                "Div",
+            ]
+        ].to_csv("team_rankings.csv", index=False)
 
     # -------------------------------------------------------------------------
     # PART F: WRITE DATA FRESHNESS MANIFEST
