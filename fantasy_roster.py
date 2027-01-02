@@ -352,12 +352,19 @@ def normalize_roster_df(records, league_name=MANUAL_LEAGUE_NAME, fantasy_team=MA
 
 
 def get_fallback_player_catalog(df_teams=None, scoring_format=DEFAULT_SCORING_FORMAT):
-    """Returns a built-in NFL player + team DEF catalog when nflverse is unreachable."""
+    """Returns a built-in NFL player + team DEF catalog when nflverse is unreachable.
+
+    Every entry is explicitly tagged with ``provenance_status="degraded"`` and
+    ``is_fallback=True`` so callers and UI layers never mistake static baselines
+    for live nflverse projections.
+    """
     fmt = normalize_scoring_format(scoring_format)
     catalog = [
         {
             **p,
             "PPG": adjust_fallback_ppg(p["PPG"], p["Real_Pos"], fmt),
+            "provenance_status": "degraded",
+            "is_fallback": True,
         }
         for p in _FALLBACK_PLAYERS
     ]
@@ -372,6 +379,8 @@ def get_fallback_player_catalog(df_teams=None, scoring_format=DEFAULT_SCORING_FO
                         "NFL_Team": normalize_team_abbr(row["abbr"]),
                         "Real_Pos": "DEF",
                         "PPG": 7.0,
+                        "provenance_status": "degraded",
+                        "is_fallback": True,
                     }
                 )
     return catalog

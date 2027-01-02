@@ -769,16 +769,31 @@ def main(backfill=False):
         ].to_csv("team_rankings.csv", index=False)
 
     # -------------------------------------------------------------------------
-    # PART F: WRITE DATA FRESHNESS MANIFEST
+    # PART F: WRITE DATA FRESHNESS MANIFEST (portfolio-data-contract v2)
     # -------------------------------------------------------------------------
-    output_files = [
-        "weekly_predictions.csv",
-        "team_rankings.csv",
-        "model_metrics.csv",
-        "feature_weights.csv",
+    import hashlib
+
+    dataset_specs = [
+        (
+            "weekly_predictions",
+            "weekly_predictions.csv",
+            "nflverse Play-by-Play & Schedule Walk-Forward Predictions",
+        ),
+        ("team_rankings", "team_rankings.csv", "nflverse EPA Team Power Rankings"),
+        (
+            "model_metrics",
+            "model_metrics.csv",
+            "Out-of-Time Walk-Forward Model Calibration Metrics",
+        ),
+        (
+            "feature_weights",
+            "feature_weights.csv",
+            "Logistic Win-Probability Model Feature Weights",
+        ),
     ]
+    run_ts_iso = run_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
     row_counts = {}
-    for filename in output_files:
+    for _, filename, _ in dataset_specs:
         if os.path.exists(filename):
             row_counts[filename] = len(pd.read_csv(filename))
         else:
@@ -793,12 +808,41 @@ def main(backfill=False):
         if not completed_season.empty:
             latest_completed_week = int(completed_season["week"].max())
 
+    vintage_label = f"{int(current_year)} Season (Week {latest_completed_week})"
+    datasets_v2 = []
+    for dataset_id, filename, source_name in dataset_specs:
+        sha256_hex = None
+        if os.path.exists(filename):
+            with open(filename, "rb") as fh:
+                sha256_hex = hashlib.sha256(fh.read()).hexdigest()
+        datasets_v2.append(
+            {
+                "dataset_id": dataset_id,
+                "file": filename,
+                "source_name": source_name,
+                "upstream_url": "https://github.com/nflverse/nflverse-data/releases",
+                "vintage": vintage_label,
+                "record_count": row_counts[filename],
+                "refreshed_at_utc": run_ts_iso if sha256_hex else None,
+                "max_age_days": 14,
+                "sha256": sha256_hex,
+                "provenance_status": "verified"
+                if sha256_hex and row_counts[filename] > 0
+                else "missing",
+            }
+        )
+
     manifest = {
-        "last_run_utc": run_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "schema_version": 2,
+        "contract_version": "2.0",
+        "repository": "redaxelnos/nfl-success-map",
+        "generated_at_utc": run_ts_iso,
+        "last_run_utc": run_ts_iso,
         "season": int(current_year),
         "seasons_ingested": [int(y) for y in years_to_pull],
         "latest_completed_week": latest_completed_week,
         "row_counts": row_counts,
+        "datasets": datasets_v2,
     }
     with open(MANIFEST_FILE, "w", encoding="utf-8") as mf:
         json.dump(manifest, mf, indent=2)
