@@ -396,7 +396,19 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
         "wait" in info.value.lower() and "sync" in info.value.lower() for info in at_session_1.info
     )
 
-    # Immediate Click 3 on session 2 (process-wide cooldown across sessions): zero remote fetches.
+    # Immediate Click 3 on session 2 (session-scoped cooldown): Session 2 is NOT blocked by Session 1.
+    clock["now"] += 5.0
+    remote_fetches.clear()
+    _get_sync_button(at_session_2).click().run()
+    assert not at_session_2.exception
+    scoreboard_fetches_session_2 = [
+        u for m, u, _ in remote_fetches if m == "requests.get" and "scoreboard" in u
+    ]
+    fantasy_fetches_session_2 = [u for m, u, _ in remote_fetches if m == "fantasy_pipeline"]
+    assert len(scoreboard_fetches_session_2) == 1
+    assert len(fantasy_fetches_session_2) == 1
+
+    # Immediate repeat click on session 2 (within session 2's own 60s cooldown): zero remote fetches.
     clock["now"] += 5.0
     remote_fetches.clear()
     _get_sync_button(at_session_2).click().run()
@@ -422,6 +434,175 @@ def test_manual_sync_preserves_csv_caches_and_enforces_cooldown(remote_fetches, 
     assert len(nflverse_fetches_after_expiry) == 0
     assert len(scoreboard_fetches_after_expiry) == 1
     assert len(fantasy_fetches_after_expiry) == 1
+
+
+def test_force_sync_enforces_session_scoped_cooldown_across_sessions(remote_fetches, monkeypatch):
+    """Force Real-Time Sync enforces a 60s cooldown per session without blocking other sessions."""
+    clock = {"now": 1500.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+
+    at_session_1 = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    assert not at_session_1.exception
+    at_session_2 = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    assert not at_session_2.exception
+
+    # Click 1 on session 1 refreshes live endpoints with zero nflverse reloads.
+    remote_fetches.clear()
+    _get_sync_button(at_session_1).click().run()
+    assert not at_session_1.exception
+    assert [u for m, u, _ in remote_fetches if m in ("pd.read_parquet", "pd.read_csv")] == []
+    assert len([u for m, u, _ in remote_fetches if m == "requests.get" and "scoreboard" in u]) == 1
+    assert len([u for m, u, _ in remote_fetches if m == "fantasy_pipeline"]) == 1
+
+    # Immediate repeat click on session 1 is blocked by session 1's cooldown.
+    clock["now"] += 10.0
+    remote_fetches.clear()
+    _get_sync_button(at_session_1).click().run()
+    assert not at_session_1.exception
+    assert remote_fetches == []
+    assert any(
+        "wait" in info.value.lower() and "sync" in info.value.lower() for info in at_session_1.info
+    )
+
+    # Session 2 is NOT blocked by session 1's cooldown.
+    clock["now"] += 5.0
+    remote_fetches.clear()
+    _get_sync_button(at_session_2).click().run()
+    assert not at_session_2.exception
+    assert [u for m, u, _ in remote_fetches if m in ("pd.read_parquet", "pd.read_csv")] == []
+    assert len([u for m, u, _ in remote_fetches if m == "requests.get" and "scoreboard" in u]) == 1
+    assert len([u for m, u, _ in remote_fetches if m == "fantasy_pipeline"]) == 1
+
+    # Immediate repeat click on session 2 IS blocked by session 2's own cooldown.
+    clock["now"] += 5.0
+    remote_fetches.clear()
+    _get_sync_button(at_session_2).click().run()
+    assert not at_session_2.exception
+    assert remote_fetches == []
+    assert any(
+        "wait" in info.value.lower() and "sync" in info.value.lower() for info in at_session_2.info
+    )
+
+    # After 60s expiry, session 2 can sync again with zero nflverse reloads.
+    clock["now"] += 60.0
+    remote_fetches.clear()
+    _get_sync_button(at_session_2).click().run()
+    assert not at_session_2.exception
+    assert [u for m, u, _ in remote_fetches if m in ("pd.read_parquet", "pd.read_csv")] == []
+    assert len([u for m, u, _ in remote_fetches if m == "requests.get" and "scoreboard" in u]) == 1
+    assert len([u for m, u, _ in remote_fetches if m == "fantasy_pipeline"]) == 1
+
+
+def test_force_sync_hidden_in_static_locked_and_empty_sleeper_modes(remote_fetches, monkeypatch):
+    """Force Real-Time Sync renders only in authorized Yahoo or active Sleeper modes."""
+    for static_mode in ("demo", "manual", "sleeper"):
+        at = AppTest.from_file(APP_PATH, default_timeout=30)
+        at.session_state["fantasy_roster_mode"] = static_mode
+        at.session_state["fantasy_mode_switcher"] = static_mode
+        at.run()
+        assert not at.exception
+        assert not any("Force Real-Time Sync" in (b.label or "") for b in at.button), (
+            f"Force Real-Time Sync should not render in {static_mode} mode without active live sync"
+        )
+
+    # Locked Yahoo mode (unauthorized visitor) must also hide Force Real-Time Sync.
+    monkeypatch.setattr(st, "user", SimpleNamespace(is_logged_in=False, email=None))
+    at_locked = AppTest.from_file(APP_PATH, default_timeout=30)
+    at_locked.session_state["fantasy_roster_mode"] = "yahoo"
+    at_locked.session_state["fantasy_mode_switcher"] = "yahoo"
+    at_locked.run()
+    assert not at_locked.exception
+    assert not any("Force Real-Time Sync" in (b.label or "") for b in at_locked.button)
+
+
+def test_force_sync_scopes_cooldown_and_cache_clearing_per_source_mode(remote_fetches, monkeypatch):
+    """Syncing Yahoo does not block Sleeper or clear Sleeper caches in the same session, and vice versa."""
+    clock = {"now": 2000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["now"])
+
+    sleeper_fetches = []
+    orig_get = requests.get
+
+    def sleeper_aware_get(url, *args, **kwargs):
+        if "api.sleeper.app/v1/user/" in url and "/leagues/" not in url:
+            sleeper_fetches.append(("user", url))
+            return _FakeResponse({"user_id": "u1", "display_name": "sleeper_user"})
+        if "api.sleeper.app/v1/user/u1/leagues/nfl/" in url:
+            sleeper_fetches.append(("leagues", url))
+            return _FakeResponse([{"league_id": "lg1", "name": "Sleeper Test League"}])
+        if "api.sleeper.app/v1/league/lg1/rosters" in url:
+            sleeper_fetches.append(("rosters", url))
+            return _FakeResponse([{"owner_id": "u1", "starters": ["4046"], "players": ["4046"]}])
+        if "api.sleeper.app/v1/league/lg1/users" in url:
+            sleeper_fetches.append(("users", url))
+            return _FakeResponse([{"user_id": "u1", "display_name": "sleeper_user"}])
+        if "api.sleeper.app/v1/players/nfl" in url:
+            sleeper_fetches.append(("players", url))
+            return _FakeResponse(
+                {
+                    "4046": {
+                        "full_name": "Patrick Mahomes",
+                        "position": "QB",
+                        "team": "KC",
+                        "injury_status": None,
+                    }
+                }
+            )
+        return orig_get(url, *args, **kwargs)
+
+    monkeypatch.setattr(requests, "get", sleeper_aware_get)
+
+    # Start in authorized Yahoo mode, then warm Sleeper cache in the same session.
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    assert not at.exception
+    assert at.session_state["fantasy_roster_mode"] == "yahoo"
+
+    at.session_state["fantasy_roster_mode"] = "sleeper"
+    at.session_state["fantasy_mode_switcher"] = "sleeper"
+    at.session_state["sleeper_active_username"] = "sleeper_user"
+    at.run()
+    assert not at.exception
+    assert any("Force Real-Time Sync" in (b.label or "") for b in at.button)
+
+    # Click Force Real-Time Sync in Sleeper mode: refreshes Sleeper + scoreboard, NOT Yahoo.
+    remote_fetches.clear()
+    sleeper_fetches.clear()
+    _get_sync_button(at).click().run()
+    assert not at.exception
+    assert any(kind == "leagues" for kind, _ in sleeper_fetches)
+    assert any(kind == "rosters" for kind, _ in sleeper_fetches)
+    assert len([u for m, u, _ in remote_fetches if m == "requests.get" and "scoreboard" in u]) == 1
+    assert len([u for m, u, _ in remote_fetches if m == "fantasy_pipeline"]) == 0
+
+    # Switch back to Yahoo within 10s: Yahoo is NOT blocked by Sleeper's cooldown!
+    clock["now"] += 10.0
+    at.session_state["fantasy_roster_mode"] = "yahoo"
+    at.session_state["fantasy_mode_switcher"] = "yahoo"
+    at.run()
+    assert not at.exception
+
+    remote_fetches.clear()
+    sleeper_fetches.clear()
+    _get_sync_button(at).click().run()
+    assert not at.exception
+    assert len([u for m, u, _ in remote_fetches if m == "fantasy_pipeline"]) == 1
+    assert len([u for m, u, _ in remote_fetches if m == "requests.get" and "scoreboard" in u]) == 1
+    assert sleeper_fetches == []
+
+    # Switching back to Sleeper: Sleeper caches were NOT evicted by Yahoo sync, and Sleeper is still on cooldown.
+    clock["now"] += 5.0
+    at.session_state["fantasy_roster_mode"] = "sleeper"
+    at.session_state["fantasy_mode_switcher"] = "sleeper"
+    sleeper_fetches.clear()
+    at.run()
+    assert not at.exception
+    assert sleeper_fetches == []
+
+    remote_fetches.clear()
+    _get_sync_button(at).click().run()
+    assert not at.exception
+    assert sleeper_fetches == []
+    assert any("wait" in info.value.lower() and "sync" in info.value.lower() for info in at.info)
 
 
 @pytest.mark.parametrize("mode", ["demo", "manual"])

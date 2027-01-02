@@ -468,6 +468,8 @@ def test_app_py_restores_visible_labels_and_passes_theme_to_audit_palette():
     found_filter_input = False
     found_roster_segmented = False
     found_roster_radio = False
+    found_scoring_segmented = False
+    found_scoring_radio = False
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -509,11 +511,23 @@ def test_app_py_restores_visible_labels_and_passes_theme_to_audit_palette():
                 assert label_vis == "visible", (
                     f"Roster Source Mode radio at line {node.lineno} must use visible label"
                 )
+            elif node.func.attr == "segmented_control" and first_arg == "Scoring Format":
+                found_scoring_segmented = True
+                assert label_vis == "visible", (
+                    f"Scoring Format segmented_control at line {node.lineno} must use visible label"
+                )
+            elif node.func.attr == "radio" and first_arg == "Scoring Format":
+                found_scoring_radio = True
+                assert label_vis == "visible", (
+                    f"Scoring Format radio at line {node.lineno} must use visible label"
+                )
 
     assert audit_palette_calls >= 1
     assert found_filter_input
     assert found_roster_segmented
     assert found_roster_radio
+    assert found_scoring_segmented
+    assert found_scoring_radio
 
 
 def test_requirements_txt_unchanged():
