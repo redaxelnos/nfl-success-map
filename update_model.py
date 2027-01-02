@@ -1,8 +1,10 @@
 import argparse
+import concurrent.futures
 import datetime
 import json
 import os
 import sys
+from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
@@ -30,17 +32,32 @@ from nfl_utils import (
 )
 
 DEFAULT_NFLVERSE_SCHEDULE_URL = (
+    "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.parquet"
+)
+FALLBACK_NFLVERSE_SCHEDULE_CSV_URL = (
     "https://github.com/nflverse/nflverse-data/releases/download/schedules/games.csv"
 )
 FALLBACK_NFLVERSE_SCHEDULE_URL = (
     "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv"
 )
+SCHEDULE_COLUMNS = [
+    "game_id",
+    "season",
+    "game_type",
+    "week",
+    "home_team",
+    "away_team",
+    "result",
+    "spread_line",
+    "total_line",
+]
 DEFAULT_NFLVERSE_PBP_URL_TEMPLATE = (
     "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_{year}.parquet"
 )
 FALLBACK_NFLVERSE_PBP_CSV_GZ_URL_TEMPLATE = (
     "https://github.com/nflverse/nflverse-data/releases/download/pbp/play_by_play_{year}.csv.gz"
 )
+PBP_DOWNLOAD_MAX_WORKERS = 4
 PBP_COLUMNS = [
     "game_id",
     "season",
@@ -125,17 +142,28 @@ def get_active_nfl_season(now=None):
     return now.year if now.month >= 8 else now.year - 1
 
 
+def _is_parquet_source(url):
+    return urlparse(str(url)).path.lower().endswith(".parquet")
+
+
 def load_nflverse_schedules(years, schedule_url=None):
     custom_url = schedule_url or os.environ.get("NFLVERSE_SCHEDULE_URL")
     candidate_urls = (
         [custom_url]
         if custom_url
-        else [DEFAULT_NFLVERSE_SCHEDULE_URL, FALLBACK_NFLVERSE_SCHEDULE_URL]
+        else [
+            DEFAULT_NFLVERSE_SCHEDULE_URL,
+            FALLBACK_NFLVERSE_SCHEDULE_CSV_URL,
+            FALLBACK_NFLVERSE_SCHEDULE_URL,
+        ]
     )
     errors = []
     for url in candidate_urls:
         try:
-            sched_df = pd.read_csv(url, low_memory=False)
+            if _is_parquet_source(url):
+                sched_df = pd.read_parquet(url, columns=SCHEDULE_COLUMNS)
+            else:
+                sched_df = pd.read_csv(url, usecols=SCHEDULE_COLUMNS, low_memory=False)
             filtered = sched_df[sched_df["season"].isin(years)].copy()
             if not filtered.empty:
                 return filtered
@@ -145,42 +173,65 @@ def load_nflverse_schedules(years, schedule_url=None):
     raise RuntimeError("Failed to load nflverse schedules: " + "; ".join(errors))
 
 
+def _load_single_season_pbp(year, custom_template=None):
+    season_df = None
+    errors = []
+    parquet_url = (custom_template or DEFAULT_NFLVERSE_PBP_URL_TEMPLATE).format(year=year)
+    try:
+        season_df = pd.read_parquet(parquet_url, columns=PBP_COLUMNS)
+    except (OSError, ValueError, KeyError, RuntimeError, pd.errors.EmptyDataError) as e:
+        errors.append(f"{parquet_url}: {e}")
+        if not custom_template:
+            csv_url = FALLBACK_NFLVERSE_PBP_CSV_GZ_URL_TEMPLATE.format(year=year)
+            try:
+                season_df = pd.read_csv(csv_url, usecols=PBP_COLUMNS, low_memory=False)
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                RuntimeError,
+                pd.errors.EmptyDataError,
+            ) as csv_err:
+                errors.append(f"{csv_url}: {csv_err}")
+
+    if season_df is None or season_df.empty:
+        detail = "; ".join(errors) if errors else "returned 0 rows"
+        raise RuntimeError(f"Failed to load nflverse play-by-play data for {year}: {detail}")
+    return season_df
+
+
 def load_nflverse_pbp(years, pbp_url_template=None):
     custom_template = pbp_url_template or os.environ.get("NFLVERSE_PBP_URL_TEMPLATE")
-    frames = []
-    for year in years:
-        season_df = None
-        errors = []
-        parquet_url = (custom_template or DEFAULT_NFLVERSE_PBP_URL_TEMPLATE).format(year=year)
-        try:
-            season_df = pd.read_parquet(parquet_url, columns=PBP_COLUMNS)
-        except (OSError, ValueError, KeyError, RuntimeError, pd.errors.EmptyDataError) as e:
-            errors.append(f"{parquet_url}: {e}")
-            if not custom_template:
-                csv_url = FALLBACK_NFLVERSE_PBP_CSV_GZ_URL_TEMPLATE.format(year=year)
-                try:
-                    season_df = pd.read_csv(csv_url, usecols=PBP_COLUMNS, low_memory=False)
-                except (
-                    OSError,
-                    ValueError,
-                    KeyError,
-                    RuntimeError,
-                    pd.errors.EmptyDataError,
-                ) as csv_err:
-                    errors.append(f"{csv_url}: {csv_err}")
-
-        if season_df is None or season_df.empty:
-            detail = "; ".join(errors) if errors else "returned 0 rows"
-            raise RuntimeError(f"Failed to load nflverse play-by-play data for {year}: {detail}")
-        frames.append(season_df)
-
-    if not frames:
+    year_list = list(years)
+    if not year_list:
         raise RuntimeError(f"No play-by-play datasets loaded for seasons {years}")
+
+    max_workers = min(PBP_DOWNLOAD_MAX_WORKERS, len(year_list))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [
+            executor.submit(_load_single_season_pbp, year, custom_template) for year in year_list
+        ]
+        frames = [future.result() for future in futures]
 
     pbp_df = pd.concat(frames, ignore_index=True)
     if pbp_df.empty:
         raise RuntimeError(f"Concatenated play-by-play dataset is empty for seasons {years}")
     return pbp_df
+
+
+def compute_ranking_year_turnover_margin(raw_pbp, ranking_year):
+    """Compute per-team turnover margin for ranking_year without copying unused seasons."""
+    to_pbp = raw_pbp[raw_pbp["season"] == ranking_year].copy()
+    to_pbp = clean_abbr(to_pbp, ["posteam", "defteam"])
+    to_take = (
+        to_pbp.groupby("defteam")["interception"].sum()
+        + to_pbp.groupby("defteam")["fumble_lost"].sum()
+    )
+    to_give = (
+        to_pbp.groupby("posteam")["interception"].sum()
+        + to_pbp.groupby("posteam")["fumble_lost"].sum()
+    )
+    return to_take.fillna(0).sub(to_give.fillna(0), fill_value=0).to_dict()
 
 
 def compute_feature_medians(train_df, features=MODEL_FEATURES):
@@ -342,8 +393,11 @@ def main(backfill=False):
     )
 
     try:
-        raw_sched = load_nflverse_schedules(years_to_pull)
-        raw_pbp = load_nflverse_pbp(years_to_pull)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            sched_future = executor.submit(load_nflverse_schedules, years_to_pull)
+            pbp_future = executor.submit(load_nflverse_pbp, years_to_pull)
+            raw_sched = sched_future.result()
+            raw_pbp = pbp_future.result()
     except (OSError, ValueError, KeyError, RuntimeError, pd.errors.EmptyDataError) as e:
         print(f"ERROR pulling nflverse data: {e}", file=sys.stderr)
         sys.exit(1)
@@ -357,13 +411,12 @@ def main(backfill=False):
     sched = raw_sched[raw_sched["game_type"] == "REG"].copy()
     sched = clean_abbr(sched, ["home_team", "away_team"])
 
-    pbp = raw_pbp[(raw_pbp["pass"] == 1) | (raw_pbp["rush"] == 1)].copy()
-    pbp = clean_abbr(pbp, ["posteam", "defteam"])
-    raw_pbp_clean = clean_abbr(raw_pbp.copy(), ["posteam", "defteam"])
-
     current_completed = sched[(sched["season"] == current_year) & (sched["result"].notna())]
     ranking_year = current_year if len(current_completed) >= 10 else current_year - 1
     all_teams = sorted(set(sched["home_team"].unique()) | set(sched["away_team"].unique()))
+
+    pbp = raw_pbp[(raw_pbp["pass"] == 1) | (raw_pbp["rush"] == 1)].copy()
+    pbp = clean_abbr(pbp, ["posteam", "defteam"])
 
     # -------------------------------------------------------------------------
     # PART A: FEATURE ENGINEERING
@@ -668,16 +721,7 @@ def main(backfill=False):
         o_gms = sum([hist_gms.get(o, 0) for o in opp_list])
         team_sos[t] = f".{round((o_pts / o_gms) * 1000):03d}" if o_gms > 0 else ".500"
 
-    to_pbp = raw_pbp_clean[raw_pbp_clean["season"] == ranking_year]
-    to_take = (
-        to_pbp.groupby("defteam")["interception"].sum()
-        + to_pbp.groupby("defteam")["fumble_lost"].sum()
-    )
-    to_give = (
-        to_pbp.groupby("posteam")["interception"].sum()
-        + to_pbp.groupby("posteam")["fumble_lost"].sum()
-    )
-    to_margin = (to_take.fillna(0) - to_give.fillna(0)).to_dict()
+    to_margin = compute_ranking_year_turnover_margin(raw_pbp, ranking_year)
 
     ranking_rows = [
         {
