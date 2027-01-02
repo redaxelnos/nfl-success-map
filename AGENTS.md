@@ -79,11 +79,14 @@ Run the full unit test suite via `python -m pytest` (ensuring the repository roo
 python -m pytest -v
 ```
 
-## Additional Local Code Quality Checks
+## Branch Workflow and Local Code Quality Checks
 
-Run pre-commit hooks or auto-format with Ruff locally:
+- **Pull requests only**: Submit all changes to `main` via pull requests rather than direct pushes or GitHub web uploads, which bypass local pre-commit hooks and pull request CI checks.
+- **Repository ruleset**: Enforce a GitHub branch ruleset on `main` that requires pull requests before merging, blocks direct pushes/web uploads, and requires the `verify` status check from `.github/workflows/ci.yml`.
+- **Pre-commit hooks**: Install the repository's `.pre-commit-config.yaml` hooks (including `ruff` and `ruff-format` pinned to `v0.17.6`) once per clone so formatting and linting run automatically on every local commit before pushing:
 
 ```bash
+pre-commit install
 pre-commit run --all-files
 ruff format .
 ```
