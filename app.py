@@ -49,8 +49,10 @@ from fantasy_roster import (
     DEMO_LEAGUE_NAME,
     MANUAL_LEAGUE_NAME,
     SCORING_FORMATS,
+    STREAMING_POSITIONS,
     VALID_HEALTH_STATUSES,
     VALID_SLOTS,
+    WAIVER_POSITIONS,
     add_manual_player,
     adjust_fallback_ppg,
     apply_bulk_roster_import,
@@ -58,8 +60,12 @@ from fantasy_roster import (
     build_manual_roster_df,
     build_player_catalog_from_weekly,
     build_sleeper_roster_df,
+    build_waiver_wire_board,
+    compute_add_drop_delta,
     compute_scoring_points_series,
     evaluate_bye_week_starters,
+    find_top_streaming_upgrade,
+    format_projected_waiver_targets,
     get_demo_roster_entries,
     get_eligible_slots_for_pos,
     get_fallback_player_catalog,
@@ -1621,7 +1627,7 @@ def load_league_waivers(league_key, positions):
     if not credentials:
         return {}
     try:
-        return fetch_league_waivers(credentials, league_key, list(positions), count=3)
+        return fetch_league_waivers(credentials, league_key, list(positions), count=8)
     except (
         OSError,
         ValueError,
@@ -4289,6 +4295,7 @@ if tab_fantasy is not None:
                     with st.spinner("Refreshing live fantasy and scoreboard caches..."):
                         load_live_rosters_and_meta.clear()
                         load_league_waivers.clear()
+                        st.session_state.pop("yahoo_waivers_loaded", None)
                         load_sleeper_user_leagues.clear()
                         load_sleeper_league_data.clear()
                         fetch_espn_scoreboard.clear()
@@ -4852,10 +4859,54 @@ if tab_fantasy is not None:
 
             current_meta = active_league_metadata.get(selected_league, {})
             league_limits = current_meta.get("settings", {"IR": 1, "BN": 6})
-            waiver_pool = current_meta.get("waivers", {})
+            waiver_pool = dict(current_meta.get("waivers", {}))
+            league_key = current_meta.get("league_key")
 
-            tab_starters, tab_bench, tab_manager_audit = st.tabs(
-                ["🔥 Active Starters", "🛋️ Bench & Reserves", "⚖️ Prescriptive Action Directives"]
+            if (
+                active_mode == "yahoo"
+                and league_key
+                and st.session_state.get("yahoo_waivers_loaded", {}).get(league_key)
+            ):
+                missing_yahoo_positions = [
+                    pos for pos in WAIVER_POSITIONS if pos not in waiver_pool
+                ]
+                if missing_yahoo_positions:
+                    fetched_all_waivers = load_league_waivers(
+                        league_key, tuple(missing_yahoo_positions)
+                    )
+                    if fetched_all_waivers:
+                        waiver_pool = {**waiver_pool, **fetched_all_waivers}
+
+            def _score_waiver_player(player, nfl_team, pos, status):
+                return get_algorithmic_projection(
+                    player,
+                    nfl_team,
+                    pos,
+                    status,
+                    real_ppg_data,
+                    selected_week,
+                    official_schedule,
+                    team_dict,
+                    fallback_sched_df=fallback_sched_df,
+                    scoring_format=active_scoring_format,
+                )
+
+            def _waiver_matchup_info(nfl_team):
+                return get_opponent_def_rank(
+                    nfl_team,
+                    selected_week,
+                    official_schedule,
+                    team_dict,
+                    fallback_sched_df=fallback_sched_df,
+                )
+
+            tab_starters, tab_bench, tab_manager_audit, tab_waivers = st.tabs(
+                [
+                    "🔥 Active Starters",
+                    "🛋️ Bench & Reserves",
+                    "⚖️ Prescriptive Action Directives",
+                    "🔄 Waiver Wire & Streaming",
+                ]
             )
 
             display_cols = [
@@ -5047,7 +5098,6 @@ if tab_fantasy is not None:
                             if bench[bench["Real_Pos"] == pos].empty and pos not in waiver_pool:
                                 unhedged_missing_positions.append(pos)
 
-                        league_key = current_meta.get("league_key")
                         if active_mode == "yahoo" and league_key and unhedged_missing_positions:
                             fetched_waivers = load_league_waivers(
                                 league_key, tuple(sorted(set(unhedged_missing_positions)))
@@ -5063,10 +5113,8 @@ if tab_fantasy is not None:
                             pos_bench = bench[(bench["Real_Pos"] == pos) & (~bench["Is_Bye"])]
 
                             pool = waiver_pool.get(pos, [])
-                            waiver_recommendations = (
-                                [f"**{p['Player']}** ({p['NFL_Team']})" for p in pool[:2]]
-                                if pool
-                                else ["Top Projected Waiver Option"]
+                            waiver_recommendations = format_projected_waiver_targets(
+                                pool, _score_waiver_player, limit=2
                             )
 
                             if pos_bench.empty:
@@ -5096,27 +5144,343 @@ if tab_fantasy is not None:
                                     icon="⚠️",
                                 )
 
+                    full_waiver_board = build_waiver_wire_board(
+                        waiver_pool=waiver_pool,
+                        league_roster_df=league_roster,
+                        projection_fn=_score_waiver_player,
+                        matchup_fn=_waiver_matchup_info,
+                        locked_teams=effective_locked_teams,
+                    )
+
                     kickers_on_bench = bench[bench["Real_Pos"] == "K"]
                     defs_on_bench = bench[bench["Real_Pos"] == "DEF"]
 
                     if not kickers_on_bench.empty:
                         directives_issued = True
+                        k_upgrade = find_top_streaming_upgrade(full_waiver_board, starters, "K")
                         for _, k in kickers_on_bench.iterrows():
-                            st.warning(
-                                f"📉 **PURGE DIRECTIVE:** Drop backup kicker **{k['Player']} ({k['NFL_Team']})**. Zero marginal variance; backup kickers hold negative opportunity cost."
-                            )
+                            if k_upgrade and k_upgrade.get("Starter_Player"):
+                                st.warning(
+                                    f"📉 **PURGE DIRECTIVE:** Drop backup kicker **{k['Player']} ({k['NFL_Team']})**. "
+                                    f"Top streaming upgrade **{k_upgrade['Player']} ({k_upgrade['NFL_Team']}, {k_upgrade['Opponent']}, "
+                                    f"{k_upgrade['Matchup_Proj']:.1f} pts)** outscores starter "
+                                    f"**{k_upgrade['Starter_Player']} ({k_upgrade['Starter_Proj']:.1f} pts)** by **+{k_upgrade['Delta']:.1f} pts**."
+                                )
+                            else:
+                                st.warning(
+                                    f"📉 **PURGE DIRECTIVE:** Drop backup kicker **{k['Player']} ({k['NFL_Team']})**. Zero marginal variance; backup kickers hold negative opportunity cost."
+                                )
 
                     if not defs_on_bench.empty:
                         directives_issued = True
+                        def_upgrade = find_top_streaming_upgrade(full_waiver_board, starters, "DEF")
                         for _, d in defs_on_bench.iterrows():
-                            st.warning(
-                                f"📉 **PURGE DIRECTIVE:** Drop backup defense **{d['Player']} ({d['NFL_Team']})**. Defensive streaming assets are redundant roster holds."
-                            )
+                            if def_upgrade and def_upgrade.get("Starter_Player"):
+                                st.warning(
+                                    f"📉 **PURGE DIRECTIVE:** Drop backup defense **{d['Player']} ({d['NFL_Team']})**. "
+                                    f"Top streaming upgrade **{def_upgrade['Player']} ({def_upgrade['NFL_Team']}, {def_upgrade['Opponent']}, "
+                                    f"{def_upgrade['Matchup_Proj']:.1f} pts)** outscores starter "
+                                    f"**{def_upgrade['Starter_Player']} ({def_upgrade['Starter_Proj']:.1f} pts)** by **+{def_upgrade['Delta']:.1f} pts**."
+                                )
+                            else:
+                                st.warning(
+                                    f"📉 **PURGE DIRECTIVE:** Drop backup defense **{d['Player']} ({d['NFL_Team']})**. Defensive streaming assets are redundant roster holds."
+                                )
 
                     if not directives_issued:
                         st.success(
                             "✅ **Zero-Sum Validation:** Roster is mathematically calibrated. Zero structural inefficiencies, unhedged starting liabilities, or Start/Sit errors detected."
                         )
+
+            with tab_waivers:
+                swap_feedback = st.session_state.pop("waiver_swap_feedback", None)
+                if swap_feedback:
+                    st.success(swap_feedback)
+
+                if active_mode == "yahoo" and league_key:
+                    missing_waiver_positions = [
+                        pos for pos in WAIVER_POSITIONS if pos not in waiver_pool
+                    ]
+                    if missing_waiver_positions:
+                        col_yw_msg, col_yw_btn = st.columns([3.2, 1.3], vertical_alignment="center")
+                        with col_yw_msg:
+                            st.info(
+                                "Yahoo waiver wire pools are fetched on demand (read-only) to keep initial league sync fast."
+                            )
+                        with col_yw_btn:
+                            if st.button(
+                                "🔄 Load Live Yahoo Waivers",
+                                type="primary",
+                                width="stretch",
+                                key="load_yahoo_waivers_btn",
+                            ):
+                                st.session_state.setdefault("yahoo_waivers_loaded", {})[
+                                    league_key
+                                ] = True
+                                st.rerun()
+
+                col_pos_filter, col_stream_toggle, col_locked_toggle = st.columns(
+                    [3.6, 2.2, 1.4], vertical_alignment="bottom"
+                )
+                pos_filter_options = ["All", *WAIVER_POSITIONS]
+                with col_pos_filter:
+                    if hasattr(st, "segmented_control"):
+                        selected_waiver_pos = st.segmented_control(
+                            "Position Filter",
+                            options=pos_filter_options,
+                            default="All",
+                            key="waiver_pos_filter",
+                        )
+                        if selected_waiver_pos is None:
+                            selected_waiver_pos = "All"
+                    else:
+                        selected_waiver_pos = st.radio(
+                            "Position Filter",
+                            options=pos_filter_options,
+                            index=0,
+                            horizontal=True,
+                            key="waiver_pos_filter_radio",
+                        )
+                with col_stream_toggle:
+                    streaming_focus = st.toggle(
+                        "⚡ Streaming Focus (TE / K / DEF)",
+                        value=False,
+                        key="waiver_streaming_focus",
+                    )
+                with col_locked_toggle:
+                    hide_locked_teams = st.checkbox(
+                        "Hide Locked Teams",
+                        value=bool(effective_locked_teams),
+                        key="waiver_hide_locked",
+                    )
+
+                filtered_waiver_board = full_waiver_board.copy()
+                if not filtered_waiver_board.empty:
+                    if streaming_focus:
+                        filtered_waiver_board = filtered_waiver_board[
+                            filtered_waiver_board["Position"].isin(STREAMING_POSITIONS)
+                        ]
+                    elif selected_waiver_pos != "All":
+                        filtered_waiver_board = filtered_waiver_board[
+                            filtered_waiver_board["Position"] == selected_waiver_pos
+                        ]
+                    if hide_locked_teams:
+                        filtered_waiver_board = filtered_waiver_board[
+                            ~filtered_waiver_board["Is_Locked"]
+                        ]
+                    filtered_waiver_board = filtered_waiver_board.reset_index(drop=True)
+
+                col_waiver_table, col_sim = st.columns([7, 3], gap="large")
+                selected_row_idx = 0
+
+                with col_waiver_table:
+                    render_section_heading(
+                        f"Top Available Free Agents & Streamers (Week {selected_week})",
+                        level=3,
+                    )
+                    if streaming_focus:
+                        st.caption(
+                            "Streaming Focus active (TE / K / DEF) · Ranked by matchup-adjusted projections."
+                        )
+                    elif active_mode == "manual":
+                        st.caption(
+                            "Click any row to load into Simulate Add/Drop · Ranked by matchup-adjusted projections."
+                        )
+                    else:
+                        st.caption(
+                            "Ranked by matchup-adjusted projections · Compare Add/Drop Delta against your weakest rostered player at each position."
+                        )
+
+                    if filtered_waiver_board.empty:
+                        st.info(
+                            "No available free agents match the current filters. "
+                            "Try switching to **All** positions, turning off **Hide Locked Teams**, "
+                            "or loading live Yahoo waivers."
+                        )
+                    else:
+                        waiver_display = pd.DataFrame(
+                            {
+                                "Player": filtered_waiver_board["Player"],
+                                "Pos": filtered_waiver_board["Position"],
+                                "Team": filtered_waiver_board["NFL_Team"],
+                                "Matchup": filtered_waiver_board["Opponent"],
+                                "Opp Def Rank": filtered_waiver_board["Opp_Def_Rank"].apply(
+                                    lambda r: f"#{int(r)}"
+                                ),
+                                "Matchup Proj": filtered_waiver_board["Matchup_Proj"],
+                                "Weakest Rostered": filtered_waiver_board["Weakest_Rostered_Proj"],
+                                "Add/Drop Delta": filtered_waiver_board["Add_Drop_Delta"],
+                            }
+                        )
+
+                        def _style_delta_cell(val):
+                            try:
+                                num = float(val)
+                            except (TypeError, ValueError):
+                                return ""
+                            if num > 0:
+                                return "color: #007230; background-color: rgba(127, 252, 151, 0.28); font-weight: 600;"
+                            if num < 0:
+                                return "color: #93000a;"
+                            return ""
+
+                        styled_waiver = waiver_display.style.map(
+                            _style_delta_cell, subset=["Add/Drop Delta"]
+                        )
+                        table_event = st.dataframe(
+                            styled_waiver,
+                            width="stretch",
+                            hide_index=True,
+                            on_select="rerun",
+                            selection_mode="single-row",
+                            key="waiver_wire_table",
+                            column_config={
+                                "Opp Def Rank": st.column_config.TextColumn(
+                                    "Opp Def", width="small"
+                                ),
+                                "Matchup Proj": st.column_config.NumberColumn(
+                                    "Proj", format="%.1f pts", width="small"
+                                ),
+                                "Weakest Rostered": st.column_config.NumberColumn(
+                                    "Weakest", format="%.1f pts", width="small"
+                                ),
+                                "Add/Drop Delta": st.column_config.NumberColumn(
+                                    "Delta", format="%+.1f", width="small"
+                                ),
+                            },
+                        )
+                        sel_rows = (
+                            getattr(getattr(table_event, "selection", None), "rows", None) or []
+                        )
+                        if sel_rows and 0 <= sel_rows[0] < len(filtered_waiver_board):
+                            selected_row_idx = int(sel_rows[0])
+
+                with col_sim:
+                    with st.container(border=True):
+                        render_section_heading("Simulate Add/Drop", level=3)
+                        if filtered_waiver_board.empty:
+                            st.caption(
+                                "Select a position with available players to simulate a move."
+                            )
+                        else:
+                            target_labels = [
+                                f"{row['Player']} ({row['Position']} · {row['Matchup_Proj']:.1f} pts)"
+                                for _, row in filtered_waiver_board.iterrows()
+                            ]
+                            chosen_target_label = st.selectbox(
+                                "Selected Target",
+                                options=target_labels,
+                                index=selected_row_idx,
+                                key=f"waiver_sim_target_select_{selected_waiver_pos}_{int(streaming_focus)}",
+                            )
+                            target_idx = target_labels.index(chosen_target_label)
+                            target_row = filtered_waiver_board.iloc[target_idx]
+
+                            if active_mode == "manual":
+                                drop_candidates_df = league_roster.copy()
+                                drop_candidates_df["_same_pos"] = (
+                                    drop_candidates_df["Real_Pos"].astype(str).str.upper()
+                                    == str(target_row["Position"]).upper()
+                                )
+                                drop_candidates_df = drop_candidates_df.sort_values(
+                                    ["_same_pos", "Matchup_Proj", "Player"],
+                                    ascending=[False, True, True],
+                                ).reset_index(drop=True)
+
+                                drop_labels = [
+                                    f"{r['Player']} ({r['Fantasy_Slot']} · {float(r['Matchup_Proj']):.1f} pts)"
+                                    for _, r in drop_candidates_df.iterrows()
+                                ]
+                                default_drop_idx = 0
+                                weakest_name = str(target_row.get("Weakest_Rostered_Player") or "")
+                                if weakest_name:
+                                    for idx_d, r_d in drop_candidates_df.iterrows():
+                                        if str(r_d["Player"]) == weakest_name:
+                                            default_drop_idx = int(idx_d)
+                                            break
+
+                                chosen_drop_label = st.selectbox(
+                                    "Drop Candidate",
+                                    options=drop_labels,
+                                    index=default_drop_idx,
+                                    key=f"waiver_sim_drop_select_{target_row['Position']}",
+                                )
+                                drop_idx = drop_labels.index(chosen_drop_label)
+                                drop_row = drop_candidates_df.iloc[drop_idx]
+
+                                sim_delta = compute_add_drop_delta(
+                                    target_row["Matchup_Proj"], drop_row["Matchup_Proj"]
+                                )
+                                delta_text = (
+                                    f"**Net Projected Gain:** {sim_delta:+.1f} Projected Points "
+                                    f"(Week {selected_week})"
+                                )
+                                if sim_delta > 0:
+                                    st.success(delta_text)
+                                elif sim_delta < 0:
+                                    st.warning(delta_text)
+                                else:
+                                    st.info(delta_text)
+
+                                if st.button(
+                                    "Apply Swap to Roster",
+                                    type="primary",
+                                    width="stretch",
+                                    key="waiver_apply_swap_btn",
+                                ):
+                                    drop_slot = str(drop_row.get("Fantasy_Slot") or "BN").upper()
+                                    eligible_slots = get_eligible_slots_for_pos(
+                                        target_row["Position"]
+                                    )
+                                    assigned_slot = (
+                                        drop_slot if drop_slot in eligible_slots else "BN"
+                                    )
+                                    updated_entries = remove_manual_player(
+                                        st.session_state.manual_roster_entries,
+                                        str(drop_row["Player"]),
+                                    )
+                                    updated_entries = add_manual_player(
+                                        updated_entries,
+                                        player=str(target_row["Player"]),
+                                        nfl_team=str(target_row["NFL_Team"]),
+                                        real_pos=str(target_row["Position"]),
+                                        fantasy_slot=assigned_slot,
+                                        health_status=str(target_row.get("Status") or "Healthy"),
+                                    )
+                                    st.session_state.manual_roster_entries = updated_entries
+                                    st.session_state["waiver_swap_feedback"] = (
+                                        f"Swapped in **{target_row['Player']}** ({assigned_slot}) "
+                                        f"for **{drop_row['Player']}** ({sim_delta:+.1f} projected pts in Week {selected_week})."
+                                    )
+                                    st.rerun()
+                            else:
+                                st.markdown(
+                                    f"**Weakest Rostered ({target_row['Position']}):** "
+                                    f"{target_row['Weakest_Rostered']}"
+                                )
+                                preview_delta = float(target_row["Add_Drop_Delta"])
+                                preview_text = (
+                                    f"**Net Projected Gain:** {preview_delta:+.1f} Projected Points "
+                                    f"(Week {selected_week})"
+                                )
+                                if preview_delta > 0:
+                                    st.success(preview_text)
+                                elif preview_delta < 0:
+                                    st.warning(preview_text)
+                                else:
+                                    st.info(preview_text)
+
+                                if active_mode == "yahoo":
+                                    st.caption(
+                                        "Live Yahoo Sync is read-only. Switch to Manual Roster Builder to simulate roster swaps."
+                                    )
+                                st.button(
+                                    "Simulate Swap in Manual Builder",
+                                    width="stretch",
+                                    key="waiver_switch_manual_btn",
+                                    on_click=_set_fantasy_mode,
+                                    args=("manual",),
+                                )
 
             if active_mode == "yahoo":
                 st.markdown(

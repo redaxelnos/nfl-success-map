@@ -12,7 +12,8 @@ from yahoo_oauth import OAuth2
 logger = logging.getLogger(__name__)
 
 MAX_SYNC_WORKERS = 4
-DEFAULT_WAIVER_POSITIONS = ("QB", "RB", "WR")
+DEFAULT_WAIVER_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DEF")
+DEFAULT_WAIVER_COUNT = 8
 
 ROSTER_COLUMNS = [
     "League",
@@ -223,7 +224,7 @@ def fetch_league_details(oauth, league_key, fallback_name=None):
     return default_name, dict(DEFAULT_LEAGUE_SETTINGS)
 
 
-def fetch_top_available_players(oauth, league_key, position="QB", count=4):
+def fetch_top_available_players(oauth, league_key, position="QB", count=DEFAULT_WAIVER_COUNT):
     """Scans the waiver wire and free agent pool for top-ranked replacement assets."""
     url = f"https://fantasysports.yahooapis.com/fantasy/v2/league/{league_key}/players;status=A;position={position};sort=AR;count={count}?format=json"
     available = []
@@ -267,7 +268,7 @@ def fetch_top_available_players(oauth, league_key, position="QB", count=4):
     return available
 
 
-def fetch_league_waivers(oauth_credentials, league_key, positions, count=3):
+def fetch_league_waivers(oauth_credentials, league_key, positions, count=DEFAULT_WAIVER_COUNT):
     """Authenticates once and fetches top available waiver players for requested positions in parallel."""
     if not league_key or not positions:
         return {}
@@ -316,7 +317,10 @@ def _extract_yahoo_teams_list(data):
         return []
 
     teams_list = []
-    game_count = int(games.get("count", 0) or 0)
+    if "count" in games:
+        game_count = int(games.get("count", 0) or 0)
+    else:
+        game_count = sum(1 for k in games if str(k).isdigit())
     for g_idx in range(game_count):
         g_obj = games.get(str(g_idx))
         if not isinstance(g_obj, dict):
@@ -415,7 +419,7 @@ def fetch_complete_fantasy_state(oauth_credentials, allowed_league_ids=None, inc
                             oauth,
                             league_key,
                             position=pos,
-                            count=3,
+                            count=DEFAULT_WAIVER_COUNT,
                         )
                         waiver_futures[fut] = (league_key, pos)
 
