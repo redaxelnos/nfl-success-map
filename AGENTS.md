@@ -47,7 +47,7 @@ ruff format --check .
 ### 3. Syntax Compilation Check
 
 ```bash
-python -m py_compile a11y_helpers.py app.py fantasy_pipeline.py fantasy_roster.py update_model.py
+python -m py_compile a11y_helpers.py app.py ats_audit.py fantasy_pipeline.py fantasy_roster.py feed_status.py forecast_state.py nfl_utils.py power_rankings.py slate_board.py update_model.py tests/*.py
 ```
 
 ### 4. Dependency and Module Import Smoke Check

@@ -33,7 +33,7 @@ jobs:
           python -m pip install --upgrade pip
           # Install pinned runtime dependencies (including pandas, numpy, scikit-learn, and pyarrow)
           pip install -r requirements.txt
-          pip install pandas numpy scikit-learn pyarrow pytest
+          pip install pytest==9.2.0
       - name: Run Update Script
         run: python update_model.py
       - name: Run Model & Sanity Tests
