@@ -71,11 +71,12 @@ print('All nfl-success-map dependencies and modules imported successfully')
 "
 ```
 
-### 5. Unit Test Suite
+### 5. Workflow Timeout & Unit Test Suite
 
-Run the full unit test suite via `python -m pytest` (ensuring the repository root is on `sys.path`):
+Run the workflow timeout enforcement test and full unit test suite via `python -m pytest` (ensuring the repository root is on `sys.path`):
 
 ```bash
+python -m pytest -v tests/test_workflow_timeouts.py
 python -m pytest -v
 ```
 
