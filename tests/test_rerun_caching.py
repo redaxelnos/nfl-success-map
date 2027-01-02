@@ -63,6 +63,7 @@ def _load_cached_app_helpers():
 
     wanted_funcs = {
         "_get_file_mtime_ns",
+        "_record_provenance_issue",
         "load_team_data",
         "load_weekly_predictions_csv",
         "load_model_metrics_csv",
@@ -100,6 +101,7 @@ def _load_cached_app_helpers():
         "DEFAULT_MAP_ACCESSIBLE_TITLE": DEFAULT_MAP_ACCESSIBLE_TITLE,
         "add_map_a11y_attributes": add_map_a11y_attributes,
         "create_accessible_team_marker": create_accessible_team_marker,
+        "_NFL_RUNTIME_PROVENANCE_ISSUES": [],
     }
     exec(compile(module, str(APP_PATH), "exec"), ns)
     return ns

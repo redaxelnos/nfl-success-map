@@ -124,6 +124,8 @@ TEAM_MODEL_FEATURES = (
     "exp_to_margin",
 )
 EXPANDED_TEAM_METRICS = (
+    "off_epa",
+    "def_epa",
     *TEAM_MODEL_FEATURES,
     "actual_to_margin",
 )
@@ -701,35 +703,6 @@ def main(backfill=False):
 
     cols_to_expand = list(EXPANDED_TEAM_METRICS)
     team_games = add_pregame_cumulative_features(team_games, cols_to_expand)
-    team_games = team_games.sort_values(["season", "week"]).reset_index(drop=True)
-
-    cols_to_expand = [
-        "off_epa",
-        "off_early_pass_epa",
-        "off_rush_epa",
-        "off_success",
-        "off_explosive",
-        "def_epa",
-        "def_early_pass_epa",
-        "def_rush_epa",
-        "def_success",
-        "def_explosive",
-        "exp_to_margin",
-        "actual_to_margin",
-    ]
-
-    for c in cols_to_expand:
-        team_games[f"cum_{c}"] = team_games.groupby(["season", "team"])[c].transform(
-            lambda x: x.expanding().mean().shift(1)
-        )
-
-    season_means = team_games.groupby(["season", "team"])[cols_to_expand].mean().reset_index()
-    season_means["season"] += 1
-    season_means = season_means.rename(columns={c: f"prev_{c}" for c in cols_to_expand})
-
-    team_games = pd.merge(team_games, season_means, on=["season", "team"], how="left")
-    for c in cols_to_expand:
-        team_games[f"cum_{c}"] = team_games[f"cum_{c}"].fillna(team_games[f"prev_{c}"]).fillna(0)
 
     home_features = team_games[["game_id", "team"] + [f"cum_{c}" for c in cols_to_expand]].rename(
         columns={"team": "home_team", **{f"cum_{c}": f"home_{c}" for c in cols_to_expand}}
@@ -956,7 +929,6 @@ def main(backfill=False):
         ),
     ]
     run_ts_iso = run_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
-    output_files = list(OUTPUT_CSV_SCHEMAS.keys())
     row_counts = {}
     for _, filename, _ in dataset_specs:
         if os.path.exists(filename):
