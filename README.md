@@ -22,7 +22,7 @@ An interactive **Streamlit + Folium + scikit-learn** sports analytics and foreca
 
 > **Status:** `live` (see [`portfolio-metadata.json`](portfolio-metadata.json)). Launch the live application on [Streamlit Community Cloud](https://nfl-success-map-6jraysbtpjlwzniacjks39.streamlit.app/).
 >
-> Repository metadata (`description`, `topics`, and `homepage_url`) is synced automatically to GitHub on pushes to `main` touching [`portfolio-metadata.json`](portfolio-metadata.json), [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml), or [`scripts/sync_github_metadata.py`](scripts/sync_github_metadata.py) using a short-lived GitHub App token (`vars.METADATA_SYNC_APP_ID` / `secrets.METADATA_SYNC_APP_PRIVATE_KEY` or `vars.DATA_REFRESH_APP_ID` / `secrets.DATA_REFRESH_APP_PRIVATE_KEY` with `Administration: write`, optional fallback `secrets.METADATA_SYNC_TOKEN`, or `--dry-run` with a warning annotation on `push` if credentials are not configured), and can also be triggered manually via `workflow_dispatch` or verified locally with `python scripts/sync_github_metadata.py --dry-run` (or `--check-homepage`).
+> Repository metadata (`description`, `topics`, and `homepage_url`) is synced automatically to GitHub on pushes to `main` touching [`portfolio-metadata.json`](portfolio-metadata.json) or [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml) using a short-lived GitHub App token (`vars.METADATA_SYNC_APP_ID` / `secrets.METADATA_SYNC_APP_PRIVATE_KEY` or `vars.DATA_REFRESH_APP_ID` / `secrets.DATA_REFRESH_APP_PRIVATE_KEY` with `Administration: write`, optional fallback `secrets.METADATA_SYNC_TOKEN`, or `--dry-run` with a warning annotation on `push` if credentials are not configured), and can also be triggered manually via `workflow_dispatch` or verified locally with `sync-github-metadata --dry-run` (or `--check-homepage`).
 
 ## Repository Contents
 
@@ -44,8 +44,6 @@ An interactive **Streamlit + Folium + scikit-learn** sports analytics and foreca
 | [`model_metrics.csv`](model_metrics.csv) | Calibration and accuracy metrics (`accuracy`, Brier score, log loss) across model evaluations. |
 | [`feature_weights.csv`](feature_weights.csv) | Standardized feature coefficients exported from the forecasting pipeline. |
 | [`portfolio-metadata.json`](portfolio-metadata.json) | Standardized GitHub repository metadata manifest (`description`, `topics`, `homepage_url`, `entrypoint`, `live_demo_status`). |
-| [`scripts/validate_readme_and_metadata.py`](scripts/validate_readme_and_metadata.py) | Zero-dependency CI validator checking README structure and `portfolio-metadata.json`. |
-| [`scripts/sync_github_metadata.py`](scripts/sync_github_metadata.py) | Script syncing `portfolio-metadata.json` to GitHub repository settings (automated via `sync-metadata.yml` or invoked manually). |
 | [`pyproject.toml`](pyproject.toml) | Source of truth for direct Python 3.11+ dependencies, Ruff rules, and pytest settings. |
 | [`requirements.txt`](requirements.txt) | Exact-pinned Python 3.11 lockfile compiled from `pyproject.toml`. |
 | [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) | GitHub Codespaces / VS Code Dev Container configuration installing `requirements.txt` and launching Streamlit on port `8501`. |
@@ -81,10 +79,12 @@ Open the repository in GitHub Codespaces. [`.devcontainer/devcontainer.json`](.d
 3. Run automated tests, linting, and documentation/metadata checks:
    ```bash
    pip install ruff==0.17.6 pytest==9.2.0
+   pip install --no-deps "portfolio-docs-tooling @ git+https://github.com/redaxelnos/econ_dev.git@5ffd4ba7db71780454aa37b6edfe82a3ff31f03e#subdirectory=packages/portfolio-docs-tooling"
    ruff check .
    ruff format --check .
    python -m pytest -v
-   python scripts/validate_readme_and_metadata.py
+   validate-readme-and-metadata
+   sync-github-metadata --dry-run
    ```
 
 ## Data Sources & Provenance
