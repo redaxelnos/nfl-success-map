@@ -121,7 +121,7 @@ MODEL_FEATURES = MARKET_FEATURES + TEAM_EFFICIENCY_FEATURES
 def get_active_nfl_season(now=None):
     """Apply the August season boundary so Jan/Feb runs query the active NFL season."""
     if now is None:
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.UTC)
     return now.year if now.month >= 8 else now.year - 1
 
 
@@ -334,7 +334,7 @@ def merge_prediction_ledger(fresh_preds, sched, pred_file="weekly_predictions.cs
 
 
 def main(backfill=False):
-    run_ts = datetime.datetime.now(datetime.timezone.utc)
+    run_ts = datetime.datetime.now(datetime.UTC)
     current_year = get_active_nfl_season(run_ts)
     years_to_pull = [current_year - 3, current_year - 2, current_year - 1, current_year]
     print(
@@ -607,12 +607,16 @@ def main(backfill=False):
 
             n_sims = 10000
             sim_draws = np.random.rand(n_sims, len(upcoming))
-            sim_hw = (sim_draws < upcoming["home_win_prob"].values).astype(float)
+            sim_hw = (sim_draws < upcoming["home_win_prob"].to_numpy()).astype(float)
             sim_aw = 1.0 - sim_hw
 
             sim_st = {t: np.full(n_sims, base_wins.get(t, 0.0)) for t in all_teams}
             for i, (h, a) in enumerate(
-                zip(upcoming["home_team"].values, upcoming["away_team"].values, strict=False)
+                zip(
+                    upcoming["home_team"].to_numpy(),
+                    upcoming["away_team"].to_numpy(),
+                    strict=False,
+                )
             ):
                 sim_st[h] += sim_hw[:, i]
                 sim_st[a] += sim_aw[:, i]

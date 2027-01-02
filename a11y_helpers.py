@@ -22,7 +22,8 @@ from __future__ import annotations
 import html
 import json
 import math
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import folium
 import pandas as pd

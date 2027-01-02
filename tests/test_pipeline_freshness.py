@@ -43,7 +43,7 @@ def _load_app_helpers():
 
 
 def test_august_season_boundary():
-    utc = datetime.timezone.utc
+    utc = datetime.UTC
     assert update_model.get_active_nfl_season(datetime.datetime(2027, 1, 15, tzinfo=utc)) == 2026
     assert update_model.get_active_nfl_season(datetime.datetime(2027, 2, 10, tzinfo=utc)) == 2026
     assert update_model.get_active_nfl_season(datetime.datetime(2027, 7, 31, tzinfo=utc)) == 2026
