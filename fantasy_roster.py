@@ -1084,6 +1084,10 @@ def build_sleeper_roster_df(
 # BULK ROSTER PASTE & CSV IMPORT HELPERS
 # =====================================================================
 
+MAX_BULK_IMPORT_BYTES = 65_536
+MAX_BULK_IMPORT_LINES = 200
+MAX_UNMATCHED_PREVIEW = 25
+
 _BULK_SLOT_ALIASES = {
     "FLEX": "W/R/T",
     "W/R/T": "W/R/T",
@@ -1198,6 +1202,21 @@ def _match_catalog_entry(raw_name, catalog_index, hint_team="", hint_pos=""):
     return candidates[0]
 
 
+def format_unmatched_preview(unmatched, max_entries=MAX_UNMATCHED_PREVIEW, total_count=None):
+    """Formats unmatched player names for UI warnings, truncating beyond max_entries."""
+    items = list(unmatched or [])
+    if not items:
+        return ""
+    limit = max(1, int(max_entries))
+    shown = items[:limit]
+    effective_total = max(len(items), int(total_count)) if total_count is not None else len(items)
+    remaining = max(0, effective_total - len(shown))
+    preview = "Unmatched entries (not imported): " + ", ".join(f"`{name}`" for name in shown)
+    if remaining > 0:
+        preview += f" (+{remaining} more)"
+    return preview
+
+
 def parse_bulk_roster_input(raw_text, player_catalog=None):
     """Parses plain-text lines or CSV roster text and matches players against player_catalog.
 
@@ -1206,18 +1225,38 @@ def parse_bulk_roster_input(raw_text, player_catalog=None):
     CSV format (with header row):
         Player and optional Fantasy_Slot, Health_Status, NFL_Team, Real_Pos columns.
 
+    Raises:
+        ValueError: If raw_text exceeds MAX_BULK_IMPORT_BYTES (UTF-8 encoded) or
+            MAX_BULK_IMPORT_LINES non-empty lines.
+
     Returns:
         dict with keys:
             - "matched": list of normalized manual roster entry dicts
             - "unmatched": list of raw player names that could not be matched
     """
-    if not raw_text or not str(raw_text).strip():
+    if not raw_text:
         return {"matched": [], "unmatched": []}
 
-    cleaned_text = str(raw_text).lstrip("\ufeff").strip()
+    text = str(raw_text)
+    encoded_bytes = len(text.encode("utf-8"))
+    if encoded_bytes > MAX_BULK_IMPORT_BYTES:
+        raise ValueError(
+            f"Bulk roster input exceeds maximum size of {MAX_BULK_IMPORT_BYTES:,} bytes "
+            f"({encoded_bytes:,} bytes provided)."
+        )
+
+    cleaned_text = text.lstrip("\ufeff").strip()
+    if not cleaned_text:
+        return {"matched": [], "unmatched": []}
+
     non_empty_lines = [line for line in cleaned_text.splitlines() if line.strip()]
     if not non_empty_lines:
         return {"matched": [], "unmatched": []}
+    if len(non_empty_lines) > MAX_BULK_IMPORT_LINES:
+        raise ValueError(
+            f"Bulk roster input exceeds maximum of {MAX_BULK_IMPORT_LINES} lines "
+            f"({len(non_empty_lines):,} non-empty lines provided)."
+        )
 
     first_row = next(csv.reader([non_empty_lines[0]]), [])
     header_tokens = {cell.strip().lower().replace(" ", "_") for cell in first_row}
