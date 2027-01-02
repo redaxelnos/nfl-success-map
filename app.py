@@ -28,6 +28,7 @@ from a11y_helpers import (
     get_audit_bar_palette,
     render_accessible_chart,
     render_accessible_map,
+    render_accessible_vega_lite_chart,
     render_bulleted_alert,
     render_hidden_analytics_iframe,
     render_labeled_progress,
@@ -81,6 +82,7 @@ from forecast_state import (
     handle_sidebar_team_change,
     init_forecast_session_state,
     queue_map_team_selection,
+    queue_power_rankings_selection,
     reset_forecast_controls_state,
     resolve_live_weather_state,
     sync_pending_team_and_forecast_state,
@@ -88,8 +90,19 @@ from forecast_state import (
     sync_week_from_slate,
 )
 from nfl_utils import (
+    TEAM_CONF,
+    TEAM_DIV,
     clean_abbr,
     to_espn_abbr,
+)
+from power_rankings import (
+    ALL_DIVISIONS_LABEL,
+    CONFERENCE_OPTIONS,
+    build_epa_tiers_chart_spec,
+    build_leaderboard_display_df,
+    filter_power_rankings,
+    get_division_options,
+    prepare_power_rankings_df,
 )
 from slate_board import (
     DISPLAY_COLUMNS,
@@ -874,6 +887,10 @@ def load_team_data():
                 },
             ]
             df = pd.DataFrame(base_data)
+            df["Conf"] = df["abbr"].map(TEAM_CONF).fillna("Unknown")
+            df["Div"] = df["abbr"].map(TEAM_DIV).fillna("Unknown")
+            df["OffEPA"] = float("nan")
+            df["DefEPA"] = float("nan")
 
             if file_mtime is not None and os.path.exists(rank_file):
                 try:
@@ -884,7 +901,18 @@ def load_team_data():
                         )
                         update_cols = [
                             c
-                            for c in ["Off", "Def", "TO", "SOS", "Rating", "BasePlayoff"]
+                            for c in [
+                                "Off",
+                                "Def",
+                                "TO",
+                                "SOS",
+                                "Rating",
+                                "BasePlayoff",
+                                "OffEPA",
+                                "DefEPA",
+                                "Conf",
+                                "Div",
+                            ]
                             if c in rank_df.columns
                         ]
                         merged = pd.merge(
@@ -2532,6 +2560,8 @@ def_rank = f"#{safe_int(team_df_row.get('Def', 1), 1)}"
 
 sos_val = team_df_row.get("SOS", ".500")
 sos_display = "N/A" if pd.isna(sos_val) or str(sos_val).lower() == "nan" else str(sos_val)
+rating_val = team_df_row.get("Rating")
+rating_display = f"{float(rating_val):.1f}" if pd.notna(rating_val) else "N/A"
 
 st.sidebar.markdown(f"### {st.session_state.selected_team} Profile")
 st.sidebar.caption("TEAM VITALS")
@@ -2541,6 +2571,7 @@ vit_col2.metric("Defensive Rank", def_rank)
 vit_col3, vit_col4 = st.sidebar.columns(2)
 vit_col3.metric("Turnover Margin", to_display)
 vit_col4.metric("Strength of Sched", sos_display)
+st.sidebar.metric("Elo Rating", rating_display)
 st.sidebar.link_button("🎟️ Get Tickets", team_df_row["ticket_link"])
 
 with st.sidebar.expander("🏟️ Stadium & Facility Profile", expanded=False):
@@ -3163,7 +3194,7 @@ if has_matchup:
 # TOP-LEVEL TABBED NAVIGATION
 # =====================================================================
 st.markdown("---")
-tab_labels = ["Matchup Map", "Model Performance", "Fantasy Manager"]
+tab_labels = ["Matchup Map", "Power Rankings", "Model Performance", "Fantasy Manager"]
 
 _CREDENTIAL_QUERY_PARAMS = frozenset({"key", "api_key", "apikey", "access_token", "token"})
 
@@ -3235,8 +3266,9 @@ def resolve_map_tiles(tile_proxy_url=None, carto_api_key=None):
 
 top_tabs = st.tabs(tab_labels)
 tab_map = top_tabs[0]
-tab_perf = top_tabs[1]
-tab_fantasy = top_tabs[2]
+tab_rankings = top_tabs[1]
+tab_perf = top_tabs[2]
+tab_fantasy = top_tabs[3]
 
 
 @st.cache_resource(max_entries=32, show_spinner=False)
@@ -3264,19 +3296,37 @@ def build_nfl_map(
         map_kwargs["attr"] = attr
     m = folium.Map(**map_kwargs)
     active_coords = None
-    for (
-        team,
-        lat,
-        lon,
-        logo_url,
-        off_r,
-        def_r,
-        to_m,
-        sos,
-        base_p,
-        adj_p,
-        stadium,
-    ) in team_markers_tuple:
+    for marker_item in team_markers_tuple:
+        if len(marker_item) >= 12:
+            (
+                team,
+                lat,
+                lon,
+                logo_url,
+                off_r,
+                def_r,
+                to_m,
+                sos,
+                base_p,
+                adj_p,
+                stadium,
+                rating,
+            ) = marker_item[:12]
+        else:
+            (
+                team,
+                lat,
+                lon,
+                logo_url,
+                off_r,
+                def_r,
+                to_m,
+                sos,
+                base_p,
+                adj_p,
+                stadium,
+            ) = marker_item
+            rating = None
         is_selected = team == active_team
         is_opponent = not is_intl and opponent_team is not None and team == opponent_team
 
@@ -3309,6 +3359,11 @@ def build_nfl_map(
         to_safe = html_escape(str(to_m))
         sos_safe = html_escape(str(sos))
         stadium_safe = html_escape(str(stadium))
+        rating_li = (
+            f"<li><strong>Elo Rating:</strong> {html_escape(f'{float(rating):.1f}')}</li>"
+            if rating is not None
+            else ""
+        )
         if is_selected:
             badge_label = html_escape("INTL" if is_intl else str(matchup_loc).upper())
             popup_html = (
@@ -3318,6 +3373,7 @@ def build_nfl_map(
                 f'<span style="background: #ffdad8; color: #bb0027; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px;">{badge_label}</span>'
                 f"</div>"
                 f'<ul style="margin: 0; padding-left: 16px;">'
+                f"{rating_li}"
                 f"<li><strong>Offense:</strong> #{off_r}</li>"
                 f"<li><strong>Defense:</strong> #{def_r}</li>"
                 f"<li><strong>Turnover Margin:</strong> {to_safe}</li>"
@@ -3332,6 +3388,7 @@ def build_nfl_map(
                 f'<div style="font-family: sans-serif; font-size: 13px; line-height: 1.35;">'
                 f'<h3 style="margin: 0 0 6px 0; font-size: 14px;">{team_safe}</h3>'
                 f'<ul style="margin: 0; padding-left: 16px;">'
+                f"{rating_li}"
                 f"<li><strong>Offense:</strong> #{off_r}</li>"
                 f"<li><strong>Defense:</strong> #{def_r}</li>"
                 f"<li><strong>Turnover Margin:</strong> {to_safe}</li>"
@@ -3445,6 +3502,7 @@ with tab_map:
             if pd.notna(row.get("adjusted_playoff"))
             else 50.0,
             str(row.get("stadium", "")),
+            round(float(row["Rating"]), 1) if pd.notna(row.get("Rating")) else 1500.0,
         )
         for _, row in df_teams.iterrows()
     )
@@ -3673,7 +3731,126 @@ with tab_map:
                         st.markdown(f"- {item}")
 
 # =====================================================================
-# TAB 2: MODEL PERFORMANCE (ALGORITHMIC PERFORMANCE + CALIBRATION AUDIT)
+# TAB 2: POWER RANKINGS (32-TEAM ELO LEADERBOARD + EPA TIERS CHART)
+# =====================================================================
+with tab_rankings:
+    league_rankings_df = prepare_power_rankings_df(df_teams)
+
+    pr_col_conf, pr_col_div, pr_col_search, pr_col_export = st.columns(
+        [1, 1.3, 1.6, 1.4], vertical_alignment="bottom"
+    )
+    selected_conf = pr_col_conf.selectbox(
+        "Conference",
+        options=list(CONFERENCE_OPTIONS),
+        key="pr_conf_filter",
+    )
+    division_options = get_division_options(selected_conf)
+    if st.session_state.get("pr_div_filter") not in division_options:
+        st.session_state["pr_div_filter"] = ALL_DIVISIONS_LABEL
+    selected_div = pr_col_div.selectbox(
+        "Division",
+        options=division_options,
+        key="pr_div_filter",
+    )
+    team_search_query = pr_col_search.text_input(
+        "Filter by team",
+        placeholder="Filter by team...",
+        key="pr_team_search",
+    )
+
+    filtered_rankings_df = filter_power_rankings(
+        league_rankings_df,
+        conference=selected_conf,
+        division=selected_div,
+        query=team_search_query,
+    )
+
+    pr_col_export.download_button(
+        label="📥 Export Power Rankings (CSV)",
+        data=build_adjusted_rankings_csv(filtered_rankings_df),
+        file_name=f"nfl_power_rankings_w{selected_week}.csv",
+        mime="text/csv",
+        width="stretch",
+        key="download_power_rankings_csv",
+    )
+
+    render_section_heading("32-Team NFL Power Rankings", level=2)
+    if filtered_rankings_df.empty:
+        st.info(
+            "No NFL teams match the current filters. Clear or adjust Conference, Division, or team search."
+        )
+    else:
+        leaderboard_display_df = build_leaderboard_display_df(filtered_rankings_df)
+        rankings_column_config = {
+            "Rank": st.column_config.NumberColumn("Rank", format="#%d", width=62),
+            "Team": st.column_config.TextColumn("Team", width=165),
+            "Conference": st.column_config.TextColumn("Conf", width=60),
+            "Division": st.column_config.TextColumn("Division", width=88),
+            "Elo Rating": st.column_config.NumberColumn("Elo Rating", format="%.1f", width=86),
+            "Offense Rank": st.column_config.NumberColumn("Off Rank", format="#%d", width=78),
+            "Defense Rank": st.column_config.NumberColumn("Def Rank", format="#%d", width=78),
+            "Turnover Margin": st.column_config.NumberColumn("TO Margin", format="%+d", width=84),
+            "SOS": st.column_config.TextColumn("SOS", width=64),
+            "Base Playoff %": st.column_config.NumberColumn(
+                "Base Playoff %", format="%.1f%%", width=108
+            ),
+            "Adjusted Playoff %": st.column_config.NumberColumn(
+                "Adj. Playoff %", format="%.1f%%", width=108
+            ),
+        }
+        pr_table_height = min(640, 38 + len(leaderboard_display_df) * 35)
+        rankings_event = st.dataframe(
+            leaderboard_display_df,
+            width="stretch",
+            hide_index=True,
+            height=pr_table_height,
+            column_config=rankings_column_config,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="power_rankings_leaderboard",
+        )
+        st.caption(
+            "Click any team row to update the active team in the sidebar and Matchup Map. "
+            "Click any column header to sort."
+        )
+
+        selected_pr_rows = (
+            rankings_event.selection.rows if rankings_event and rankings_event.selection else []
+        )
+        if selected_pr_rows:
+            pr_sel_idx = selected_pr_rows[0]
+            if 0 <= pr_sel_idx < len(filtered_rankings_df):
+                chosen_team = str(filtered_rankings_df.iloc[pr_sel_idx]["team"])
+                if queue_power_rankings_selection(
+                    st.session_state,
+                    chosen_team,
+                    selection_token=(chosen_team, selected_conf, selected_div, team_search_query),
+                ):
+                    st.rerun()
+        else:
+            queue_power_rankings_selection(st.session_state, None)
+
+        render_section_heading("Offensive vs. Defensive EPA Tiers", level=2)
+        epa_spec, epa_table_df, epa_caption, epa_summary, _used_epa = build_epa_tiers_chart_spec(
+            filtered_rankings_df,
+            league_rankings_df,
+            theme=detect_streamlit_theme(),
+            selected_team=st.session_state.selected_team,
+        )
+        render_accessible_vega_lite_chart(
+            None,
+            epa_spec,
+            title="Offensive vs. Defensive EPA Tiers",
+            table_df=epa_table_df,
+            summary=epa_summary,
+            index_label="Team",
+            caption=epa_caption,
+            max_decimals=3,
+            width="stretch",
+        )
+
+# =====================================================================
+# TAB 3: MODEL PERFORMANCE (ALGORITHMIC PERFORMANCE + CALIBRATION AUDIT)
 # =====================================================================
 with tab_perf:
     _render_algorithmic_performance_section()

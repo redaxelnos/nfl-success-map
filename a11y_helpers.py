@@ -752,6 +752,49 @@ def render_accessible_chart(
     return summary_text, table_html
 
 
+def render_accessible_vega_lite_chart(
+    data: pd.DataFrame | None,
+    spec: Mapping[str, Any],
+    *,
+    title: str,
+    table_df: pd.DataFrame | None = None,
+    summary: str | None = None,
+    table_label: str | None = None,
+    index_label: str | None = None,
+    caption: str | None = None,
+    max_decimals: int = 3,
+    **chart_kwargs: Any,
+) -> tuple[str, str]:
+    """Render a Streamlit Vega-Lite chart with a plain-text summary and semantic data table."""
+    if data is None:
+        st.vega_lite_chart(dict(spec), **chart_kwargs)
+    else:
+        st.vega_lite_chart(data, dict(spec), **chart_kwargs)
+
+    if caption:
+        st.caption(caption)
+
+    alt_df = table_df if table_df is not None else (data if data is not None else pd.DataFrame())
+    summary_text = build_chart_summary(
+        alt_df,
+        title=title,
+        summary_override=summary,
+        max_decimals=min(max_decimals, 2) if summary is None else max_decimals,
+    )
+    st.caption(f"Chart summary: {summary_text}")
+
+    toggle_label = table_label or f"View data table: {title}"
+    table_html = build_semantic_table_html(
+        alt_df,
+        caption=title,
+        index_label=index_label,
+        summary_label=toggle_label,
+        max_decimals=max_decimals,
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
+    return summary_text, table_html
+
+
 # =====================================================================
 # HEADING, PROGRESS BAR, AND SEMANTIC ALERT HELPERS (SC 1.3.1, SC 4.1.2)
 # =====================================================================
