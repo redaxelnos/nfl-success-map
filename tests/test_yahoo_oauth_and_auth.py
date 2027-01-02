@@ -176,17 +176,44 @@ class TestAppSecretsAndLeagueAuthGate:
         ) as mock_fetch:
             at = _run_apptest_in_workdir(tmp_path, secrets_dict={"yahoo": MOCK_YAHOO_CREDS})
 
-        assert not at.exception
-        oauth_path = tmp_path / "oauth2.json"
-        assert not oauth_path.exists() or (stat.S_IMODE(os.stat(oauth_path).st_mode) & 0o077) == 0
-        assert not oauth_path.exists()
-        mock_fetch.assert_not_called()
+            assert not at.exception
+            oauth_path = tmp_path / "oauth2.json"
+            assert (
+                not oauth_path.exists() or (stat.S_IMODE(os.stat(oauth_path).st_mode) & 0o077) == 0
+            )
+            assert not oauth_path.exists()
+            mock_fetch.assert_not_called()
 
-        # Public sections remain visible
-        assert any("Official NFL Schedule" in t.value for t in at.title)
-        assert any("Model Calibration & Accuracy Audit" in h.value for h in at.header)
-        # Private league view is gated with info prompt
-        assert any("Private Yahoo Fantasy league views are locked" in i.value for i in at.info)
+            # Public sections remain visible and unauthenticated visitors default to Demo Roster
+            assert any("Official NFL Schedule" in t.value for t in at.title)
+            assert any("Model Calibration & Accuracy Audit" in h.value for h in at.header)
+            assert at.session_state["fantasy_roster_mode"] == "demo"
+            assert not any("Force Real-Time Sync" in (b.label or "") for b in at.button)
+
+            # Switching to locked Live Yahoo Sync displays the auth gate and all three fallback buttons
+            at.session_state["fantasy_roster_mode"] = "yahoo"
+            at.session_state["fantasy_mode_switcher"] = "yahoo"
+            req_patch, csv_patch = _mock_offline_network()
+            with req_patch, csv_patch:
+                at.run()
+
+            assert not at.exception
+            mock_fetch.assert_not_called()
+            assert any("Private Yahoo Fantasy league views are locked" in i.value for i in at.info)
+            button_labels = [b.label for b in at.button]
+            assert "Switch to Demo Roster" in button_labels
+            assert "Sync Sleeper Leagues" in button_labels
+            assert "Open Manual Roster Builder" in button_labels
+            assert not any("Force Real-Time Sync" in (lbl or "") for lbl in button_labels)
+
+            # Clicking Sync Sleeper Leagues switches directly to Sleeper mode
+            next(b for b in at.button if b.label == "Sync Sleeper Leagues").click()
+            with req_patch, csv_patch:
+                at.run()
+
+            assert not at.exception
+            assert at.session_state["fantasy_roster_mode"] == "sleeper"
+            mock_fetch.assert_not_called()
 
     def test_unauthenticated_yahoo_keys_json_string_writes_no_oauth2_file_and_skips_yahoo_api(
         self, tmp_path
@@ -201,6 +228,7 @@ class TestAppSecretsAndLeagueAuthGate:
 
         assert not at.exception
         assert not (tmp_path / "oauth2.json").exists()
+        assert at.session_state["fantasy_roster_mode"] == "demo"
         mock_fetch.assert_not_called()
 
     def test_malformed_yahoo_keys_fails_closed(self, tmp_path):
@@ -215,17 +243,31 @@ class TestAppSecretsAndLeagueAuthGate:
                     "FANTASY_ADMIN_PASSCODE": "secret-pass",
                 },
             )
+            assert at.session_state["fantasy_roster_mode"] == "demo"
+
+            # Explicitly switch to Yahoo mode to test passcode unlock with malformed credentials
+            at.session_state["fantasy_roster_mode"] = "yahoo"
+            at.session_state["fantasy_mode_switcher"] = "yahoo"
+            req_patch, csv_patch = _mock_offline_network()
+            with req_patch, csv_patch:
+                at.run()
+
             next(t for t in at.text_input if t.label == "League Manager Passcode").set_value(
                 "secret-pass"
             )
             next(b for b in at.button if b.label == "Unlock Private League Data").click()
-            req_patch, csv_patch = _mock_offline_network()
             with req_patch, csv_patch:
                 at.run()
 
         assert not at.exception
         assert not (tmp_path / "oauth2.json").exists()
         mock_fetch.assert_not_called()
+        assert any(
+            "Demo Roster" in i.value
+            and "Sleeper Sync" in i.value
+            and "Manual Roster Builder" in i.value
+            for i in at.info
+        )
 
     def test_passcode_auth_rejects_wrong_passcode_and_unlocks_with_correct_passcode(self, tmp_path):
         with patch(
@@ -240,14 +282,25 @@ class TestAppSecretsAndLeagueAuthGate:
                 },
             )
             assert not at.exception
+            assert at.session_state["fantasy_roster_mode"] == "demo"
             mock_fetch.assert_not_called()
+
+            # Switch to locked Yahoo mode
+            at.session_state["fantasy_roster_mode"] = "yahoo"
+            at.session_state["fantasy_mode_switcher"] = "yahoo"
+            req_patch, csv_patch = _mock_offline_network()
+            with req_patch, csv_patch:
+                at.run()
+
+            assert not at.exception
+            mock_fetch.assert_not_called()
+            assert not any("Force Real-Time Sync" in (b.label or "") for b in at.button)
 
             # Wrong passcode fails closed
             next(t for t in at.text_input if t.label == "League Manager Passcode").set_value(
                 "wrong-passcode"
             )
             next(b for b in at.button if b.label == "Unlock Private League Data").click()
-            req_patch, csv_patch = _mock_offline_network()
             with req_patch, csv_patch:
                 at.run()
 
@@ -270,6 +323,7 @@ class TestAppSecretsAndLeagueAuthGate:
             assert isinstance(passed_creds, dict)
             assert passed_creds["consumer_key"] == "mock-consumer-key"
             assert any(sb.label == "Select Active Fantasy League:" for sb in at.selectbox)
+            assert any("Force Real-Time Sync" in (b.label or "") for b in at.button)
 
     def test_oidc_allowlist_authorizes_owner_and_blocks_other_users(self, tmp_path):
         unauthorized_user = SimpleNamespace(
@@ -289,6 +343,7 @@ class TestAppSecretsAndLeagueAuthGate:
             )
 
         assert not at_blocked.exception
+        assert at_blocked.session_state["fantasy_roster_mode"] == "demo"
         mock_fetch.assert_not_called()
 
         authorized_user = SimpleNamespace(
@@ -309,5 +364,6 @@ class TestAppSecretsAndLeagueAuthGate:
 
         assert not at_allowed.exception
         assert not (tmp_path / "oauth2.json").exists()
+        assert at_allowed.session_state["fantasy_roster_mode"] == "yahoo"
         mock_fetch.assert_called_once()
         assert any(sb.label == "Select Active Fantasy League:" for sb in at_allowed.selectbox)

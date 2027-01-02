@@ -5,7 +5,6 @@ import io
 import json
 import math
 import os
-import threading
 import time
 import urllib.parse
 from html import escape as html_escape
@@ -2453,8 +2452,9 @@ def _render_fantasy_mode_switch_buttons(
     *,
     demo_key=None,
     manual_key=None,
+    include_sleeper=False,
+    sleeper_key=None,
 ):
-    c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
     demo_kwargs = {
         "type": "primary",
         "width": "stretch",
@@ -2470,10 +2470,28 @@ def _render_fantasy_mode_switch_buttons(
         demo_kwargs["key"] = demo_key
     if manual_key is not None:
         manual_kwargs["key"] = manual_key
-    with c_sw_demo:
-        st.button("Switch to Demo Roster", **demo_kwargs)
-    with c_sw_manual:
-        st.button("Open Manual Roster Builder", **manual_kwargs)
+
+    if include_sleeper:
+        sleeper_kwargs = {
+            "width": "stretch",
+            "on_click": on_switch_mode,
+            "args": ("sleeper",),
+        }
+        if sleeper_key is not None:
+            sleeper_kwargs["key"] = sleeper_key
+        c_sw_demo, c_sw_sleeper, c_sw_manual, _ = st.columns([1.2, 1.3, 1.4, 1.1])
+        with c_sw_demo:
+            st.button("Switch to Demo Roster", **demo_kwargs)
+        with c_sw_sleeper:
+            st.button("Sync Sleeper Leagues", **sleeper_kwargs)
+        with c_sw_manual:
+            st.button("Open Manual Roster Builder", **manual_kwargs)
+    else:
+        c_sw_demo, c_sw_manual, _ = st.columns([1.2, 1.4, 2.4])
+        with c_sw_demo:
+            st.button("Switch to Demo Roster", **demo_kwargs)
+        with c_sw_manual:
+            st.button("Open Manual Roster Builder", **manual_kwargs)
 
 
 init_forecast_session_state(st.session_state, DEFAULT_WEEK)
@@ -4138,23 +4156,23 @@ with tab_perf:
 MANUAL_SYNC_COOLDOWN_SECONDS = 60
 
 
-@st.cache_resource
-def get_sync_cooldown_state():
-    return {"lock": threading.Lock(), "last_sync_ts": None}
-
-
-def try_acquire_sync_cooldown(cooldown_seconds=MANUAL_SYNC_COOLDOWN_SECONDS):
-    state = get_sync_cooldown_state()
+def try_acquire_sync_cooldown(
+    source_mode="yahoo",
+    cooldown_seconds=MANUAL_SYNC_COOLDOWN_SECONDS,
+    session_state=None,
+):
+    state_store = st.session_state if session_state is None else session_state
+    source_key = str(source_mode or "yahoo").strip().lower()
+    cooldown_map = state_store.setdefault("manual_sync_last_ts_by_source", {})
     now = time.monotonic()
-    with state["lock"]:
-        last_ts = state["last_sync_ts"]
-        if last_ts is not None:
-            elapsed = now - last_ts
-            if elapsed < cooldown_seconds:
-                remaining = max(1, math.ceil(cooldown_seconds - elapsed))
-                return False, remaining
-        state["last_sync_ts"] = now
-        return True, 0
+    last_ts = cooldown_map.get(source_key)
+    if last_ts is not None:
+        elapsed = now - last_ts
+        if elapsed < cooldown_seconds:
+            remaining = max(1, math.ceil(cooldown_seconds - elapsed))
+            return False, remaining
+    cooldown_map[source_key] = now
+    return True, 0
 
 
 if tab_fantasy is not None:
@@ -4165,31 +4183,7 @@ if tab_fantasy is not None:
             render_section_heading(
                 "⚡ Live Fantasy Intelligence & Prescriptive Managerial Audit", level=2
             )
-        with col_sync:
-            st.write("")
-            if st.button("🔄 Force Real-Time Sync", width="stretch"):
-                allowed, remaining = try_acquire_sync_cooldown()
-                if allowed:
-                    with st.spinner("Refreshing live fantasy and scoreboard caches..."):
-                        load_live_rosters_and_meta.clear()
-                        load_league_waivers.clear()
-                        st.session_state.pop("yahoo_waivers_loaded", None)
-                        load_sleeper_user_leagues.clear()
-                        load_sleeper_league_data.clear()
-                        fetch_espn_scoreboard.clear()
-                    st.session_state["last_realtime_sync"] = datetime.datetime.now().strftime(
-                        "%H:%M:%S"
-                    )
-                    st.rerun()
-                else:
-                    sync_cooldown_remaining = remaining
-            if "last_realtime_sync" in st.session_state:
-                st.caption(f"Live caches synced at {st.session_state['last_realtime_sync']}")
-
-        if sync_cooldown_remaining is not None:
-            st.info(
-                f"Live data was recently refreshed. Please wait {sync_cooldown_remaining}s before syncing again."
-            )
+        sync_notice_slot = st.empty()
 
         if "fantasy_scoring_format" not in st.session_state:
             st.session_state.fantasy_scoring_format = DEFAULT_SCORING_FORMAT
@@ -4201,24 +4195,10 @@ if tab_fantasy is not None:
                 "Using fallback positional PPG baselines."
             )
         yahoo_creds_present = has_yahoo_credentials()
-        auth_config = get_fantasy_auth_config()
-        yahoo_auth_configured = bool(auth_config["passcode"] or auth_config["allowed_emails"])
         fantasy_authorized = is_fantasy_authorized()
 
-        if fantasy_authorized:
-            roster_res = load_live_rosters_and_meta()
-            live_roster_df, live_league_metadata = roster_res.data
-        else:
-            roster_res = feed_empty((pd.DataFrame(), {}), source="Yahoo Fantasy Rosters")
-            live_roster_df, live_league_metadata = pd.DataFrame(), {}
-
-        # Initialize fantasy mode in session_state
-        if fantasy_authorized and not live_roster_df.empty:
-            default_fantasy_mode = "yahoo"
-        elif yahoo_creds_present or yahoo_auth_configured:
-            default_fantasy_mode = "yahoo"
-        else:
-            default_fantasy_mode = "demo"
+        # Initialize fantasy mode in session_state: unauthenticated visitors always land on Demo Roster.
+        default_fantasy_mode = "yahoo" if fantasy_authorized else "demo"
 
         if "fantasy_roster_mode" not in st.session_state:
             st.session_state.fantasy_roster_mode = default_fantasy_mode
@@ -4248,7 +4228,7 @@ if tab_fantasy is not None:
                     "Roster Source Mode",
                     options=roster_mode_options,
                     format_func=_format_mode_label,
-                    label_visibility="collapsed",
+                    label_visibility="visible",
                     key="fantasy_mode_switcher",
                 )
                 if picked_mode is not None:
@@ -4260,7 +4240,7 @@ if tab_fantasy is not None:
                     index=roster_mode_options.index(st.session_state.fantasy_roster_mode),
                     format_func=_format_mode_label,
                     horizontal=True,
-                    label_visibility="collapsed",
+                    label_visibility="visible",
                 )
 
         with col_scoring_ctrl:
@@ -4272,7 +4252,7 @@ if tab_fantasy is not None:
                 picked_scoring = st.segmented_control(
                     "Scoring Format",
                     options=list(SCORING_FORMATS),
-                    label_visibility="collapsed",
+                    label_visibility="visible",
                     key="fantasy_scoring_switcher",
                 )
                 if picked_scoring is not None:
@@ -4283,7 +4263,7 @@ if tab_fantasy is not None:
                     options=list(SCORING_FORMATS),
                     index=list(SCORING_FORMATS).index(st.session_state.fantasy_scoring_format),
                     horizontal=True,
-                    label_visibility="collapsed",
+                    label_visibility="visible",
                 )
 
         active_scoring_format = normalize_scoring_format(st.session_state.fantasy_scoring_format)
@@ -4624,10 +4604,9 @@ if tab_fantasy is not None:
 
         elif active_mode == "yahoo":
             if render_fantasy_auth_gate():
-                if not fantasy_authorized:
-                    fantasy_authorized = True
-                    roster_res = load_live_rosters_and_meta()
-                    live_roster_df, live_league_metadata = roster_res.data
+                fantasy_authorized = True
+                roster_res = load_live_rosters_and_meta()
+                live_roster_df, live_league_metadata = roster_res.data
 
                 if roster_res.is_error:
                     st.warning(f"⚠️ **{roster_res.source} Unavailable:** {roster_res.error_message}")
@@ -4657,14 +4636,14 @@ if tab_fantasy is not None:
                         else:
                             st.info(
                                 "Live Yahoo Sync requires Yahoo OAuth2 credentials in Streamlit Secrets. "
-                                "You can explore the full lineup audit right now using Demo Roster or Manual Roster Builder."
+                                "You can explore the full lineup audit right now using Demo Roster, Sleeper Sync, or Manual Roster Builder."
                             )
                     if st.session_state.get("fantasy_authenticated", False):
                         if st.button("🔒 Lock Private League View"):
                             st.session_state["fantasy_authenticated"] = False
                             st.rerun()
 
-                    _render_fantasy_mode_switch_buttons(_set_fantasy_mode)
+                    _render_fantasy_mode_switch_buttons(_set_fantasy_mode, include_sleeper=True)
 
                     with st.expander("Yahoo Fantasy OAuth Setup Guide", expanded=False):
                         st.markdown(
@@ -4689,7 +4668,49 @@ if tab_fantasy is not None:
                             """
                         )
             else:
-                _render_fantasy_mode_switch_buttons(_set_fantasy_mode)
+                _render_fantasy_mode_switch_buttons(_set_fantasy_mode, include_sleeper=True)
+
+        sleeper_active_username = st.session_state.get("sleeper_active_username", "").strip()
+        show_live_sync = (active_mode == "yahoo" and fantasy_authorized) or (
+            active_mode == "sleeper" and bool(sleeper_active_username)
+        )
+        if show_live_sync:
+            with col_sync:
+                st.write("")
+                if st.button(
+                    "🔄 Force Real-Time Sync",
+                    width="stretch",
+                    key=f"force_realtime_sync_btn_{active_mode}",
+                ):
+                    allowed, remaining = try_acquire_sync_cooldown(source_mode=active_mode)
+                    if allowed:
+                        with st.spinner("Refreshing live fantasy and scoreboard caches..."):
+                            if active_mode == "yahoo":
+                                load_live_rosters_and_meta.clear()
+                                load_league_waivers.clear()
+                                st.session_state.pop("yahoo_waivers_loaded", None)
+                            elif active_mode == "sleeper":
+                                load_sleeper_user_leagues.clear()
+                                load_sleeper_league_data.clear()
+                            fetch_espn_scoreboard.clear()
+                        sync_timestamps = st.session_state.setdefault(
+                            "last_realtime_sync_by_source", {}
+                        )
+                        sync_timestamps[active_mode] = datetime.datetime.now().strftime("%H:%M:%S")
+                        st.session_state["last_realtime_sync"] = sync_timestamps[active_mode]
+                        st.rerun()
+                    else:
+                        sync_cooldown_remaining = remaining
+                last_sync_ts = st.session_state.get("last_realtime_sync_by_source", {}).get(
+                    active_mode
+                )
+                if last_sync_ts:
+                    st.caption(f"Live caches synced at {last_sync_ts}")
+
+        if sync_cooldown_remaining is not None:
+            sync_notice_slot.info(
+                f"Live data was recently refreshed. Please wait {sync_cooldown_remaining}s before syncing again."
+            )
 
         if not active_roster_df.empty and selected_league:
             league_roster = active_roster_df[active_roster_df["League"] == selected_league].copy()

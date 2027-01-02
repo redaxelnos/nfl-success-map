@@ -290,6 +290,45 @@ def test_render_fantasy_mode_switch_buttons_wires_callbacks_and_optional_keys():
     assert "key" not in demo_call_2.kwargs
     assert "key" not in manual_call_2.kwargs
 
+    ns["st"].button.reset_mock()
+    ns["_render_fantasy_mode_switch_buttons"](
+        callback,
+        include_sleeper=True,
+        demo_key="yahoo_demo_btn",
+        sleeper_key="yahoo_sleeper_btn",
+        manual_key="yahoo_manual_btn",
+    )
+    assert ns["st"].button.call_count == 3
+    demo_call_3, sleeper_call_3, manual_call_3 = ns["st"].button.call_args_list
+    assert demo_call_3.args == ("Switch to Demo Roster",)
+    assert demo_call_3.kwargs == {
+        "type": "primary",
+        "width": "stretch",
+        "on_click": callback,
+        "args": ("demo",),
+        "key": "yahoo_demo_btn",
+    }
+    assert sleeper_call_3.args == ("Sync Sleeper Leagues",)
+    assert sleeper_call_3.kwargs == {
+        "width": "stretch",
+        "on_click": callback,
+        "args": ("sleeper",),
+        "key": "yahoo_sleeper_btn",
+    }
+    assert manual_call_3.args == ("Open Manual Roster Builder",)
+    assert manual_call_3.kwargs == {
+        "width": "stretch",
+        "on_click": callback,
+        "args": ("manual",),
+        "key": "yahoo_manual_btn",
+    }
+
+    ns["st"].button.reset_mock()
+    ns["_render_fantasy_mode_switch_buttons"](callback, include_sleeper=True)
+    assert ns["st"].button.call_count == 3
+    _, sleeper_call_4, _ = ns["st"].button.call_args_list
+    assert sleeper_call_4.args == ("Sync Sleeper Leagues",)
+    assert "key" not in sleeper_call_4.kwargs
 
 def _dotted_name(node: ast.AST) -> str | None:
     parts = []
