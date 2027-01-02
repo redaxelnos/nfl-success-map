@@ -22,7 +22,7 @@ from __future__ import annotations
 import html
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import folium
@@ -847,6 +847,74 @@ def render_labeled_progress(
     label = text.strip()
     container = st.sidebar if sidebar else st
     return container.progress(value, text=label)
+
+
+def render_labeled_segmented_control(
+    label: str,
+    options: Sequence[Any],
+    *,
+    current_value: Any,
+    key: str | None = None,
+    format_func: Callable[[Any], str] | None = None,
+) -> Any:
+    """Render a segmented control (or horizontal radio fallback) with a visible label (SC 3.3.2).
+
+    Enforces WCAG 2.2 SC 3.3.2 (Labels or Instructions, Level A) using Techniques G131,
+    H44, and H71 by requiring a non-empty descriptive ``label`` and always passing
+    ``label_visibility="visible"`` to both ``st.segmented_control`` and its ``st.radio``
+    fallback. Preserves the active value if the user deselects the active pill in
+    ``st.segmented_control`` (which returns ``None``).
+    """
+    if not isinstance(label, str) or not label.strip():
+        raise ValueError("Segmented control requires a non-empty descriptive label.")
+    option_list = list(options)
+    if not option_list:
+        raise ValueError("Segmented control requires at least one option.")
+
+    clean_label = label.strip()
+    if current_value in option_list:
+        active_value = current_value
+        safe_index = option_list.index(current_value)
+    else:
+        active_value = option_list[0]
+        safe_index = 0
+
+    if hasattr(st, "segmented_control"):
+        if key is not None:
+            existing = st.session_state.get(key)
+            if key not in st.session_state or (
+                existing is not None and existing not in option_list
+            ):
+                st.session_state[key] = active_value
+
+        widget_kwargs: dict[str, Any] = {
+            "options": option_list,
+            "label_visibility": "visible",
+        }
+        if format_func is not None:
+            widget_kwargs["format_func"] = format_func
+        if key is not None:
+            widget_kwargs["key"] = key
+        else:
+            widget_kwargs["default"] = active_value
+
+        picked = st.segmented_control(clean_label, **widget_kwargs)
+        if picked is not None and picked in option_list:
+            return picked
+        return active_value
+
+    radio_kwargs: dict[str, Any] = {
+        "options": option_list,
+        "index": safe_index,
+        "horizontal": True,
+        "label_visibility": "visible",
+    }
+    if format_func is not None:
+        radio_kwargs["format_func"] = format_func
+    picked = st.radio(clean_label, **radio_kwargs)
+    if picked is not None and picked in option_list:
+        return picked
+    return active_value
 
 
 def format_bulleted_alert(

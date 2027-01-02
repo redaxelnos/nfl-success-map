@@ -31,6 +31,7 @@ from a11y_helpers import (
     render_bulleted_alert,
     render_hidden_analytics_iframe,
     render_labeled_progress,
+    render_labeled_segmented_control,
     render_section_heading,
     style_slate_edge_cell,
 )
@@ -3217,25 +3218,12 @@ def resolve_map_tiles(tile_proxy_url=None):
 if st.session_state.get("active_view") not in tab_labels:
     st.session_state.active_view = "Matchup Map"
 
-if hasattr(st, "segmented_control"):
-    if st.session_state.get("active_view_selector") not in tab_labels:
-        st.session_state.active_view_selector = st.session_state.active_view
-    picked_view = st.segmented_control(
-        "Active View",
-        options=tab_labels,
-        label_visibility="collapsed",
-        key="active_view_selector",
-    )
-    if picked_view in tab_labels:
-        st.session_state.active_view = picked_view
-else:
-    st.session_state.active_view = st.radio(
-        "Active View",
-        options=tab_labels,
-        index=tab_labels.index(st.session_state.active_view),
-        horizontal=True,
-        label_visibility="collapsed",
-    )
+st.session_state.active_view = render_labeled_segmented_control(
+    "Active View",
+    options=tab_labels,
+    current_value=st.session_state.active_view,
+    key="active_view_selector",
+)
 
 active_view = st.session_state.active_view
 
@@ -4323,50 +4311,21 @@ if active_view == "Fantasy Manager":
         roster_mode_options = ["demo", "manual", "sleeper", "yahoo"]
         col_mode_ctrl, col_scoring_ctrl = st.columns([2.0, 1.2])
         with col_mode_ctrl:
-            if hasattr(st, "segmented_control"):
-                if "fantasy_mode_switcher" not in st.session_state:
-                    st.session_state.fantasy_mode_switcher = st.session_state.fantasy_roster_mode
-                picked_mode = st.segmented_control(
-                    "Roster Source Mode",
-                    options=roster_mode_options,
-                    format_func=_format_mode_label,
-                    label_visibility="visible",
-                    key="fantasy_mode_switcher",
-                )
-                if picked_mode is not None:
-                    st.session_state.fantasy_roster_mode = picked_mode
-            else:
-                st.session_state.fantasy_roster_mode = st.radio(
-                    "Roster Source Mode",
-                    options=roster_mode_options,
-                    index=roster_mode_options.index(st.session_state.fantasy_roster_mode),
-                    format_func=_format_mode_label,
-                    horizontal=True,
-                    label_visibility="visible",
-                )
+            st.session_state.fantasy_roster_mode = render_labeled_segmented_control(
+                "Roster Source Mode",
+                options=roster_mode_options,
+                current_value=st.session_state.fantasy_roster_mode,
+                format_func=_format_mode_label,
+                key="fantasy_mode_switcher",
+            )
 
         with col_scoring_ctrl:
-            if hasattr(st, "segmented_control"):
-                if "fantasy_scoring_switcher" not in st.session_state:
-                    st.session_state.fantasy_scoring_switcher = (
-                        st.session_state.fantasy_scoring_format
-                    )
-                picked_scoring = st.segmented_control(
-                    "Scoring Format",
-                    options=list(SCORING_FORMATS),
-                    label_visibility="visible",
-                    key="fantasy_scoring_switcher",
-                )
-                if picked_scoring is not None:
-                    st.session_state.fantasy_scoring_format = picked_scoring
-            else:
-                st.session_state.fantasy_scoring_format = st.radio(
-                    "Scoring Format",
-                    options=list(SCORING_FORMATS),
-                    index=list(SCORING_FORMATS).index(st.session_state.fantasy_scoring_format),
-                    horizontal=True,
-                    label_visibility="visible",
-                )
+            st.session_state.fantasy_scoring_format = render_labeled_segmented_control(
+                "Scoring Format",
+                options=list(SCORING_FORMATS),
+                current_value=st.session_state.fantasy_scoring_format,
+                key="fantasy_scoring_switcher",
+            )
 
         active_scoring_format = normalize_scoring_format(st.session_state.fantasy_scoring_format)
         real_ppg_data = load_real_ppg_baselines(CURRENT_YEAR, scoring_format=active_scoring_format)

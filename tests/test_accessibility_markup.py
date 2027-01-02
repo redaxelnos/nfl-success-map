@@ -187,6 +187,49 @@ def test_sidebar_progress_bars_have_descriptive_text_labels():
         )
 
 
+def test_segmented_controls_and_radios_do_not_hide_labels():
+    _, tree = _parse_app_ast()
+    hidden_visibility_calls = []
+    helper_calls = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _dotted_call_name(node)
+        if name in {
+            "st.segmented_control",
+            "st.sidebar.segmented_control",
+            "st.radio",
+            "st.sidebar.radio",
+        }:
+            vis_node = _kwarg_value(node, "label_visibility")
+            if isinstance(vis_node, ast.Constant) and vis_node.value in {"collapsed", "hidden"}:
+                hidden_visibility_calls.append((node.lineno, name, vis_node.value))
+        elif name in {
+            "render_labeled_segmented_control",
+            "a11y_helpers.render_labeled_segmented_control",
+        }:
+            label_node = node.args[0] if node.args else _kwarg_value(node, "label")
+            label = _extract_string_literals(label_node) if label_node is not None else ""
+            assert label.strip(), (
+                f"render_labeled_segmented_control at line {node.lineno} has empty label"
+            )
+            helper_calls.append((node.lineno, label))
+
+    assert len(hidden_visibility_calls) == 0, (
+        "No st.segmented_control or st.radio call in app.py may pass "
+        'label_visibility="collapsed" or "hidden" (WCAG 2.2 SC 3.3.2); '
+        f"found violations at {hidden_visibility_calls}"
+    )
+
+    helper_labels = {label for _, label in helper_calls}
+    for expected_label in ("Roster Source Mode", "Scoring Format"):
+        assert expected_label in helper_labels, (
+            f"Expected '{expected_label}' to route through render_labeled_segmented_control(), "
+            f"found labels {sorted(helper_labels)}"
+        )
+
+
 def test_fantasy_alerts_use_markdown_lists_without_unicode_bullets():
     _, tree = _parse_app_ast()
     direct_alert_calls = []
