@@ -234,28 +234,28 @@ def build_epa_tiers_chart_spec(
 
     if use_epa:
         x_col, y_col = "OffEPA", "DefEPA"
-        x_title = "Offensive Early-Down Pass EPA / Play (Higher = Better)"
-        y_title = "Defensive Success Rate Allowed (Lower = Better)"
+        x_title = "Offensive EPA / Play (Higher = Better)"
+        y_title = "Defensive EPA / Play Allowed (Lower = Better)"
         x_reverse = False
         y_reverse = True
 
         league_x = pd.to_numeric(league_df[x_col], errors="coerce").dropna()
         league_y = pd.to_numeric(league_df[y_col], errors="coerce").dropna()
         avg_x = float(league_x.mean()) if not league_x.empty else 0.0
-        avg_y = float(league_y.mean()) if not league_y.empty else 0.45
+        avg_y = float(league_y.mean()) if not league_y.empty else 0.0
 
         x_span = max(float(league_x.max() - league_x.min()), 0.1) if not league_x.empty else 0.4
-        y_span = max(float(league_y.max() - league_y.min()), 0.06) if not league_y.empty else 0.2
+        y_span = max(float(league_y.max() - league_y.min()), 0.1) if not league_y.empty else 0.4
         x_min = float(league_x.min()) - 0.12 * x_span if not league_x.empty else -0.2
         x_max = float(league_x.max()) + 0.12 * x_span if not league_x.empty else 0.2
-        y_min = float(league_y.min()) - 0.12 * y_span if not league_y.empty else 0.35
-        y_max = float(league_y.max()) + 0.12 * y_span if not league_y.empty else 0.55
+        y_min = float(league_y.min()) - 0.12 * y_span if not league_y.empty else -0.2
+        y_max = float(league_y.max()) + 0.12 * y_span if not league_y.empty else 0.2
 
         # Because y_reverse=True, y_min is at the TOP and y_max is at the BOTTOM.
         # Because x_reverse=False, x_min is at the LEFT and x_max is at the RIGHT.
         left_x, right_x = x_min, x_max
         top_y, bottom_y = y_min, y_max
-        x_fmt, y_fmt = "+.3f", ".3f"
+        x_fmt, y_fmt = "+.3f", "+.3f"
     else:
         x_col, y_col = "Off", "Def"
         x_title = "Offense Rank (Lower = Better, #1 on Right)"
@@ -347,7 +347,7 @@ def build_epa_tiers_chart_spec(
         {
             "field": "y_val",
             "type": "quantitative",
-            "title": "Def Success Rate" if use_epa else "Defense Rank",
+            "title": "Def EPA/Play Allowed" if use_epa else "Defense Rank",
             "format": y_fmt,
         },
     ]
@@ -490,21 +490,21 @@ def build_epa_tiers_chart_spec(
                     "Div": "Division",
                     "Rating": "Elo Rating",
                     "OffEPA": "Off EPA/Play",
-                    "DefEPA": "Def Success Rate",
+                    "DefEPA": "Def EPA/Play Allowed",
                 }
             )
             .set_index("team")
         )
         caption = (
             "Markers encode conference by both color and shape: **AFC** (circles) vs. **NFC** "
-            "(diamonds). Dashed lines mark league-average Offensive Early-Down Pass EPA and "
-            "Defensive Success Rate Allowed; top-right **Contenders** pair above-average offense "
+            "(diamonds). Dashed lines mark league-average Offensive EPA per Play and "
+            "Defensive EPA per Play Allowed; top-right **Contenders** pair above-average offense "
             "with stingy defense."
         )
         top_team = plot_df.iloc[0]["team"] if not plot_df.empty else "N/A"
         summary = (
             f"Offensive vs. Defensive EPA Tiers across {len(plot_df)} team(s) "
-            f"(league avg Off EPA {avg_x:+.3f}, Def Success Rate {avg_y:.3f}). "
+            f"(league avg Off EPA/Play {avg_x:+.3f}, Def EPA/Play Allowed {avg_y:+.3f}). "
             f"Top-rated team shown: {top_team}."
         )
     else:

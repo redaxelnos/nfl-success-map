@@ -154,6 +154,7 @@ def test_aggregate_team_side_matches_original_groupby_blocks():
             "week": [1] * 4,
             "posteam": ["KC", "KC", "BUF", "BUF"],
             "defteam": ["BUF", "BUF", "KC", "KC"],
+            "epa": [0.5, 0.3, -0.2, 0.8],
             "early_pass_epa": [0.5, np.nan, -0.2, 0.8],
             "rush_epa": [np.nan, 0.3, 0.1, np.nan],
             "success": [1, 1, 0, 1],
@@ -167,6 +168,7 @@ def test_aggregate_team_side_matches_original_groupby_blocks():
     expected_off = (
         pbp.groupby(["game_id", "season", "week", "posteam"])
         .agg(
+            off_epa=("epa", "mean"),
             off_early_pass_epa=("early_pass_epa", "mean"),
             off_rush_epa=("rush_epa", "mean"),
             off_success=("success", "mean"),
@@ -182,6 +184,7 @@ def test_aggregate_team_side_matches_original_groupby_blocks():
     expected_def = (
         pbp.groupby(["game_id", "season", "week", "defteam"])
         .agg(
+            def_epa=("epa", "mean"),
             def_early_pass_epa=("early_pass_epa", "mean"),
             def_rush_epa=("rush_epa", "mean"),
             def_success=("success", "mean"),
