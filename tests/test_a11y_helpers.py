@@ -243,6 +243,85 @@ def test_render_labeled_progress_enforces_non_empty_label(monkeypatch):
         a11y_helpers.render_labeled_progress(50, "   ")
 
 
+def test_render_labeled_segmented_control_validates_and_preserves_value_on_none(monkeypatch):
+    fake_state: dict[str, object] = {}
+    segmented_mock = MagicMock(side_effect=["manual", None])
+    monkeypatch.setattr(a11y_helpers.st, "session_state", fake_state)
+    monkeypatch.setattr(a11y_helpers.st, "segmented_control", segmented_mock, raising=False)
+
+    fmt = lambda v: f"Mode: {v}"  # noqa: E731
+    selected = a11y_helpers.render_labeled_segmented_control(
+        "  Roster Source Mode  ",
+        options=["demo", "manual", "sleeper"],
+        current_value="demo",
+        key="fantasy_mode_switcher",
+        format_func=fmt,
+    )
+    assert selected == "manual"
+    assert fake_state["fantasy_mode_switcher"] == "demo"
+    segmented_mock.assert_called_once_with(
+        "Roster Source Mode",
+        options=["demo", "manual", "sleeper"],
+        label_visibility="visible",
+        format_func=fmt,
+        key="fantasy_mode_switcher",
+    )
+
+    # Clicking the active pill can return None; active value must be preserved.
+    preserved = a11y_helpers.render_labeled_segmented_control(
+        "Roster Source Mode",
+        options=["demo", "manual", "sleeper"],
+        current_value="manual",
+        key="fantasy_mode_switcher",
+        format_func=fmt,
+    )
+    assert preserved == "manual"
+
+    with pytest.raises(ValueError):
+        a11y_helpers.render_labeled_segmented_control("", ["PPR", "Standard"], current_value="PPR")
+    with pytest.raises(ValueError):
+        a11y_helpers.render_labeled_segmented_control(
+            "   ", ["PPR", "Standard"], current_value="PPR"
+        )
+    with pytest.raises(ValueError):
+        a11y_helpers.render_labeled_segmented_control("Scoring Format", [], current_value="PPR")
+
+
+def test_render_labeled_segmented_control_radio_fallback_visible_label_and_safe_index(monkeypatch):
+    radio_mock = MagicMock(side_effect=["Half-PPR", "PPR"])
+    monkeypatch.delattr(a11y_helpers.st, "segmented_control", raising=False)
+    monkeypatch.setattr(a11y_helpers.st, "radio", radio_mock)
+
+    fmt = lambda v: f"Fmt: {v}"  # noqa: E731
+    selected = a11y_helpers.render_labeled_segmented_control(
+        "Scoring Format",
+        options=["PPR", "Half-PPR", "Standard"],
+        current_value="Half-PPR",
+        key="fantasy_scoring_switcher",
+        format_func=fmt,
+    )
+    assert selected == "Half-PPR"
+    radio_mock.assert_called_once_with(
+        "Scoring Format",
+        options=["PPR", "Half-PPR", "Standard"],
+        index=1,
+        horizontal=True,
+        label_visibility="visible",
+        format_func=fmt,
+    )
+
+    # Out-of-range current_value falls back safely to index=0 without raising ValueError.
+    fallback = a11y_helpers.render_labeled_segmented_control(
+        "Scoring Format",
+        options=["PPR", "Half-PPR", "Standard"],
+        current_value="UnknownFormat",
+    )
+    assert fallback == "PPR"
+    assert radio_mock.call_args.kwargs["index"] == 0
+    assert radio_mock.call_args.kwargs["horizontal"] is True
+    assert radio_mock.call_args.kwargs["label_visibility"] == "visible"
+
+
 def test_format_and_render_bulleted_alert_uses_native_markdown_lists(monkeypatch):
     error_mock = MagicMock()
     info_mock = MagicMock()
@@ -466,10 +545,8 @@ def test_app_py_restores_visible_labels_and_passes_theme_to_audit_palette():
 
     audit_palette_calls = 0
     found_filter_input = False
-    found_roster_segmented = False
-    found_roster_radio = False
-    found_scoring_segmented = False
-    found_scoring_radio = False
+    found_roster_helper = False
+    found_scoring_helper = False
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -481,6 +558,15 @@ def test_app_py_restores_visible_labels_and_passes_theme_to_audit_palette():
             assert has_theme_arg, (
                 f"get_audit_bar_palette() at line {node.lineno} must pass the active theme"
             )
+
+        if isinstance(node.func, ast.Name) and node.func.id == "render_labeled_segmented_control":
+            first_arg = (
+                node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else None
+            )
+            if first_arg == "Roster Source Mode":
+                found_roster_helper = True
+            elif first_arg == "Scoring Format":
+                found_scoring_helper = True
 
         if isinstance(node.func, ast.Attribute) and node.func.attr in {
             "text_input",
@@ -501,33 +587,15 @@ def test_app_py_restores_visible_labels_and_passes_theme_to_audit_palette():
                 assert label_vis == "visible", (
                     f"Filter by team input at line {node.lineno} must use visible label"
                 )
-            elif node.func.attr == "segmented_control" and first_arg == "Roster Source Mode":
-                found_roster_segmented = True
+            elif node.func.attr in {"segmented_control", "radio"}:
                 assert label_vis == "visible", (
-                    f"Roster Source Mode segmented_control at line {node.lineno} must use visible label"
-                )
-            elif node.func.attr == "radio" and first_arg == "Roster Source Mode":
-                found_roster_radio = True
-                assert label_vis == "visible", (
-                    f"Roster Source Mode radio at line {node.lineno} must use visible label"
-                )
-            elif node.func.attr == "segmented_control" and first_arg == "Scoring Format":
-                found_scoring_segmented = True
-                assert label_vis == "visible", (
-                    f"Scoring Format segmented_control at line {node.lineno} must use visible label"
-                )
-            elif node.func.attr == "radio" and first_arg == "Scoring Format":
-                found_scoring_radio = True
-                assert label_vis == "visible", (
-                    f"Scoring Format radio at line {node.lineno} must use visible label"
+                    f"st.{node.func.attr} at line {node.lineno} must use visible label"
                 )
 
     assert audit_palette_calls >= 1
     assert found_filter_input
-    assert found_roster_segmented
-    assert found_roster_radio
-    assert found_scoring_segmented
-    assert found_scoring_radio
+    assert found_roster_helper
+    assert found_scoring_helper
 
 
 def test_requirements_txt_unchanged():
