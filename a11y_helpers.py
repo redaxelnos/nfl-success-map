@@ -44,6 +44,23 @@ AUDIT_BAR_PALETTE_LIGHT: tuple[str, str] = ("#002B5C", "#D97706")
 # Dark mode (#0E1117 bg): #2B6CB0 (3.70:1 vs bg) and #F6E05E (15.0:1 vs bg); pair contrast 4.06:1.
 AUDIT_BAR_PALETTE_DARK: tuple[str, str] = ("#2B6CB0", "#F6E05E")
 
+# Verified WCAG 2.2 SC 1.4.11 extended fallback palettes (>= 3.0:1 vs surface background)
+# for charts with 3+ series, starting with the paired audit palette.
+CHART_PALETTE_EXTENDED_LIGHT: tuple[str, ...] = (
+    *AUDIT_BAR_PALETTE_LIGHT,
+    "#0F766E",  # deep teal (~5.4:1 vs #FFFFFF)
+    "#7C3AED",  # deep violet (~5.7:1 vs #FFFFFF)
+    "#BE123C",  # crimson (~6.2:1 vs #FFFFFF)
+    "#374151",  # slate gray (~10.3:1 vs #FFFFFF)
+)
+CHART_PALETTE_EXTENDED_DARK: tuple[str, ...] = (
+    *AUDIT_BAR_PALETTE_DARK,
+    "#4FD1C5",  # bright teal (~10.8:1 vs #0E1117)
+    "#F687B3",  # bright pink (~8.1:1 vs #0E1117)
+    "#B794F4",  # light violet (~7.6:1 vs #0E1117)
+    "#A0AEC0",  # light slate (~8.2:1 vs #0E1117)
+)
+
 # Verified WCAG 2.2 SC 1.4.3 (>= 4.5:1 text) tokens for Weekly Slate summary bar.
 SLATE_SUMMARY_TOKENS: dict[str, dict[str, str]] = {
     "light": {
@@ -98,18 +115,22 @@ DEFAULT_MAP_ACCESSIBLE_TITLE = (
 # WCAG 2.2 COLOR CONTRAST, THEME DETECTION & PALETTE HELPERS
 # (SC 1.4.3, SC 1.4.11, SC 1.4.1, SC 4.1.3)
 # =====================================================================
-def _normalize_theme(theme: Any, default: str = "light") -> str:
-    """Normalize a theme string to 'light' or 'dark'."""
+def _normalize_theme(theme: Any, default: str = "light", *, allow_auto: bool = False) -> str:
+    """Normalize a theme string to 'light', 'dark', or (when allowed) 'auto'."""
+    valid = {"dark", "light", "auto"} if allow_auto else {"dark", "light"}
     if theme is not None:
         cleaned = str(theme).strip().lower()
-        if cleaned in {"dark", "light"}:
+        if cleaned in valid:
             return cleaned
-    return "dark" if str(default).strip().lower() == "dark" else "light"
+    cleaned_default = str(default).strip().lower()
+    if cleaned_default in valid:
+        return cleaned_default
+    return "light"
 
 
 def detect_streamlit_theme(default: str = "light") -> str:
-    """Safely detect the active Streamlit theme ('light' or 'dark') with fallback."""
-    fallback = _normalize_theme(default, default="light")
+    """Safely detect the active Streamlit theme ('light', 'dark', or 'auto' fallback)."""
+    fallback = _normalize_theme(default, default="light", allow_auto=True)
     detected: str | None = None
     try:
         context = getattr(st, "context", None)
@@ -181,6 +202,18 @@ def get_audit_bar_palette(theme: str = "light") -> list[str]:
     return list(AUDIT_BAR_PALETTE_LIGHT)
 
 
+def get_accessible_chart_palette(series_count: int, theme: str = "light") -> list[str]:
+    """Return a WCAG 2.2 AA (>= 3.0:1) chart palette sized to ``series_count``."""
+    if series_count <= 0:
+        return []
+    normalized = _normalize_theme(theme)
+    base_palette = get_audit_bar_palette(normalized)
+    if series_count <= len(base_palette):
+        return base_palette[:series_count]
+    extended = CHART_PALETTE_EXTENDED_DARK if normalized == "dark" else CHART_PALETTE_EXTENDED_LIGHT
+    return [extended[i % len(extended)] for i in range(series_count)]
+
+
 def get_slate_summary_tokens(theme: str = "light") -> dict[str, str]:
     """Return WCAG 2.2 AA (>= 4.5:1) color tokens for the Weekly Slate summary bar."""
     return dict(SLATE_SUMMARY_TOKENS[_normalize_theme(theme)])
@@ -205,16 +238,29 @@ def build_slate_summary_html(
 ) -> str:
     """Build theme-adaptive Weekly Slate summary HTML inside an ARIA status live region.
 
-    Uses Streamlit CSS custom properties (`var(--text-color)`) paired with explicit
-    light/dark tokens and `@media (prefers-color-scheme: dark)` fallbacks, wrapped in
-    `role="status" aria-live="polite" aria-atomic="true"` (WCAG 2.2 SC 1.4.3, SC 4.1.3).
+    Uses CSS custom properties paired with Streamlit `var(--text-color)` and explicit
+    light/dark/auto theme classes. When `theme="auto"`, emits `a11y-theme-auto` so
+    `@media (prefers-color-scheme: dark)` switches to dark-mode tokens automatically
+    without overriding explicit `a11y-theme-light` selections (WCAG 2.2 SC 1.4.3, SC 4.1.3).
     """
-    normalized = _normalize_theme(theme)
+    normalized = _normalize_theme(theme, allow_auto=True)
     light_tokens = SLATE_SUMMARY_TOKENS["light"]
     dark_tokens = SLATE_SUMMARY_TOKENS["dark"]
-    active_tokens = SLATE_SUMMARY_TOKENS[normalized]
     light_badge = SLATE_EDGE_CELL_TOKENS["light"]
     dark_badge = SLATE_EDGE_CELL_TOKENS["dark"]
+
+    def _theme_vars(tokens: Mapping[str, str], badge: Mapping[str, str]) -> str:
+        return (
+            f"--a11y-slate-text:var(--text-color,{tokens['text']});"
+            f"--a11y-slate-muted:{tokens['muted']};"
+            f"--a11y-slate-divider:{tokens['divider']};"
+            f"--a11y-slate-badge-bg:{badge['actionable_bg']};"
+            f"--a11y-slate-badge-fg:{badge['actionable_fg']};"
+        )
+
+    light_vars = _theme_vars(light_tokens, light_badge)
+    dark_vars = _theme_vars(dark_tokens, dark_badge)
+    theme_vars = dark_vars if normalized == "dark" else light_vars
 
     total_str = html.escape(str(total_games))
     published_str = html.escape(str(published_lines))
@@ -228,25 +274,15 @@ def build_slate_summary_html(
 
     return (
         "<style>"
-        f".a11y-slate-summary{{font-size:0.85rem;margin:0.15rem 0 0.65rem 0;"
-        f"font-variant-numeric:tabular-nums;color:var(--text-color,{active_tokens['muted']});}}"
-        ".a11y-slate-summary .a11y-slate-badge{padding:0.1rem 0.45rem;border-radius:0.25rem;font-weight:600;}"
-        f".a11y-slate-summary.a11y-theme-light{{color:{light_tokens['muted']};}}"
-        f".a11y-slate-summary.a11y-theme-light strong{{color:var(--text-color,{light_tokens['text']});}}"
-        f".a11y-slate-summary.a11y-theme-light .a11y-slate-divider{{color:{light_tokens['divider']};}}"
-        f".a11y-slate-summary.a11y-theme-light .a11y-slate-badge{{"
-        f"background-color:{light_badge['actionable_bg']};color:{light_badge['actionable_fg']};}}"
-        f".a11y-slate-summary.a11y-theme-dark{{color:{dark_tokens['muted']};}}"
-        f".a11y-slate-summary.a11y-theme-dark strong{{color:var(--text-color,{dark_tokens['text']});}}"
-        f".a11y-slate-summary.a11y-theme-dark .a11y-slate-divider{{color:{dark_tokens['divider']};}}"
-        f".a11y-slate-summary.a11y-theme-dark .a11y-slate-badge{{"
-        f"background-color:{dark_badge['actionable_bg']};color:{dark_badge['actionable_fg']};}}"
+        ".a11y-slate-summary{font-size:0.85rem;margin:0.15rem 0 0.65rem 0;"
+        "font-variant-numeric:tabular-nums;color:var(--a11y-slate-muted);}"
+        ".a11y-slate-summary strong{color:var(--a11y-slate-text);}"
+        ".a11y-slate-summary .a11y-slate-divider{color:var(--a11y-slate-divider);}"
+        ".a11y-slate-summary .a11y-slate-badge{padding:0.1rem 0.45rem;border-radius:0.25rem;"
+        "font-weight:600;background-color:var(--a11y-slate-badge-bg);color:var(--a11y-slate-badge-fg);}"
+        f".a11y-slate-summary.a11y-theme-{normalized}{{{theme_vars}}}"
         "@media (prefers-color-scheme: dark){"
-        f".a11y-slate-summary:not(.a11y-theme-light){{color:{dark_tokens['muted']};}}"
-        f".a11y-slate-summary:not(.a11y-theme-light) strong{{color:var(--text-color,{dark_tokens['text']});}}"
-        f".a11y-slate-summary:not(.a11y-theme-light) .a11y-slate-divider{{color:{dark_tokens['divider']};}}"
-        f".a11y-slate-summary:not(.a11y-theme-light) .a11y-slate-badge{{"
-        f"background-color:{dark_badge['actionable_bg']};color:{dark_badge['actionable_fg']};}}"
+        f".a11y-slate-summary.a11y-theme-auto{{{dark_vars}}}"
         "}"
         "</style>"
         f'<div class="a11y-slate-summary a11y-theme-{normalized}" '
@@ -299,10 +335,21 @@ def build_map_legend_html(
     theme: str = "light",
 ) -> str:
     """Build theme-adaptive HTML for the interactive NFL map legend (SC 1.4.3, SC 1.4.11)."""
-    normalized = _normalize_theme(theme)
+    normalized = _normalize_theme(theme, allow_auto=True)
     light_tokens = MAP_LEGEND_TOKENS["light"]
     dark_tokens = MAP_LEGEND_TOKENS["dark"]
-    active_tokens = MAP_LEGEND_TOKENS[normalized]
+
+    def _legend_vars(tokens: Mapping[str, str]) -> str:
+        return (
+            f"--a11y-legend-text:var(--text-color,{tokens['text']});"
+            f"--a11y-legend-selected:{tokens['selected_marker']};"
+            f"--a11y-legend-opponent:{tokens['opponent_marker']};"
+            f"--a11y-legend-arc:{tokens['travel_arc']};"
+        )
+
+    light_vars = _legend_vars(light_tokens)
+    dark_vars = _legend_vars(dark_tokens)
+    theme_vars = dark_vars if normalized == "dark" else light_vars
 
     legend_parts = [
         '<span class="a11y-map-legend-item">'
@@ -323,25 +370,17 @@ def build_map_legend_html(
 
     return (
         "<style>"
-        f".a11y-map-legend{{display:flex;flex-wrap:wrap;justify-content:flex-end;"
-        f"align-items:center;gap:14px;padding-top:10px;font-size:13px;"
-        f"color:var(--text-color,{active_tokens['text']});}}"
+        ".a11y-map-legend{display:flex;flex-wrap:wrap;justify-content:flex-end;"
+        "align-items:center;gap:14px;padding-top:10px;font-size:13px;"
+        "color:var(--a11y-legend-text);}"
         ".a11y-map-legend-item{display:inline-flex;align-items:center;gap:6px;}"
         ".a11y-legend-dot{width:10px;height:10px;border-radius:50%;display:inline-block;}"
-        ".a11y-legend-arc{width:18px;display:inline-block;}"
-        f".a11y-map-legend.a11y-theme-light{{color:var(--text-color,{light_tokens['text']});}}"
-        f".a11y-map-legend.a11y-theme-light .a11y-legend-selected{{background:{light_tokens['selected_marker']};}}"
-        f".a11y-map-legend.a11y-theme-light .a11y-legend-opponent{{background:{light_tokens['opponent_marker']};}}"
-        f".a11y-map-legend.a11y-theme-light .a11y-legend-arc{{border-top:2px dashed {light_tokens['travel_arc']};}}"
-        f".a11y-map-legend.a11y-theme-dark{{color:var(--text-color,{dark_tokens['text']});}}"
-        f".a11y-map-legend.a11y-theme-dark .a11y-legend-selected{{background:{dark_tokens['selected_marker']};}}"
-        f".a11y-map-legend.a11y-theme-dark .a11y-legend-opponent{{background:{dark_tokens['opponent_marker']};}}"
-        f".a11y-map-legend.a11y-theme-dark .a11y-legend-arc{{border-top:2px dashed {dark_tokens['travel_arc']};}}"
+        ".a11y-legend-selected{background:var(--a11y-legend-selected);}"
+        ".a11y-legend-opponent{background:var(--a11y-legend-opponent);}"
+        ".a11y-legend-arc{width:18px;display:inline-block;border-top:2px dashed var(--a11y-legend-arc);}"
+        f".a11y-map-legend.a11y-theme-{normalized}{{{theme_vars}}}"
         "@media (prefers-color-scheme: dark){"
-        f".a11y-map-legend:not(.a11y-theme-light){{color:var(--text-color,{dark_tokens['text']});}}"
-        f".a11y-map-legend:not(.a11y-theme-light) .a11y-legend-selected{{background:{dark_tokens['selected_marker']};}}"
-        f".a11y-map-legend:not(.a11y-theme-light) .a11y-legend-opponent{{background:{dark_tokens['opponent_marker']};}}"
-        f".a11y-map-legend:not(.a11y-theme-light) .a11y-legend-arc{{border-top:2px dashed {dark_tokens['travel_arc']};}}"
+        f".a11y-map-legend.a11y-theme-auto{{{dark_vars}}}"
         "}"
         "</style>"
         f'<div class="a11y-map-legend a11y-theme-{normalized}" role="group" aria-label="Map legend">'
@@ -682,6 +721,22 @@ def build_semantic_table_html(
     return table_html
 
 
+def _infer_chart_series_count(df: pd.DataFrame, chart_kwargs: Mapping[str, Any]) -> int:
+    """Infer the number of plotted y-series from a DataFrame and Streamlit chart kwargs."""
+    y_arg = chart_kwargs.get("y")
+    if y_arg is not None:
+        if isinstance(y_arg, str):
+            return 1
+        if isinstance(y_arg, Sequence):
+            return len(y_arg)
+    if df is None or not hasattr(df, "columns"):
+        return 0
+    x_arg = chart_kwargs.get("x")
+    if isinstance(x_arg, str) and x_arg in df.columns:
+        return sum(1 for col in df.columns if col != x_arg)
+    return len(df.columns)
+
+
 def render_accessible_chart(
     chart_type: str,
     df: pd.DataFrame,
@@ -716,17 +771,27 @@ def render_accessible_chart(
         Maximum decimal places when formatting numeric table cells.
     **chart_kwargs : Any
         Additional keyword arguments forwarded to `st.bar_chart` / `st.line_chart`.
+        When ``color`` is omitted or ``None``, a WCAG 2.2 AA (>= 3.0:1) palette is
+        automatically injected for the active theme.
 
     Returns
     -------
     tuple[str, str]
         The rendered plain-text summary and semantic HTML table markup.
     """
+    resolved_kwargs = dict(chart_kwargs)
+    if resolved_kwargs.get("color") is None:
+        series_count = _infer_chart_series_count(df, resolved_kwargs)
+        if series_count > 0:
+            resolved_kwargs["color"] = get_accessible_chart_palette(
+                series_count, theme=detect_streamlit_theme()
+            )
+
     chart_kind = str(chart_type).strip().lower()
     if chart_kind == "bar":
-        st.bar_chart(df, **chart_kwargs)
+        st.bar_chart(df, **resolved_kwargs)
     elif chart_kind == "line":
-        st.line_chart(df, **chart_kwargs)
+        st.line_chart(df, **resolved_kwargs)
     else:
         raise ValueError(f"Unsupported chart_type {chart_type!r}; expected 'bar' or 'line'.")
 
