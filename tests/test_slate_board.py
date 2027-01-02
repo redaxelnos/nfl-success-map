@@ -354,7 +354,13 @@ def test_full_season_parity_with_predictions_and_sidebar_math(real_predictions_d
 
     published_slate = slate[slate["Line Status"] == "Published"].copy()
     assert len(published_slate) == 256
-    assert compute_slate_summary(published_slate)["actionable_edges"] == 54
+    expected_actionable = int(
+        (
+            published_preds["home_edge"].notna()
+            & (published_preds["home_edge"].abs().round(1) >= 2.0)
+        ).sum()
+    )
+    assert compute_slate_summary(published_slate)["actionable_edges"] == expected_actionable
 
     merged = published_slate.merge(
         published_preds[["game_id", "model_margin", "market_margin", "home_edge"]],
