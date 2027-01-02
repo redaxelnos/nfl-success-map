@@ -22,7 +22,7 @@ An interactive **Streamlit + Folium + scikit-learn** sports analytics and foreca
 
 > **Status:** `live` (see [`portfolio-metadata.json`](portfolio-metadata.json)). Launch the live application on [Streamlit Community Cloud](https://nfl-success-map-6jraysbtpjlwzniacjks39.streamlit.app/).
 >
-> Repository metadata (`description`, `topics`, and `homepage_url`) is synced automatically to GitHub on pushes to `main` touching [`portfolio-metadata.json`](portfolio-metadata.json), [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml), or [`scripts/sync_github_metadata.py`](scripts/sync_github_metadata.py) using a short-lived GitHub App token (`vars.DATA_REFRESH_APP_ID` / `secrets.DATA_REFRESH_APP_PRIVATE_KEY` with `Administration: write`, or optional fallback `secrets.METADATA_SYNC_TOKEN`), and can also be triggered manually via `workflow_dispatch` or `python scripts/sync_github_metadata.py --check-homepage`.
+> Repository metadata (`description`, `topics`, and `homepage_url`) is synced automatically to GitHub on pushes to `main` touching [`portfolio-metadata.json`](portfolio-metadata.json), [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml), or [`scripts/sync_github_metadata.py`](scripts/sync_github_metadata.py) using a short-lived GitHub App token (`vars.METADATA_SYNC_APP_ID` / `secrets.METADATA_SYNC_APP_PRIVATE_KEY` or `vars.DATA_REFRESH_APP_ID` / `secrets.DATA_REFRESH_APP_PRIVATE_KEY` with `Administration: write`, optional fallback `secrets.METADATA_SYNC_TOKEN`, or `--dry-run` with a warning annotation on `push` if credentials are not configured), and can also be triggered manually via `workflow_dispatch` or verified locally with `python scripts/sync_github_metadata.py --dry-run` (or `--check-homepage`).
 
 ## Repository Contents
 
@@ -51,7 +51,7 @@ An interactive **Streamlit + Folium + scikit-learn** sports analytics and foreca
 | [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) | GitHub Codespaces / VS Code Dev Container configuration installing `requirements.txt` and launching Streamlit on port `8501`. |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | CI workflow running Ruff lint/format checks, module compilation, import smoke checks, unit tests, and lockfile parity verification. |
 | [`.github/workflows/docs-check.yml`](.github/workflows/docs-check.yml) | Read-only GitHub Actions workflow validating `README.md` and `portfolio-metadata.json`. |
-| [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml) | Automated GitHub Actions workflow syncing `portfolio-metadata.json` on pushes to `main` touching metadata or sync files (and manual `workflow_dispatch`) using a short-lived GitHub App token (`Administration: write`) with optional `METADATA_SYNC_TOKEN` fallback. |
+| [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml) | Automated GitHub Actions workflow syncing `portfolio-metadata.json` on pushes to `main` touching metadata or sync files (falling back to `--dry-run` with a warning if App credentials are absent) and manual `workflow_dispatch` using a short-lived GitHub App token (`Administration: write`). |
 | [`.github/workflows/update.yml`](.github/workflows/update.yml) | Weekly scheduled and manual workflow refreshing model CSVs and `data_manifest.json` via pull request. |
 | [`tests/`](tests/) | Automated unit, accessibility, pipeline freshness, fantasy sync, and metadata tests (`pytest`). |
 | [`LICENSE`](LICENSE) | MIT License. |

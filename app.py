@@ -3076,26 +3076,7 @@ def _get_configured_tile_proxy_url():
     return ""
 
 
-def _get_configured_carto_api_key():
-    env_key = os.getenv("CARTO_API_KEY", "").strip()
-    if env_key:
-        return env_key
-    try:
-        top_key = st.secrets.get("CARTO_API_KEY", "")
-        if isinstance(top_key, str) and top_key.strip():
-            return top_key.strip()
-        if "carto" in st.secrets:
-            carto_sec = st.secrets["carto"]
-            for field in ("api_key", "key", "CARTO_API_KEY"):
-                val = carto_sec.get(field, "") if hasattr(carto_sec, "get") else ""
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-    except (KeyError, TypeError, AttributeError, FileNotFoundError, RuntimeError):
-        return ""
-    return ""
-
-
-def resolve_map_tiles(tile_proxy_url=None, carto_api_key=None):
+def resolve_map_tiles(tile_proxy_url=None):
     candidate = (
         _get_configured_tile_proxy_url() if tile_proxy_url is None else str(tile_proxy_url).strip()
     )
@@ -3112,18 +3093,6 @@ def resolve_map_tiles(tile_proxy_url=None, carto_api_key=None):
             and not (query_params & _CREDENTIAL_QUERY_PARAMS)
         ):
             return candidate, "CARTO"
-
-    resolved_key = (
-        _get_configured_carto_api_key() if carto_api_key is None else str(carto_api_key).strip()
-    )
-    if resolved_key:
-        encoded_key = urllib.parse.quote(resolved_key, safe="")
-        tile_url = f"https://basemaps.cartocdn.com/rastertiles/light_all/{{z}}/{{x}}/{{y}}.png?key={encoded_key}"
-        attr = (
-            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors '
-            '&copy; <a href="https://carto.com/attributions">CARTO</a>'
-        )
-        return tile_url, attr
 
     return "CartoDB positron", None
 
@@ -3148,9 +3117,8 @@ def build_nfl_map(
     travel_miles=0.0,
     week_num=1,
     tile_proxy_url=None,
-    carto_api_key=None,
 ):
-    tiles, attr = resolve_map_tiles(tile_proxy_url, carto_api_key=carto_api_key)
+    tiles, attr = resolve_map_tiles(tile_proxy_url)
     map_kwargs = {
         "location": [39.8283, -98.5795],
         "zoom_start": 4,
@@ -3383,7 +3351,6 @@ with tab_map:
         travel_miles=travel_distance_miles if has_matchup else 0.0,
         week_num=selected_week,
         tile_proxy_url=_get_configured_tile_proxy_url(),
-        carto_api_key=_get_configured_carto_api_key(),
     )
 
     folium_kwargs = {
