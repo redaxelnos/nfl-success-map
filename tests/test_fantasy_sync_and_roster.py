@@ -933,3 +933,190 @@ def test_app_sleeper_sync_and_bulk_import_end_to_end(monkeypatch):
 
     st.cache_data.clear()
     st.cache_resource.clear()
+
+
+def test_parse_bulk_roster_enforces_byte_and_line_limits():
+    """parse_bulk_roster_input rejects oversized UTF-8 byte payloads and line counts."""
+    # Exceeds MAX_BULK_IMPORT_BYTES with ASCII
+    oversized_ascii = "A" * (fr.MAX_BULK_IMPORT_BYTES + 1)
+    with pytest.raises(ValueError, match="maximum size"):
+        fr.parse_bulk_roster_input(oversized_ascii, player_catalog=[])
+
+    # Multi-byte UTF-8: fewer characters than MAX_BULK_IMPORT_BYTES, but more UTF-8 bytes
+    multibyte_char_count = (fr.MAX_BULK_IMPORT_BYTES // 4) + 1
+    oversized_utf8 = "\U0001f3c8" * multibyte_char_count
+    assert len(oversized_utf8) < fr.MAX_BULK_IMPORT_BYTES
+    assert len(oversized_utf8.encode("utf-8")) > fr.MAX_BULK_IMPORT_BYTES
+    with pytest.raises(ValueError, match="maximum size"):
+        fr.parse_bulk_roster_input(oversized_utf8, player_catalog=[])
+
+    # Exceeds MAX_BULK_IMPORT_LINES (just over limit and large 10,000-line payload)
+    over_line_limit = "\n".join(f"Player_{i:04d}" for i in range(fr.MAX_BULK_IMPORT_LINES + 1))
+    with pytest.raises(ValueError, match="maximum of"):
+        fr.parse_bulk_roster_input(over_line_limit, player_catalog=[])
+
+    inert_payload = "\n".join(f"STITCH_MARKER_PLAYER_{i:05d}" for i in range(10000))
+    with pytest.raises(ValueError):
+        fr.parse_bulk_roster_input(inert_payload, player_catalog=[])
+
+    # Exact MAX_BULK_IMPORT_LINES within byte limit succeeds
+    at_limit = "\n".join(f"Ghost_{i:03d}" for i in range(fr.MAX_BULK_IMPORT_LINES))
+    parsed = fr.parse_bulk_roster_input(at_limit, player_catalog=fr.get_fallback_player_catalog())
+    assert parsed["matched"] == []
+    assert len(parsed["unmatched"]) == fr.MAX_BULK_IMPORT_LINES
+
+
+def test_format_unmatched_preview_truncates_beyond_limit():
+    """format_unmatched_preview caps displayed names at MAX_UNMATCHED_PREVIEW with remaining count."""
+    assert fr.format_unmatched_preview([]) == ""
+
+    short_list = ["Ghost A", "Ghost B"]
+    short_msg = fr.format_unmatched_preview(short_list)
+    assert "`Ghost A`" in short_msg
+    assert "`Ghost B`" in short_msg
+    assert "more)" not in short_msg
+
+    long_list = [f"Ghost_{i:03d}" for i in range(fr.MAX_UNMATCHED_PREVIEW + 10)]
+    long_msg = fr.format_unmatched_preview(long_list)
+    assert "`Ghost_000`" in long_msg
+    assert f"`Ghost_{fr.MAX_UNMATCHED_PREVIEW - 1:03d}`" in long_msg
+    assert f"`Ghost_{fr.MAX_UNMATCHED_PREVIEW:03d}`" not in long_msg
+    assert "(+10 more)" in long_msg
+
+    # Pre-truncated slice with explicit total_count
+    pre_truncated_msg = fr.format_unmatched_preview(
+        long_list[: fr.MAX_UNMATCHED_PREVIEW],
+        total_count=fr.MAX_UNMATCHED_PREVIEW + 15,
+    )
+    assert "(+15 more)" in pre_truncated_msg
+
+
+def test_sleeper_cache_decorators_specify_finite_max_entries_and_bound_eviction():
+    """Sleeper @st.cache_data decorators in app.py specify finite max_entries and bound memory."""
+    import ast
+    from pathlib import Path
+
+    import streamlit as st
+
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    tree = ast.parse(app_path.read_text(encoding="utf-8"))
+
+    target_funcs = {"load_sleeper_user_leagues", "load_sleeper_league_data"}
+    found_max_entries = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in target_funcs:
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Call):
+                    for kw in dec.keywords:
+                        if kw.arg == "max_entries" and isinstance(kw.value, ast.Constant):
+                            found_max_entries[node.name] = kw.value.value
+
+    assert set(found_max_entries.keys()) == target_funcs
+    for func_name, max_entries in found_max_entries.items():
+        assert isinstance(max_entries, int) and 0 < max_entries <= 128, (
+            f"{func_name} must declare a finite positive max_entries <= 128, got {max_entries!r}"
+        )
+
+    # Verify Streamlit cache_data enforces the configured max_entries cap under 512 distinct keys
+    cap = found_max_entries["load_sleeper_user_leagues"]
+
+    @st.cache_data(ttl=600, max_entries=cap, show_spinner=False)
+    def _bounded_probe(key):
+        return {"status": "error", "key": key}
+
+    _bounded_probe.clear()
+    for i in range(512):
+        _bounded_probe(f"inert_user_{i:04d}")
+
+    cache_obj = _bounded_probe._info.get_function_cache(_bounded_probe._function_key)
+    assert cache_obj.max_entries == cap
+    assert len(cache_obj.storage._mem_cache) <= cache_obj.max_entries
+    _bounded_probe.clear()
+
+    # Verify input widget bounds in app.py
+    widget_max_chars = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            key_node = kw_map.get("key")
+            if isinstance(key_node, ast.Constant) and key_node.value in {
+                "sleeper_username_input",
+                "manual_bulk_paste_text",
+            }:
+                widget_max_chars[key_node.value] = kw_map.get("max_chars")
+
+    assert "sleeper_username_input" in widget_max_chars
+    assert isinstance(widget_max_chars["sleeper_username_input"], ast.Constant)
+    assert 0 < widget_max_chars["sleeper_username_input"].value <= 64
+    assert "manual_bulk_paste_text" in widget_max_chars
+    assert widget_max_chars["manual_bulk_paste_text"] is not None
+
+
+def test_app_bulk_import_rejects_oversized_and_truncates_unmatched_warnings(monkeypatch):
+    """AppTest verifies oversized bulk paste shows a warning and unmatched preview is truncated."""
+    from pathlib import Path
+
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    repo_root = Path(__file__).resolve().parent.parent
+    monkeypatch.chdir(repo_root)
+    st.cache_data.clear()
+    st.cache_resource.clear()
+
+    real_read_csv = pd.read_csv
+
+    def fake_read_csv(filepath_or_buffer, *args, **kwargs):
+        if isinstance(filepath_or_buffer, str) and filepath_or_buffer.startswith(
+            ("http://", "https://")
+        ):
+            return pd.DataFrame()
+        return real_read_csv(filepath_or_buffer, *args, **kwargs)
+
+    with patch("pandas.read_csv", side_effect=fake_read_csv):
+        # 1. Oversized line count shows user-facing warning without crashing or modifying roster
+        at_over = AppTest.from_file(str(repo_root / "app.py"), default_timeout=30)
+        at_over.session_state["fantasy_roster_mode"] = "manual"
+        at_over.session_state["fantasy_mode_switcher"] = "manual"
+        at_over.run()
+        assert not at_over.exception
+
+        before_roster = list(at_over.session_state["manual_roster_entries"])
+        ta_over = next(t for t in at_over.text_area if t.key == "manual_bulk_paste_text")
+        ta_over.set_value("\n".join(f"Player_{i:03d}" for i in range(fr.MAX_BULK_IMPORT_LINES + 5)))
+        next(b for b in at_over.button if b.key == "manual_bulk_import_btn").click()
+        at_over.run()
+        assert not at_over.exception
+        assert list(at_over.session_state["manual_roster_entries"]) == before_roster
+        assert any("exceeds maximum" in w.value for w in at_over.warning)
+
+        # 2. Unmatched preview truncates to MAX_UNMATCHED_PREVIEW with (+N more) summary
+        at_trunc = AppTest.from_file(str(repo_root / "app.py"), default_timeout=30)
+        at_trunc.session_state["fantasy_roster_mode"] = "manual"
+        at_trunc.session_state["fantasy_mode_switcher"] = "manual"
+        at_trunc.run()
+        assert not at_trunc.exception
+
+        unmatched_count = fr.MAX_UNMATCHED_PREVIEW + 10
+        payload_lines = ["Joe Burrow, QB, Healthy"] + [
+            f"Unknown_Ghost_{i:03d}" for i in range(unmatched_count)
+        ]
+        ta_trunc = next(t for t in at_trunc.text_area if t.key == "manual_bulk_paste_text")
+        ta_trunc.set_value("\n".join(payload_lines))
+        next(b for b in at_trunc.button if b.key == "manual_bulk_import_btn").click()
+        at_trunc.run()
+        assert not at_trunc.exception
+
+        assert {e["Player"] for e in at_trunc.session_state["manual_roster_entries"]} == {
+            "Joe Burrow"
+        }
+        fb = at_trunc.session_state["bulk_import_feedback"]
+        assert len(fb["unmatched"]) == fr.MAX_UNMATCHED_PREVIEW
+        assert fb["unmatched_total"] == unmatched_count
+        warning_texts = [w.value for w in at_trunc.warning]
+        assert any("(+10 more)" in w for w in warning_texts)
+        assert not any(f"Unknown_Ghost_{fr.MAX_UNMATCHED_PREVIEW:03d}" in w for w in warning_texts)
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
