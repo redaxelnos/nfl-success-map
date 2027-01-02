@@ -1,3 +1,5 @@
+import ast
+import json
 from pathlib import Path
 
 import numpy as np
@@ -598,6 +600,8 @@ def test_latest_metrics_reflects_final_game_while_training_features_stay_shifted
             kc_2026_before[col].reset_index(drop=True),
             kc_2026_after[col].reset_index(drop=True),
         )
+
+
 def test_aggregate_team_side_computes_overall_off_and_def_epa_without_altering_model_features():
     pbp = pd.DataFrame(
         [
@@ -849,3 +853,53 @@ def test_evaluate_out_of_sample_prob_model_parity_with_production_prob_pipe():
     assert 0.0 <= eval_res["accuracy"] <= 1.0
     assert 0.0 <= eval_res["brier_score"] <= 1.0
     assert eval_res["log_loss"] >= 0.0
+
+
+def test_data_manifest_has_no_duplicate_keys():
+    def _reject_duplicate_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            assert key not in obj, f"Duplicate JSON key in data_manifest.json: {key!r}"
+            obj[key] = value
+        return obj
+
+    manifest_text = (REPO_ROOT / "data_manifest.json").read_text(encoding="utf-8")
+    manifest = json.loads(manifest_text, object_pairs_hook=_reject_duplicate_keys)
+    assert manifest["schema_version"] == 2
+    assert "last_run_utc" in manifest
+
+
+def test_main_does_not_duplicate_pregame_cumulative_prev_merge():
+    source = (REPO_ROOT / "update_model.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    main_func = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    main_source = ast.get_source_segment(source, main_func)
+    assert main_source is not None
+
+    helper_calls = [
+        node
+        for node in ast.walk(main_func)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "add_pregame_cumulative_features"
+    ]
+    assert len(helper_calls) == 1
+    assert "season_means" not in main_source
+    assert "prev_" not in main_source
+
+    # Verify EXPANDED_TEAM_METRICS includes overall off_epa/def_epa and produces clean prev_* columns
+    assert "off_epa" in um.EXPANDED_TEAM_METRICS
+    assert "def_epa" in um.EXPANDED_TEAM_METRICS
+    sample = pd.DataFrame(
+        [
+            _make_team_game_row(2025, 1, "KC", off_epa=0.10, def_succ=0.40),
+            _make_team_game_row(2026, 1, "KC", off_epa=0.20, def_succ=0.42),
+        ]
+    )
+    expanded = um.add_pregame_cumulative_features(sample, list(um.EXPANDED_TEAM_METRICS))
+    assert not any(col.endswith(("_x", "_y")) for col in expanded.columns)
+    for metric in um.EXPANDED_TEAM_METRICS:
+        assert f"cum_{metric}" in expanded.columns
+        assert f"prev_{metric}" in expanded.columns
