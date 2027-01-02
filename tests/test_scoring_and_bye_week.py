@@ -6,10 +6,12 @@ from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
+import requests
 import streamlit as st
 
 import fantasy_pipeline as fp
 import fantasy_roster as fr
+from feed_status import feed_empty, feed_error, feed_ok
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APP_PATH = REPO_ROOT / "app.py"
@@ -47,7 +49,11 @@ def _load_app_fantasy_helpers():
     mod = ast.Module(body=selected, type_ignores=[])
     ns = {
         "pd": pd,
+        "requests": requests,
         "st": st,
+        "feed_ok": feed_ok,
+        "feed_empty": feed_empty,
+        "feed_error": feed_error,
         "df_teams": pd.DataFrame([{"team": "Pittsburgh Steelers", "abbr": "PIT", "Def": 1}]),
         "DEFAULT_SCORING_FORMAT": fr.DEFAULT_SCORING_FORMAT,
         "normalize_scoring_format": fr.normalize_scoring_format,

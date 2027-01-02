@@ -5,11 +5,13 @@ from __future__ import annotations
 import ast
 import csv
 import datetime
+import inspect
 import io
 import json
 import math
 import os
 import pickle
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -49,11 +51,18 @@ def _extract_app_loaders():
     wanted_funcs = {
         "get_secret_safe",
         "fetch_csv_from_url",
+        "_read_nflverse_parquet_with_csv_fallback",
         "get_yahoo_oauth_credentials",
         "load_official_schedules",
         "load_league_injuries",
         "load_team_headlines",
         "load_team_news",
+        "_build_weather_metrics",
+        "_parse_nws_wind_mph",
+        "_resolve_nws_hourly_url",
+        "_fetch_open_meteo_current",
+        "_fetch_nws_current",
+        "_fetch_live_stadium_weather_cached",
         "get_live_stadium_weather",
         "fetch_espn_scoreboard",
         "get_live_game_data",
@@ -69,11 +78,19 @@ def _extract_app_loaders():
         "NFL_ABBR_MAP",
         "CURRENT_YEAR",
         "_now",
+        "NFLVERSE_SCHEDULE_COLUMNS",
+        "NFLVERSE_INJURY_COLUMNS",
+        "NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS",
+        "NFLVERSE_WEEKLY_STATS_CSV_COLUMNS",
     }
 
     selected_nodes = []
     for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module in {"nfl_utils", "feed_status"}:
+        if isinstance(node, ast.ImportFrom) and node.module in {
+            "nfl_utils",
+            "feed_status",
+            "fantasy_roster",
+        }:
             selected_nodes.append(node)
         elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
             selected_nodes.append(node)
@@ -84,11 +101,13 @@ def _extract_app_loaders():
 
     mod = ast.Module(body=selected_nodes, type_ignores=[])
     ns = {
+        "inspect": inspect,
         "io": io,
         "os": os,
         "json": json,
         "math": math,
         "datetime": datetime,
+        "time": time,
         "pd": pd,
         "requests": requests,
         "st": st,
@@ -163,9 +182,10 @@ def test_feed_result_dataclass_and_pickle_roundtrip():
 # ---------------------------------------------------------------------
 def test_load_official_schedules_transitions(loaders):
     year = loaders["CURRENT_YEAR"]
+    parquet_fail = patch.object(pd, "read_parquet", side_effect=OSError("parquet unavailable"))
 
     # HTTP 500 on both URLs -> status="error"
-    with patch.object(requests, "get", return_value=_http_500_response()):
+    with parquet_fail, patch.object(requests, "get", return_value=_http_500_response()):
         res = loaders["load_official_schedules"](year)
         assert isinstance(res, FeedResult)
         assert res.status == "error"
@@ -175,7 +195,7 @@ def test_load_official_schedules_transitions(loaders):
 
     # Timeout -> status="error"
     st.cache_data.clear()
-    with patch.object(requests, "get", side_effect=requests.Timeout("timed out")):
+    with parquet_fail, patch.object(requests, "get", side_effect=requests.Timeout("timed out")):
         res = loaders["load_official_schedules"](year)
         assert res.status == "error"
 
@@ -184,7 +204,10 @@ def test_load_official_schedules_transitions(loaders):
     csv_other_year = (
         "game_id,season,game_type,week,home_team,away_team\n2020_01_A_B,2020,REG,1,KC,BUF\n"
     )
-    with patch.object(requests, "get", return_value=_ok_text_response(csv_other_year)):
+    with (
+        parquet_fail,
+        patch.object(requests, "get", return_value=_ok_text_response(csv_other_year)),
+    ):
         res = loaders["load_official_schedules"](year)
         assert res.status == "empty"
         assert res.data.empty
@@ -195,7 +218,7 @@ def test_load_official_schedules_transitions(loaders):
     csv_ok = (
         f"game_id,season,game_type,week,home_team,away_team\n{year}_01_LA_WSH,{year},REG,1,WSH,LA\n"
     )
-    with patch.object(requests, "get", return_value=_ok_text_response(csv_ok)):
+    with parquet_fail, patch.object(requests, "get", return_value=_ok_text_response(csv_ok)):
         res = loaders["load_official_schedules"](year)
         assert res.status == "ok"
         assert len(res.data) == 1
@@ -205,9 +228,10 @@ def test_load_official_schedules_transitions(loaders):
 
 def test_load_league_injuries_and_headlines_transitions(loaders):
     year = loaders["CURRENT_YEAR"]
+    parquet_fail = patch.object(pd, "read_parquet", side_effect=OSError("parquet unavailable"))
 
     # HTTP 500 on both injuries & headlines -> distinct error FeedResults
-    with patch.object(requests, "get", return_value=_http_500_response()):
+    with parquet_fail, patch.object(requests, "get", return_value=_http_500_response()):
         inj_res = loaders["load_league_injuries"](year)
         news_res = loaders["load_team_headlines"]("KC")
         combined = loaders["load_team_news"]("KC", year)
@@ -233,7 +257,7 @@ def test_load_league_injuries_and_headlines_transitions(loaders):
             return _ok_text_response(inj_csv)
         return _ok_json_response({"articles": []})
 
-    with patch.object(requests, "get", side_effect=_empty_get):
+    with parquet_fail, patch.object(requests, "get", side_effect=_empty_get):
         combined = loaders["load_team_news"]("KC", year)
         assert combined["injuries"].status == "empty"
         assert combined["injuries"].error_message is None
@@ -329,7 +353,8 @@ def test_yahoo_rosters_and_nflverse_weekly_stats_transitions(loaders, monkeypatc
 
     # nflverse weekly stats HTTP 500 -> status="error"
     st.cache_data.clear()
-    with patch.object(requests, "get", return_value=_http_500_response()):
+    parquet_fail = patch.object(pd, "read_parquet", side_effect=OSError("parquet unavailable"))
+    with parquet_fail, patch.object(requests, "get", return_value=_http_500_response()):
         stats_res = loaders["_load_nflverse_weekly_stats"](year)
         assert stats_res.status == "error"
         assert stats_res.data.empty
@@ -344,7 +369,7 @@ def test_yahoo_rosters_and_nflverse_weekly_stats_transitions(loaders, monkeypatc
         "REG,Patrick Mahomes,26.0\n"
         "REG,Patrick Mahomes,25.0\n"
     )
-    with patch.object(requests, "get", return_value=_ok_text_response(stats_csv)):
+    with parquet_fail, patch.object(requests, "get", return_value=_ok_text_response(stats_csv)):
         stats_res = loaders["_load_nflverse_weekly_stats"](year)
         assert stats_res.status == "ok"
         assert not stats_res.data.empty
@@ -695,11 +720,21 @@ def test_apptest_degraded_feeds_show_warnings_and_disable_weather_checkbox(monke
     def _failing_yahoo(*args, **kwargs):
         raise requests.Timeout("Yahoo Fantasy timed out")
 
+    def _failing_parquet(*args, **kwargs):
+        raise OSError("500 Server Error")
+
     monkeypatch.setattr(requests, "get", _failing_get)
+    monkeypatch.setattr(pd, "read_parquet", _failing_parquet)
     monkeypatch.setattr(fantasy_pipeline, "fetch_complete_fantasy_state", _failing_yahoo)
 
     at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     assert not at.exception
+
+    # Trigger on-demand Team News & Injuries fetch so injury/headline warnings render too
+    news_btns = [b for b in at.button if "Load Team News" in b.label]
+    if news_btns:
+        news_btns[0].click().run()
+        assert not at.exception
 
     # Warning banners appear across degraded feeds
     all_warnings = [w.value for w in at.warning] + [w.value for w in at.sidebar.warning]
