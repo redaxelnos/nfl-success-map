@@ -746,3 +746,26 @@ def test_cold_start_falls_back_to_projected_csv_when_parquet_unavailable(
     assert len(injury_csv_fetches) == 1
     assert f"injuries_{_CURRENT_YEAR}.csv" in injury_csv_fetches[0][0]
     assert callable(injury_csv_fetches[0][1])
+
+
+def test_tab_map_renders_tab_load_news_btn_and_parallelizes_live_matchup_feeds(
+    remote_fetches, monkeypatch
+):
+    """Cold load renders tab_load_news_btn_<abbr>, skips eager news, and fetches weather+scoreboard once."""
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+    assert not at.exception
+
+    tab_news_buttons = [b for b in at.button if (b.key or "").startswith("tab_load_news_btn_")]
+    assert len(tab_news_buttons) == 1, (
+        f"Expected 1 tab_load_news_btn_ button in tab_map Row 3, found {len(tab_news_buttons)}"
+    )
+
+    scoreboard_fetches = [
+        u for m, u, _ in remote_fetches if m == "requests.get" and "scoreboard" in u
+    ]
+    news_fetches = [u for m, u, _ in remote_fetches if m == "requests.get" and "/news" in u]
+    injury_fetches = [u for _, u, _ in remote_fetches if isinstance(u, str) and "injuries_" in u]
+
+    assert len(scoreboard_fetches) == 1
+    assert news_fetches == []
+    assert injury_fetches == []
