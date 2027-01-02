@@ -663,8 +663,6 @@ def test_nflverse_loaders_fallback_to_filtered_csv_when_parquet_fails(app_ns):
             resp.text = sample_inj.to_csv(index=False)
             return resp
         if f"stats_player_week_{year}.csv" in url_str:
-            raise requests.RequestException("current season weekly csv unavailable")
-        if f"stats_player_week_{year - 1}.csv" in url_str:
             resp.text = sample_weekly_legacy.to_csv(index=False)
             return resp
         raise AssertionError(f"Unexpected CSV URL: {url_str}")
@@ -707,12 +705,13 @@ def test_nflverse_loaders_fallback_to_filtered_csv_when_parquet_fails(app_ns):
     assert "rushing_yards" not in weekly_res.data.columns
     assert len(csv_usecols_seen) == 3
 
-    # Verify fallback hit both games.csv URLs, injuries_{year}.csv, and year -> year-1 weekly CSVs.
+    # Verify fallback hit both games.csv URLs, injuries_{year}.csv, and active-season weekly CSV
+    # (without silently substituting prior-season year - 1 data).
     assert any("nflverse-data/releases/download/schedules/games.csv" in u for u in csv_calls)
     assert any("nfldata/master/data/games.csv" in u for u in csv_calls)
     assert any(f"injuries_{year}.csv" in u for u in csv_calls)
     assert any(f"stats_player_week_{year}.csv" in u for u in csv_calls)
-    assert any(f"stats_player_week_{year - 1}.csv" in u for u in csv_calls)
+    assert not any(f"stats_player_week_{year - 1}.csv" in u for u in csv_calls)
 
 
 def test_fetch_live_matchup_feeds_runs_weather_and_scoreboard_in_parallel(app_ns):

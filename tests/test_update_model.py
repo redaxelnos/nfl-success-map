@@ -598,6 +598,8 @@ def test_latest_metrics_reflects_final_game_while_training_features_stay_shifted
             kc_2026_before[col].reset_index(drop=True),
             kc_2026_after[col].reset_index(drop=True),
         )
+
+
 def test_aggregate_team_side_computes_overall_off_and_def_epa_without_altering_model_features():
     pbp = pd.DataFrame(
         [
