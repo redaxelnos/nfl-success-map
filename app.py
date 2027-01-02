@@ -355,6 +355,36 @@ render_hidden_analytics_iframe(
     title=DEFAULT_ANALYTICS_IFRAME_TITLE,
 )
 
+_NFL_RUNTIME_PROVENANCE_ISSUES: list[str] = []
+
+
+def _record_provenance_issue(message: str) -> None:
+    if message and message not in _NFL_RUNTIME_PROVENANCE_ISSUES:
+        _NFL_RUNTIME_PROVENANCE_ISSUES.append(message)
+
+
+def _render_contract_provenance_banner() -> None:
+    from pathlib import Path
+
+    manifest_path = Path(__file__).resolve().parent / "data_manifest.json"
+    try:
+        from portfolio_data_contract.runtime import render_streamlit_provenance_banner
+    except ImportError:
+        if _NFL_RUNTIME_PROVENANCE_ISSUES:
+            st.warning(
+                "**Degraded Data Provenance Warning**\n\n"
+                + "\n".join(f"- {issue}" for issue in _NFL_RUNTIME_PROVENANCE_ISSUES)
+            )
+        return
+    render_streamlit_provenance_banner(
+        st,
+        manifest_path,
+        runtime_issues=list(_NFL_RUNTIME_PROVENANCE_ISSUES),
+    )
+
+
+_render_contract_provenance_banner()
+
 
 def safe_int(val, default=0):
     try:
@@ -937,6 +967,13 @@ def load_team_data():
                                 merged[col] = merged[new_col].combine_first(merged[col])
                                 merged = merged.drop(columns=[new_col])
                         df = merged
+                        df.attrs["provenance_status"] = "verified"
+                        df.attrs["degraded_reason"] = None
+                    else:
+                        df.attrs["provenance_status"] = "degraded"
+                        df.attrs["degraded_reason"] = (
+                            "team_rankings.csv is empty; using static built-in 32-team fallback ratings."
+                        )
                 except (
                     OSError,
                     ValueError,
@@ -946,7 +983,16 @@ def load_team_data():
                     RuntimeError,
                     LookupError,
                 ) as exc:
-                    _ = exc
+                    df.attrs["provenance_status"] = "degraded"
+                    df.attrs["degraded_reason"] = (
+                        f"Failed to load team_rankings.csv ({type(exc).__name__}); "
+                        "using static built-in 32-team fallback ratings."
+                    )
+            else:
+                df.attrs["provenance_status"] = "degraded"
+                df.attrs["degraded_reason"] = (
+                    "team_rankings.csv is missing; using static built-in 32-team fallback ratings."
+                )
 
             df["logo_url"] = df["abbr"].apply(
                 lambda x: f"https://a.espncdn.com/i/teamlogos/nfl/500/{x.lower()}.png"
@@ -959,7 +1005,13 @@ def load_team_data():
         load_team_data._cached_loader = _load_team_data_cached
         cached_loader = _load_team_data_cached
 
-    return cached_loader(rank_file, file_mtime)
+    result_df = cached_loader(rank_file, file_mtime)
+    if result_df.attrs.get("provenance_status") == "degraded":
+        _record_provenance_issue(
+            result_df.attrs.get("degraded_reason")
+            or "team_rankings.csv unavailable; using static built-in fallback ratings."
+        )
+    return result_df
 
 
 df_teams = load_team_data()
@@ -1903,37 +1955,40 @@ def get_locked_nfl_teams(year, week):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _load_nflverse_weekly_stats(year):
-    """Loads projected nflverse weekly player stats Parquet (with CSV fallback) for active or prior season."""
+    """Loads projected nflverse weekly player stats Parquet (with CSV fallback) for the requested season.
+
+    Does not silently substitute prior-season (``year - 1``) stats as ``feed_ok`` when the
+    requested season is unavailable.
+    """
     source = "nflverse Player Stats"
     any_fetch_succeeded = False
-    for yr in [year, year - 1]:
-        try:
-            parquet_url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.parquet"
-            csv_url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{yr}.csv"
-            weekly_df = _read_nflverse_parquet_with_csv_fallback(
-                parquet_url,
-                csv_url,
-                NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS,
-                csv_allowed_cols=NFLVERSE_WEEKLY_STATS_CSV_COLUMNS,
-            )
-            any_fetch_succeeded = True
-            if not weekly_df.empty:
-                return feed_ok(weekly_df, source=source)
-        except (
-            requests.RequestException,
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            pd.errors.ParserError,
-            pd.errors.EmptyDataError,
-        ):
-            continue
+    try:
+        parquet_url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{year}.parquet"
+        csv_url = f"https://github.com/nflverse/nflverse-data/releases/download/stats_player/stats_player_week_{year}.csv"
+        weekly_df = _read_nflverse_parquet_with_csv_fallback(
+            parquet_url,
+            csv_url,
+            NFLVERSE_WEEKLY_STATS_PARQUET_COLUMNS,
+            csv_allowed_cols=NFLVERSE_WEEKLY_STATS_CSV_COLUMNS,
+        )
+        any_fetch_succeeded = True
+        if not weekly_df.empty:
+            return feed_ok(weekly_df, source=source)
+    except (
+        requests.RequestException,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        pd.errors.ParserError,
+        pd.errors.EmptyDataError,
+    ):
+        pass
     if any_fetch_succeeded:
         return feed_empty(pd.DataFrame(), source=source)
     return feed_error(
         pd.DataFrame(),
-        error_message="nflverse player PPG feed is temporarily unavailable.",
+        error_message=f"nflverse player PPG feed for season {year} is temporarily unavailable.",
         source=source,
     )
 
@@ -2403,7 +2458,9 @@ def _load_algorithmic_metrics(
     metrics_file="model_metrics.csv",
     manifest_file="data_manifest.json",
 ):
-    acc, brier, ll = 65.4, 0.215, 0.612
+    acc, brier, ll = None, None, None
+    provenance_status = "degraded"
+    degraded_reason = "model_metrics.csv is missing or empty; backtest metrics unavailable."
     latest_run_date = None
     stale_days = None
     m_df = pd.DataFrame()
@@ -2426,6 +2483,8 @@ def _load_algorithmic_metrics(
                 acc = round(float(latest_m["accuracy"]) * 100.0, 1)
                 brier = round(float(latest_m["brier_score"]), 3)
                 ll = round(float(latest_m["log_loss"]), 3)
+                provenance_status = "verified"
+                degraded_reason = None
         except (
             OSError,
             ValueError,
@@ -2433,8 +2492,10 @@ def _load_algorithmic_metrics(
             TypeError,
             pd.errors.ParserError,
             pd.errors.EmptyDataError,
-        ):
-            acc = None
+        ) as exc:
+            acc, brier, ll = None, None, None
+            provenance_status = "degraded"
+            degraded_reason = f"Failed to parse {metrics_file} ({type(exc).__name__})."
 
     if os.path.exists(manifest_file):
         try:
@@ -2454,7 +2515,10 @@ def _load_algorithmic_metrics(
             RuntimeError,
             LookupError,
         ) as exc:
-            _ = exc
+            provenance_status = "degraded"
+            degraded_reason = (
+                degraded_reason or f"Failed to parse {manifest_file} ({type(exc).__name__})."
+            )
 
     if latest_run_date is not None:
         stale_days = (datetime.date.today() - latest_run_date).days
@@ -2468,6 +2532,8 @@ def _load_algorithmic_metrics(
         "stale_days": stale_days,
         "metrics_df": m_df,
         "freshness_label": freshness_label,
+        "provenance_status": provenance_status,
+        "degraded_reason": degraded_reason,
     }
 
 
@@ -2489,6 +2555,11 @@ def _render_algorithmic_performance_section(
 
     render_section_heading("📊 Algorithmic Performance (Out-of-Time Backtested)", level=2)
     st.caption(f"Pipeline Status: **{freshness_label}**")
+    if metrics_state.get("provenance_status") == "degraded":
+        st.warning(
+            metrics_state.get("degraded_reason")
+            or "Model backtest metrics are currently unavailable."
+        )
     if stale_days is not None and stale_days > STALE_METRICS_DAYS and latest_run_date is not None:
         st.info(
             f"Model metrics were last recorded on **{latest_run_date.isoformat()}** "
@@ -2498,15 +2569,19 @@ def _render_algorithmic_performance_section(
     col1, col2, col3 = st.columns(3)
     col1.metric(
         "Historical Win/Loss Accuracy",
-        f"{acc}%",
+        f"{acc}%" if acc is not None else "Unavailable",
         help="Walk-forward accuracy on strictly unseen historical games.",
     )
     col2.metric(
         "Brier Score",
-        f"{brier}",
+        f"{brier}" if brier is not None else "Unavailable",
         help="Measures probabilistic accuracy (0.0 is perfect, 0.250 is coin flip).",
     )
-    col3.metric("Log Loss", f"{ll}", help="Penalizes extreme misconfidence.")
+    col3.metric(
+        "Log Loss",
+        f"{ll}" if ll is not None else "Unavailable",
+        help="Penalizes extreme misconfidence.",
+    )
 
     if not m_df.empty and "date" in m_df.columns and len(m_df) > 1:
         tab1, tab2 = st.tabs(
