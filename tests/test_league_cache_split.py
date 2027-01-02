@@ -780,3 +780,139 @@ def test_load_team_news_runs_injuries_and_headlines_in_parallel(app_ns):
     assert result["news"].status == "ok"
     assert result["news"].data == ["📰 [KC Breaking](https://espn.com/kc)"]
     assert elapsed < 0.35, f"Expected parallel execution < 0.35s, took {elapsed:.3f}s"
+
+
+def _load_sleeper_app_functions():
+    """Extract Sleeper loader and parallel bundle helpers from app.py."""
+    import fantasy_pipeline as fp
+
+    source = APP_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(APP_PATH))
+    wanted = {
+        "load_sleeper_players_directory",
+        "load_sleeper_league_data",
+        "fetch_sleeper_league_and_players",
+    }
+    nodes = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    ns = {
+        "requests": requests,
+        "st": st,
+        "SleeperAPIError": fp.SleeperAPIError,
+        "fetch_sleeper_league_rosters": fp.fetch_sleeper_league_rosters,
+        "fetch_sleeper_league_users": fp.fetch_sleeper_league_users,
+        "fetch_sleeper_players_directory": fp.fetch_sleeper_players_directory,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(APP_PATH), "exec"), ns)
+    return ns, fp.SleeperAPIError
+
+
+def test_load_sleeper_league_data_runs_rosters_and_users_in_parallel():
+    """load_sleeper_league_data fetches rosters and users concurrently and preserves SleeperAPIError."""
+    st.cache_data.clear()
+    ns, SleeperAPIError = _load_sleeper_app_functions()
+
+    def delayed_rosters(league_id):
+        time.sleep(0.2)
+        return [{"roster_id": 1, "owner_id": "u1", "players": ["4046"]}]
+
+    def delayed_users(league_id):
+        time.sleep(0.2)
+        return [{"user_id": "u1", "display_name": "ChiefsFan"}]
+
+    ns["fetch_sleeper_league_rosters"] = delayed_rosters
+    ns["fetch_sleeper_league_users"] = delayed_users
+
+    start = time.perf_counter()
+    res = ns["load_sleeper_league_data"]("league_123")
+    elapsed = time.perf_counter() - start
+
+    assert res["status"] == "ok"
+    assert res["rosters"] == [{"roster_id": 1, "owner_id": "u1", "players": ["4046"]}]
+    assert res["users"] == [{"user_id": "u1", "display_name": "ChiefsFan"}]
+    assert elapsed < 0.35, f"Expected parallel execution < 0.35s, took {elapsed:.3f}s"
+
+    # SleeperAPIError from either worker is caught and returned in the structured error payload.
+    def failing_users(league_id):
+        raise SleeperAPIError("timeout", "Sleeper API request timed out.")
+
+    ns["fetch_sleeper_league_users"] = failing_users
+    err_res = ns["load_sleeper_league_data"]("league_timeout")
+    assert err_res == {
+        "status": "error",
+        "rosters": [],
+        "users": [],
+        "error_code": "timeout",
+        "error": "Sleeper API request timed out.",
+    }
+    st.cache_data.clear()
+
+
+def test_fetch_sleeper_league_and_players_runs_all_three_endpoints_in_parallel():
+    """Sleeper rosters, users, and players directory run concurrently and preserve SleeperAPIError."""
+    st.cache_data.clear()
+    ns, SleeperAPIError = _load_sleeper_app_functions()
+
+    def delayed_rosters(league_id):
+        time.sleep(0.2)
+        return [{"roster_id": 1, "owner_id": "u1", "players": ["4046"]}]
+
+    def delayed_users(league_id):
+        time.sleep(0.2)
+        return [{"user_id": "u1", "display_name": "ChiefsFan"}]
+
+    def delayed_players():
+        time.sleep(0.2)
+        return {"4046": {"full_name": "Patrick Mahomes", "position": "QB", "team": "KC"}}
+
+    ns["fetch_sleeper_league_rosters"] = delayed_rosters
+    ns["fetch_sleeper_league_users"] = delayed_users
+    ns["fetch_sleeper_players_directory"] = delayed_players
+
+    start = time.perf_counter()
+    league_res, players_res = ns["fetch_sleeper_league_and_players"]("league_parallel")
+    elapsed = time.perf_counter() - start
+
+    assert league_res["status"] == "ok"
+    assert len(league_res["rosters"]) == 1
+    assert len(league_res["users"]) == 1
+    assert players_res["status"] == "ok"
+    assert "4046" in players_res["data"]
+    assert elapsed < 0.38, f"Expected 3-way parallel execution < 0.38s, took {elapsed:.3f}s"
+
+    # Verify SleeperAPIError on players directory does not break league data result (and vice versa).
+    st.cache_data.clear()
+
+    def failing_players():
+        raise SleeperAPIError("http_error", "Sleeper API returned HTTP 503.")
+
+    ns["fetch_sleeper_players_directory"] = failing_players
+    league_ok, players_err = ns["fetch_sleeper_league_and_players"]("league_partial_err")
+    assert league_ok["status"] == "ok"
+    assert players_err == {
+        "status": "error",
+        "data": {},
+        "error_code": "http_error",
+        "error": "Sleeper API returned HTTP 503.",
+    }
+    st.cache_data.clear()
+
+
+def test_app_wires_parallel_feed_helpers_and_reuses_scoreboard():
+    """app.py invokes fetch_live_matchup_feeds and fetch_sleeper_league_and_players directly."""
+    source = APP_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(APP_PATH))
+
+    top_level_calls = [
+        child.func.id
+        for node in tree.body
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        for child in ast.walk(node)
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+    ]
+
+    assert "fetch_live_matchup_feeds" in top_level_calls
+    assert "fetch_sleeper_league_and_players" in top_level_calls
+    assert "get_live_game_data" not in top_level_calls
+    assert "get_live_stadium_weather" not in top_level_calls

@@ -1605,16 +1605,19 @@ def fetch_live_matchup_feeds(lat, lon, roof_type, team_abbr, week_num):
 
     ctx = get_script_run_ctx() if get_script_run_ctx is not None else None
 
-    def _run_with_ctx(fn, *args):
+    def _fetch_weather():
         if ctx is not None and add_script_run_ctx is not None:
             add_script_run_ctx(threading.current_thread(), ctx)
-        return fn(*args)
+        return get_live_stadium_weather(lat, lon, roof_type)
+
+    def _fetch_live_game():
+        if ctx is not None and add_script_run_ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        return get_live_game_data(team_abbr, week_num)
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        weather_future = executor.submit(
-            _run_with_ctx, get_live_stadium_weather, lat, lon, roof_type
-        )
-        live_future = executor.submit(_run_with_ctx, get_live_game_data, team_abbr, week_num)
+        weather_future = executor.submit(_fetch_weather)
+        live_future = executor.submit(_fetch_live_game)
         return weather_future.result(), live_future.result()
 
 
@@ -1770,7 +1773,11 @@ def load_sleeper_user_leagues(normalized_username, season):
 
 @st.cache_data(ttl=600, max_entries=128, show_spinner=False)
 def load_sleeper_league_data(league_id):
-    """Caches rosters and manager profiles for a Sleeper league for 10 minutes."""
+    """Caches rosters and manager profiles for a Sleeper league for 10 minutes.
+
+    Fetches league rosters and league users concurrently via a bounded two-worker
+    ThreadPoolExecutor with Streamlit ScriptRunContext attached when available.
+    """
     if fetch_sleeper_league_rosters is None or fetch_sleeper_league_users is None:
         return {
             "status": "error",
@@ -1779,9 +1786,28 @@ def load_sleeper_league_data(league_id):
             "error_code": "unavailable",
             "error": "Sleeper client unavailable.",
         }
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
     try:
-        rosters = fetch_sleeper_league_rosters(league_id)
-        users = fetch_sleeper_league_users(league_id)
+        from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+    except ImportError:
+        add_script_run_ctx = None
+        get_script_run_ctx = None
+
+    ctx = get_script_run_ctx() if get_script_run_ctx is not None else None
+
+    def _run_with_ctx(fn, *args):
+        if ctx is not None and add_script_run_ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        return fn(*args)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            rosters_future = executor.submit(_run_with_ctx, fetch_sleeper_league_rosters, league_id)
+            users_future = executor.submit(_run_with_ctx, fetch_sleeper_league_users, league_id)
+            rosters = rosters_future.result()
+            users = users_future.result()
         return {
             "status": "ok",
             "rosters": rosters,
@@ -1812,6 +1838,34 @@ def load_sleeper_league_data(league_id):
             "error_code": "unexpected",
             "error": f"Unable to load Sleeper league rosters: {exc}",
         }
+
+
+def fetch_sleeper_league_and_players(league_id):
+    """Fetch Sleeper league data (rosters + users) and NFL players directory concurrently.
+
+    Uses a bounded two-worker ThreadPoolExecutor with Streamlit ScriptRunContext
+    attached to worker threads when available so @st.cache_data works safely.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+    except ImportError:
+        add_script_run_ctx = None
+        get_script_run_ctx = None
+
+    ctx = get_script_run_ctx() if get_script_run_ctx is not None else None
+
+    def _run_with_ctx(fn, *args):
+        if ctx is not None and add_script_run_ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        return fn(*args)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        league_future = executor.submit(_run_with_ctx, load_sleeper_league_data, league_id)
+        players_future = executor.submit(_run_with_ctx, load_sleeper_players_directory)
+        return league_future.result(), players_future.result()
 
 
 def clean_player_name(name):
@@ -2754,10 +2808,17 @@ if not team_games.empty:
             )
         )
 
-with st.spinner("Fetching live stadium weather..."):
-    weather_res = get_live_stadium_weather(target_lat_weather, target_lon_weather, dest_roof)
+with st.spinner("Fetching live stadium weather & scoreboard..."):
+    weather_res, live_game_res = fetch_live_matchup_feeds(
+        target_lat_weather,
+        target_lon_weather,
+        dest_roof,
+        selected_abbr,
+        selected_week,
+    )
 weather_available = weather_res.is_ok and weather_res.data is not None
 live_weather = weather_res.data if weather_available else None
+live_data = live_game_res.data if live_game_res.is_ok else None
 if not weather_available and st.session_state.get("apply_live_weather", False):
     st.session_state.apply_live_weather = False
 weather_affects_matchup = any(
@@ -3560,9 +3621,8 @@ if active_view == "Matchup Map":
     with col_tracker:
         with st.container(border=True):
             st.markdown(f"### 📡 Week {selected_week} Game Tracker")
-            with st.spinner("Checking live scoreboard..."):
-                tab_live_res = get_live_game_data(selected_abbr, selected_week)
-            tab_live_data = tab_live_res.data if tab_live_res.is_ok else None
+            tab_live_res = live_game_res
+            tab_live_data = live_data
             if tab_live_data and tab_live_data["status"] == "in":
                 st.markdown(f"**{tab_live_data['away_abbr']} @ {tab_live_data['home_abbr']}**")
                 st.markdown(
@@ -3636,7 +3696,7 @@ if active_view == "Matchup Map":
         news_head_col.markdown(f"### 📰 {st.session_state.selected_team} Live Team Vitals & News")
         news_btn_col.button(
             btn_label,
-            key=f"load_news_btn_{selected_abbr}",
+            key=f"tab_load_news_btn_{selected_abbr}",
             width="stretch",
             on_click=_request_team_news,
         )
@@ -4652,8 +4712,9 @@ if active_view == "Fantasy Manager":
                     picked_league_id = str(picked_league_obj.get("league_id") or "")
 
                     with st.spinner("Loading Sleeper league roster and player directory..."):
-                        league_data_res = load_sleeper_league_data(picked_league_id)
-                        players_dir_res = load_sleeper_players_directory()
+                        league_data_res, players_dir_res = fetch_sleeper_league_and_players(
+                            picked_league_id
+                        )
 
                     if league_data_res["status"] != "ok":
                         sleeper_error_msg = (
