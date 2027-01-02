@@ -372,11 +372,11 @@ def test_fetch_complete_fantasy_state_parallelizes_and_preserves_order_and_disam
         df, meta = fp.fetch_complete_fantasy_state("oauth2.json", allowed_league_ids=[])
     elapsed = time.monotonic() - start
 
-    # 1 roster + 3 leagues * 4 requests = 13 total requests; serial 12 * 0.04s = 0.48s
-    assert call_count == 13
+    # 1 roster + 3 leagues * 7 requests (1 settings + 6 waiver positions) = 22 total requests
+    assert call_count == 22
     mock_auth.assert_called_once_with("oauth2.json")
     assert 2 <= peak_active <= fp.MAX_SYNC_WORKERS
-    assert elapsed < 12 * per_request_delay * 0.75
+    assert elapsed < 21 * per_request_delay * 0.75
 
     assert list(df.columns) == fp.ROSTER_COLUMNS
     assert df["League"].tolist() == ["Shared Name", "Shared Name (202)", "Third League"]
@@ -535,8 +535,9 @@ def test_fetch_complete_fantasy_state_worker_timeout_and_429_fallbacks():
     assert list(meta.keys()) == ["League 111", "League 222"]
     assert meta["League 111"]["settings"] == fp.DEFAULT_LEAGUE_SETTINGS
     assert meta["League 222"]["settings"] == fp.DEFAULT_LEAGUE_SETTINGS
-    assert meta["League 111"]["waivers"] == {"QB": [], "RB": [], "WR": []}
-    assert meta["League 222"]["waivers"] == {"QB": [], "RB": [], "WR": []}
+    expected_empty_waivers = {pos: [] for pos in fp.DEFAULT_WAIVER_POSITIONS}
+    assert meta["League 111"]["waivers"] == expected_empty_waivers
+    assert meta["League 222"]["waivers"] == expected_empty_waivers
 
 
 # =====================================================================

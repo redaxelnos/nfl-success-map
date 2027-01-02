@@ -29,6 +29,9 @@ MANUAL_TEAM_NAME = "My Custom Roster"
 NFL_ABBR_MAP = {"LA": "LAR", "OAK": "LV", "SD": "LAC", "WSH": "WAS", "STL": "LAR"}
 
 SKILL_POSITIONS = {"QB", "RB", "WR", "TE", "K"}
+WAIVER_POSITIONS = ("QB", "RB", "WR", "TE", "K", "DEF")
+STREAMING_POSITIONS = ("TE", "K", "DEF")
+DEFAULT_CATALOG_WAIVER_LIMIT = 10
 
 SCORING_FORMATS = ("Standard", "Half-PPR", "Full-PPR")
 DEFAULT_SCORING_FORMAT = "Full-PPR"
@@ -294,11 +297,17 @@ _FALLBACK_PLAYERS = [
     {"Player": "Travis Kelce", "NFL_Team": "KC", "Real_Pos": "TE", "PPG": 13.8},
     {"Player": "George Kittle", "NFL_Team": "SF", "Real_Pos": "TE", "PPG": 14.6},
     {"Player": "Sam LaPorta", "NFL_Team": "DET", "Real_Pos": "TE", "PPG": 12.1},
+    {"Player": "Trey McBride", "NFL_Team": "ARI", "Real_Pos": "TE", "PPG": 14.9},
+    {"Player": "Brock Bowers", "NFL_Team": "LV", "Real_Pos": "TE", "PPG": 14.3},
     {"Player": "Brandon Aubrey", "NFL_Team": "DAL", "Real_Pos": "K", "PPG": 10.2},
     {"Player": "Harrison Butker", "NFL_Team": "KC", "Real_Pos": "K", "PPG": 9.4},
+    {"Player": "Ka'imi Fairbairn", "NFL_Team": "HOU", "Real_Pos": "K", "PPG": 9.8},
+    {"Player": "Jake Bates", "NFL_Team": "DET", "Real_Pos": "K", "PPG": 9.6},
     {"Player": "Pittsburgh Steelers DEF", "NFL_Team": "PIT", "Real_Pos": "DEF", "PPG": 9.1},
     {"Player": "Baltimore Ravens DEF", "NFL_Team": "BAL", "Real_Pos": "DEF", "PPG": 8.6},
     {"Player": "Kansas City Chiefs DEF", "NFL_Team": "KC", "Real_Pos": "DEF", "PPG": 8.2},
+    {"Player": "Buffalo Bills DEF", "NFL_Team": "BUF", "Real_Pos": "DEF", "PPG": 8.8},
+    {"Player": "Denver Broncos DEF", "NFL_Team": "DEN", "Real_Pos": "DEF", "PPG": 8.9},
 ]
 
 
@@ -532,20 +541,286 @@ def get_demo_roster_entries(
     return entries
 
 
-def _build_waivers_from_catalog(player_catalog, rostered_names):
-    waivers = {"QB": [], "RB": [], "WR": []}
-    for p in player_catalog or _FALLBACK_PLAYERS:
-        pos = p.get("Real_Pos")
-        if pos in waivers and p["Player"] not in rostered_names and len(waivers[pos]) < 3:
-            waivers[pos].append(
+def _build_waivers_from_catalog(
+    player_catalog, rostered_names, max_per_position=DEFAULT_CATALOG_WAIVER_LIMIT
+):
+    """Builds a six-position waiver pool (up to max_per_position non-rostered players per position)."""
+    waivers = {pos: [] for pos in WAIVER_POSITIONS}
+    rostered_lower = {str(name).strip().lower() for name in (rostered_names or set())}
+    seen_by_pos = {pos: set() for pos in WAIVER_POSITIONS}
+    limit = max(1, int(max_per_position))
+
+    def _consume(source_catalog, allowed_positions=None):
+        for p in source_catalog:
+            if not isinstance(p, dict):
+                continue
+            pos = str(p.get("Real_Pos") or "").strip().upper()
+            player_name = str(p.get("Player") or "").strip()
+            if not player_name or pos not in waivers:
+                continue
+            if allowed_positions is not None and pos not in allowed_positions:
+                continue
+            name_key = player_name.lower()
+            if (
+                name_key not in rostered_lower
+                and name_key not in seen_by_pos[pos]
+                and len(waivers[pos]) < limit
+            ):
+                seen_by_pos[pos].add(name_key)
+                waivers[pos].append(
+                    {
+                        "Player": player_name,
+                        "NFL_Team": normalize_team_abbr(p.get("NFL_Team", "UNK")) or "UNK",
+                        "Position": pos,
+                        "Status": str(p.get("Status") or "Healthy").strip() or "Healthy",
+                    }
+                )
+
+    _consume(player_catalog or _FALLBACK_PLAYERS)
+
+    # Top up any position that had zero entries in a sparse catalog (e.g. weekly stats without K/DEF)
+    empty_positions = {pos for pos in WAIVER_POSITIONS if not waivers[pos]}
+    if empty_positions:
+        _consume(get_fallback_player_catalog(), allowed_positions=empty_positions)
+
+    return waivers
+
+
+def compute_add_drop_delta(waiver_proj, drop_proj):
+    """Computes net projected weekly point gain from adding a waiver player and dropping a rostered player."""
+    return round(float(waiver_proj or 0.0) - float(drop_proj or 0.0), 1)
+
+
+def find_weakest_rostered_for_position(league_roster_df, position):
+    """Finds the weakest eligible rostered player for a given position based on Matchup_Proj.
+
+    Prefers active/bench players over IR-stashed players when non-IR options exist at the position.
+    Returns a dict with Player, Fantasy_Slot, Real_Pos, and Matchup_Proj, or None if none rostered.
+    """
+    if league_roster_df is None or league_roster_df.empty:
+        return None
+    pos_key = str(position or "").strip().upper()
+    if not pos_key or "Real_Pos" not in league_roster_df.columns:
+        return None
+
+    pos_mask = league_roster_df["Real_Pos"].astype(str).str.strip().str.upper() == pos_key
+    pos_df = league_roster_df[pos_mask].copy()
+    if pos_df.empty:
+        return None
+
+    if "Fantasy_Slot" in pos_df.columns:
+        non_ir = pos_df[
+            ~pos_df["Fantasy_Slot"].astype(str).str.strip().str.upper().isin({"IR", "IR-R"})
+        ]
+        if not non_ir.empty:
+            pos_df = non_ir
+
+    if "Matchup_Proj" in pos_df.columns:
+        pos_df["_proj_num"] = pd.to_numeric(pos_df["Matchup_Proj"], errors="coerce").fillna(0.0)
+    else:
+        pos_df["_proj_num"] = 0.0
+
+    weakest = pos_df.sort_values(["_proj_num", "Player"], ascending=[True, True]).iloc[0]
+    return {
+        "Player": str(weakest.get("Player", "")),
+        "Fantasy_Slot": str(weakest.get("Fantasy_Slot", "BN")),
+        "Real_Pos": pos_key,
+        "Matchup_Proj": round(float(weakest["_proj_num"]), 1),
+    }
+
+
+def build_waiver_wire_board(
+    waiver_pool,
+    league_roster_df,
+    projection_fn,
+    matchup_fn,
+    locked_teams=None,
+    position_filter="All",
+    hide_locked=False,
+):
+    """Scores available waiver players for the selected week and computes add/drop deltas."""
+    columns = [
+        "Player",
+        "Position",
+        "NFL_Team",
+        "Status",
+        "Opponent",
+        "Opp_Abbr",
+        "Opp_Def_Rank",
+        "Is_Bye",
+        "Is_Locked",
+        "Matchup_Proj",
+        "Weakest_Rostered",
+        "Weakest_Rostered_Player",
+        "Weakest_Rostered_Proj",
+        "Add_Drop_Delta",
+    ]
+    if not waiver_pool:
+        return pd.DataFrame(columns=columns)
+
+    locked = {normalize_team_abbr(t) for t in (locked_teams or set()) if str(t or "").strip()}
+    rostered_lower = set()
+    if (
+        league_roster_df is not None
+        and not league_roster_df.empty
+        and "Player" in league_roster_df.columns
+    ):
+        rostered_lower = {
+            str(name).strip().lower() for name in league_roster_df["Player"].dropna().tolist()
+        }
+
+    filter_key = str(position_filter or "All").strip()
+    filter_upper = filter_key.upper()
+    if filter_upper == "STREAMING":
+        allowed_positions = set(STREAMING_POSITIONS)
+    elif filter_upper in WAIVER_POSITIONS:
+        allowed_positions = {filter_upper}
+    else:
+        allowed_positions = set(WAIVER_POSITIONS)
+
+    weakest_by_pos = {
+        pos: find_weakest_rostered_for_position(league_roster_df, pos) for pos in WAIVER_POSITIONS
+    }
+
+    rows = []
+    seen_players = set()
+    for pos_key, candidates in waiver_pool.items():
+        norm_pos = str(pos_key or "").strip().upper()
+        if norm_pos not in allowed_positions:
+            continue
+        for cand in candidates or []:
+            if not isinstance(cand, dict):
+                continue
+            player = str(cand.get("Player") or "").strip()
+            if not player:
+                continue
+            player_key = player.lower()
+            if player_key in rostered_lower or player_key in seen_players:
+                continue
+            seen_players.add(player_key)
+
+            nfl_team = normalize_team_abbr(cand.get("NFL_Team", "UNK")) or "UNK"
+            status = str(cand.get("Status") or "Healthy").strip() or "Healthy"
+            is_locked = bool(nfl_team in locked)
+            if hide_locked and is_locked:
+                continue
+
+            matchup = matchup_fn(nfl_team) or {}
+            opponent = str(matchup.get("opponent") or "TBD")
+            opp_abbr = str(matchup.get("opp_abbr") or "")
+            def_rank_raw = matchup.get("def_rank", 16.0)
+            try:
+                def_rank = round(float(def_rank_raw))
+            except (TypeError, ValueError):
+                def_rank = 16
+            is_bye = bool(matchup.get("is_bye", False))
+
+            proj = round(float(projection_fn(player, nfl_team, norm_pos, status) or 0.0), 1)
+            weakest = weakest_by_pos.get(norm_pos)
+            if weakest is not None:
+                weakest_proj = float(weakest["Matchup_Proj"])
+                weakest_label = f"{weakest['Player']} ({weakest_proj:.1f} pts)"
+                weakest_player = weakest["Player"]
+            else:
+                weakest_proj = 0.0
+                weakest_label = "— (Open)"
+                weakest_player = ""
+
+            delta = compute_add_drop_delta(proj, weakest_proj)
+            rows.append(
                 {
-                    "Player": p["Player"],
-                    "NFL_Team": p["NFL_Team"],
-                    "Position": pos,
-                    "Status": "Healthy",
+                    "Player": player,
+                    "Position": norm_pos,
+                    "NFL_Team": nfl_team,
+                    "Status": status,
+                    "Opponent": opponent,
+                    "Opp_Abbr": opp_abbr,
+                    "Opp_Def_Rank": def_rank,
+                    "Is_Bye": is_bye,
+                    "Is_Locked": is_locked,
+                    "Matchup_Proj": proj,
+                    "Weakest_Rostered": weakest_label,
+                    "Weakest_Rostered_Player": weakest_player,
+                    "Weakest_Rostered_Proj": weakest_proj,
+                    "Add_Drop_Delta": delta,
                 }
             )
-    return waivers
+
+    if not rows:
+        return pd.DataFrame(columns=columns)
+
+    df = pd.DataFrame(rows, columns=columns)
+    return df.sort_values(
+        ["Matchup_Proj", "Add_Drop_Delta", "Player"], ascending=[False, False, True]
+    ).reset_index(drop=True)
+
+
+def format_projected_waiver_targets(waiver_candidates, projection_fn, limit=2):
+    """Scores waiver candidates and formats top replacements with projected points."""
+    scored = []
+    for cand in waiver_candidates or []:
+        if not isinstance(cand, dict) or not cand.get("Player"):
+            continue
+        player = str(cand["Player"]).strip()
+        nfl_team = normalize_team_abbr(cand.get("NFL_Team", "UNK")) or "UNK"
+        pos = str(cand.get("Position") or cand.get("Real_Pos") or "").strip().upper()
+        status = str(cand.get("Status") or "Healthy").strip() or "Healthy"
+        proj = round(float(projection_fn(player, nfl_team, pos, status) or 0.0), 1)
+        scored.append((proj, player, nfl_team))
+
+    if not scored:
+        return ["Top Projected Waiver Option"]
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    top = scored[: max(1, int(limit))]
+    return [f"**{player}** ({team}, {proj:.1f} pts)" for proj, player, team in top]
+
+
+def find_top_streaming_upgrade(waiver_board_df, starters_df, position):
+    """Returns the top unlocked waiver streaming upgrade for K/DEF if it outscores the starter."""
+    if waiver_board_df is None or waiver_board_df.empty:
+        return None
+    pos_key = str(position or "").strip().upper()
+    pos_waivers = waiver_board_df[
+        (waiver_board_df["Position"] == pos_key)
+        & (~waiver_board_df["Is_Bye"])
+        & (~waiver_board_df["Is_Locked"])
+        & (waiver_board_df["Matchup_Proj"] > 0.0)
+    ]
+    if pos_waivers.empty:
+        return None
+
+    best_waiver = pos_waivers.sort_values(
+        ["Matchup_Proj", "Add_Drop_Delta"], ascending=[False, False]
+    ).iloc[0]
+
+    starter_proj = 0.0
+    starter_name = None
+    if starters_df is not None and not starters_df.empty and "Real_Pos" in starters_df.columns:
+        pos_starters = starters_df[
+            starters_df["Real_Pos"].astype(str).str.strip().str.upper() == pos_key
+        ]
+        if not pos_starters.empty:
+            proj_series = pd.to_numeric(pos_starters["Matchup_Proj"], errors="coerce").fillna(0.0)
+            min_idx = proj_series.idxmin()
+            starter_proj = round(float(proj_series.loc[min_idx]), 1)
+            starter_name = str(pos_starters.loc[min_idx, "Player"])
+
+    waiver_proj = round(float(best_waiver["Matchup_Proj"]), 1)
+    delta = compute_add_drop_delta(waiver_proj, starter_proj)
+    if starter_name is not None and delta <= 0.0:
+        return None
+
+    return {
+        "Player": str(best_waiver["Player"]),
+        "NFL_Team": str(best_waiver["NFL_Team"]),
+        "Opponent": str(best_waiver["Opponent"]),
+        "Opp_Def_Rank": int(best_waiver["Opp_Def_Rank"]),
+        "Matchup_Proj": waiver_proj,
+        "Starter_Player": starter_name,
+        "Starter_Proj": starter_proj,
+        "Delta": delta,
+    }
 
 
 def build_demo_roster(ppg_dict=None, player_catalog=None, scoring_format=DEFAULT_SCORING_FORMAT):
