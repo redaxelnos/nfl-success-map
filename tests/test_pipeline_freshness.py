@@ -91,40 +91,9 @@ def test_manifest_and_csv_schemas():
     assert "last_run_utc" in manifest
     assert manifest["season"] >= 2026
     assert manifest["latest_completed_week"] > 11
-    assert set(manifest["row_counts"].keys()) == {
-        "weekly_predictions.csv",
-        "team_rankings.csv",
-        "model_metrics.csv",
-        "feature_weights.csv",
-    }
+    assert set(manifest["row_counts"].keys()) == set(update_model.OUTPUT_CSV_SCHEMAS.keys())
 
-    expected_schemas = {
-        "weekly_predictions.csv": [
-            "game_id",
-            "season",
-            "week",
-            "home_team",
-            "away_team",
-            "home_win_prob",
-            "away_win_prob",
-            "model_margin",
-            "market_margin",
-            "home_edge",
-            "result",
-        ],
-        "team_rankings.csv": [
-            "abbr",
-            "Off",
-            "Def",
-            "TO",
-            "SOS",
-            "Rating",
-            "BasePlayoff",
-        ],
-        "model_metrics.csv": ["accuracy", "brier_score", "log_loss", "date"],
-        "feature_weights.csv": ["Feature", "Importance"],
-    }
-    for filename, expected_cols in expected_schemas.items():
+    for filename, expected_cols in update_model.OUTPUT_CSV_SCHEMAS.items():
         df = pd.read_csv(REPO_ROOT / filename)
         assert list(df.columns) == expected_cols
         assert manifest["row_counts"][filename] == len(df)
@@ -357,3 +326,164 @@ def test_update_workflow_has_pr_failure_annotation_and_artifact_fallback():
     assert "failure()" in str(upload_step.get("if", ""))
     assert upload_step["with"]["retention-days"] == 7
     assert "data_manifest.json" in str(upload_step["with"]["path"])
+
+
+def _write_synthetic_pipeline_fixtures(tmp_path: Path, years: list[int]) -> tuple[Path, str]:
+    """Generate deterministic local schedule and PBP parquet fixtures for all 32 teams."""
+    import numpy as np
+
+    rng = np.random.default_rng(2026)
+    teams = sorted(update_model.TEAM_CONF.keys())
+    assert len(teams) == 32
+    team_strength = {
+        team: float(s) for team, s in zip(teams, np.linspace(-1.2, 1.2, 32), strict=True)
+    }
+
+    active_year = years[-1]
+    sched_rows = []
+
+    for year in years:
+        pbp_rows = []
+        # 2 completed weeks per season (32 games/season = 128 completed games across 4 seasons)
+        # plus 1 upcoming week in active_year so predictions & Monte Carlo execute end to end.
+        weeks = [1, 2, 3] if year == active_year else [1, 2]
+        for week in weeks:
+            rotated = teams[(week * 3) % 32 :] + teams[: (week * 3) % 32]
+            for idx in range(0, 32, 2):
+                home, away = rotated[idx], rotated[idx + 1]
+                if (idx // 2 + week) % 2 == 1:
+                    home, away = away, home
+                game_id = f"{year}_{week:02d}_{away}_{home}"
+                true_diff = 1.5 + 4.5 * (team_strength[home] - team_strength[away])
+                spread_line = round(float(true_diff + rng.normal(0.0, 1.0)), 1)
+                total_line = round(float(45.0 + rng.normal(0.0, 2.5)), 1)
+
+                is_upcoming = year == active_year and week == 3
+                if is_upcoming:
+                    result = np.nan
+                else:
+                    # Keep home/away win labels balanced across every week for TimeSeriesSplit CV
+                    raw_margin = true_diff + float(rng.normal(0.0, 6.0))
+                    if abs(raw_margin) < 1.0:
+                        raw_margin = 3.0 if (idx // 2) % 2 == 0 else -3.0
+                    result = round(raw_margin, 1)
+
+                sched_rows.append(
+                    {
+                        "game_id": game_id,
+                        "season": year,
+                        "game_type": "REG",
+                        "week": week,
+                        "home_team": home,
+                        "away_team": away,
+                        "result": result,
+                        "spread_line": spread_line,
+                        "total_line": total_line,
+                    }
+                )
+
+                if not is_upcoming:
+                    for offense, defense in ((home, away), (away, home)):
+                        edge = team_strength[offense] - team_strength[defense]
+                        # Early-down pass play
+                        pbp_rows.append(
+                            {
+                                "game_id": game_id,
+                                "season": year,
+                                "week": week,
+                                "posteam": offense,
+                                "defteam": defense,
+                                "pass": 1,
+                                "rush": 0,
+                                "qtr": 1,
+                                "wp": 0.5,
+                                "down": 1.0,
+                                "epa": float(0.08 + 0.18 * edge + rng.normal(0.0, 0.05)),
+                                "yards_gained": 22.0 if edge > 0 else 8.0,
+                                "interception": 1.0 if edge < -0.8 else 0.0,
+                                "fumble": 0.0,
+                                "fumble_lost": 0.0,
+                            }
+                        )
+                        # Rush play
+                        pbp_rows.append(
+                            {
+                                "game_id": game_id,
+                                "season": year,
+                                "week": week,
+                                "posteam": offense,
+                                "defteam": defense,
+                                "pass": 0,
+                                "rush": 1,
+                                "qtr": 2,
+                                "wp": 0.5,
+                                "down": 2.0,
+                                "epa": float(-0.02 + 0.12 * edge + rng.normal(0.0, 0.05)),
+                                "yards_gained": 14.0 if edge > 0.2 else 4.0,
+                                "interception": 0.0,
+                                "fumble": 1.0 if edge < -1.0 else 0.0,
+                                "fumble_lost": 1.0 if edge < -1.0 else 0.0,
+                            }
+                        )
+
+        pd.DataFrame(pbp_rows)[update_model.PBP_COLUMNS].to_parquet(
+            tmp_path / f"play_by_play_{year}.parquet", index=False
+        )
+
+    schedule_path = tmp_path / "games.parquet"
+    pd.DataFrame(sched_rows)[update_model.SCHEDULE_COLUMNS].to_parquet(schedule_path, index=False)
+    return schedule_path, str(tmp_path / "play_by_play_{year}.parquet")
+
+
+def test_synthetic_pipeline_end_to_end_outputs_and_manifest(tmp_path):
+    current_year = update_model.get_active_nfl_season()
+    years = [current_year - 3, current_year - 2, current_year - 1, current_year]
+    schedule_path, pbp_template = _write_synthetic_pipeline_fixtures(tmp_path, years)
+
+    env = os.environ.copy()
+    env["NFLVERSE_SCHEDULE_URL"] = str(schedule_path)
+    env["NFLVERSE_PBP_URL_TEMPLATE"] = pbp_template
+
+    result = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "update_model.py")],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, (
+        f"update_model.py failed on synthetic fixtures:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+    )
+
+    manifest_path = tmp_path / "data_manifest.json"
+    assert manifest_path.exists()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["season"] == current_year
+    assert manifest["seasons_ingested"] == years
+    assert manifest["latest_completed_week"] == 2
+    assert set(manifest["row_counts"].keys()) == set(update_model.OUTPUT_CSV_SCHEMAS.keys())
+
+    generated = {}
+    for filename, expected_cols in update_model.OUTPUT_CSV_SCHEMAS.items():
+        csv_path = tmp_path / filename
+        assert csv_path.exists(), f"Expected generated artifact {filename}"
+        df = pd.read_csv(csv_path)
+        assert list(df.columns) == expected_cols
+        assert manifest["row_counts"][filename] == len(df)
+        assert len(df) > 0
+        generated[filename] = df
+
+    rankings = generated["team_rankings.csv"]
+    assert len(rankings) == 32
+    assert rankings["abbr"].is_unique
+    assert rankings["OffEPA"].notna().all()
+    assert rankings["DefEPA"].notna().all()
+    assert set(rankings["Conf"]) == {"AFC", "NFC"}
+    assert rankings["Div"].notna().all()
+
+    weekly = generated["weekly_predictions.csv"]
+    assert len(weekly) == 48  # 32 completed (weeks 1-2) + 16 upcoming (week 3)
+    assert weekly["game_id"].is_unique
+
+    assert len(generated["feature_weights.csv"]) == 9
+    assert len(generated["model_metrics.csv"]) == 1

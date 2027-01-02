@@ -4,6 +4,7 @@
   "repository": "redaxelnos/nfl-success-map",
   "generated_at_utc": "2026-12-30T03:04:55Z",
   "last_run_utc": "2026-12-30T03:04:55Z",
+  "last_run_utc": "2027-01-02T18:41:12Z",
   "season": 2026,
   "seasons_ingested": [
     2023,
@@ -11,11 +12,11 @@
     2025,
     2026
   ],
-  "latest_completed_week": 16,
+  "latest_completed_week": 17,
   "row_counts": {
     "weekly_predictions.csv": 272,
     "team_rankings.csv": 32,
-    "model_metrics.csv": 15,
+    "model_metrics.csv": 16,
     "feature_weights.csv": 9
   },
   "datasets": [

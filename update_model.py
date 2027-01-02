@@ -77,6 +77,41 @@ PBP_COLUMNS = [
 ]
 MANIFEST_FILE = "data_manifest.json"
 
+WEEKLY_PREDICTIONS_COLUMNS = [
+    "game_id",
+    "season",
+    "week",
+    "home_team",
+    "away_team",
+    "home_win_prob",
+    "away_win_prob",
+    "model_margin",
+    "market_margin",
+    "home_edge",
+    "result",
+]
+TEAM_RANKINGS_COLUMNS = [
+    "abbr",
+    "Off",
+    "Def",
+    "TO",
+    "SOS",
+    "Rating",
+    "BasePlayoff",
+    "OffEPA",
+    "DefEPA",
+    "Conf",
+    "Div",
+]
+MODEL_METRICS_COLUMNS = ["accuracy", "brier_score", "log_loss", "date"]
+FEATURE_WEIGHTS_COLUMNS = ["Feature", "Importance"]
+OUTPUT_CSV_SCHEMAS = {
+    "weekly_predictions.csv": WEEKLY_PREDICTIONS_COLUMNS,
+    "team_rankings.csv": TEAM_RANKINGS_COLUMNS,
+    "model_metrics.csv": MODEL_METRICS_COLUMNS,
+    "feature_weights.csv": FEATURE_WEIGHTS_COLUMNS,
+}
+
 TEAM_MODEL_FEATURES = (
     "off_early_pass_epa",
     "off_rush_epa",
@@ -88,6 +123,10 @@ TEAM_MODEL_FEATURES = (
     "def_explosive",
     "exp_to_margin",
 )
+EXPANDED_TEAM_METRICS = (
+    *TEAM_MODEL_FEATURES,
+    "actual_to_margin",
+)
 
 
 def _aggregate_team_side(pbp_df, team_col, prefix):
@@ -95,6 +134,7 @@ def _aggregate_team_side(pbp_df, team_col, prefix):
         pbp_df.groupby(["game_id", "season", "week", team_col])
         .agg(
             **{
+                f"{prefix}_epa": ("epa", "mean"),
                 f"{prefix}_early_pass_epa": ("early_pass_epa", "mean"),
                 f"{prefix}_rush_epa": ("rush_epa", "mean"),
                 f"{prefix}_success": ("success", "mean"),
@@ -219,6 +259,55 @@ def load_nflverse_pbp(years, pbp_url_template=None):
     return pbp_df
 
 
+def add_pregame_cumulative_features(team_games, cols=EXPANDED_TEAM_METRICS):
+    """Compute strictly pre-game shifted expanding means for historical training rows."""
+    expanded = team_games.sort_values(["season", "week"]).reset_index(drop=True).copy()
+    cols_list = list(cols)
+
+    for c in cols_list:
+        expanded[f"cum_{c}"] = expanded.groupby(["season", "team"])[c].transform(
+            lambda x: x.expanding().mean().shift(1)
+        )
+
+    season_means = expanded.groupby(["season", "team"])[cols_list].mean().reset_index()
+    season_means["season"] += 1
+    season_means = season_means.rename(columns={c: f"prev_{c}" for c in cols_list})
+
+    expanded = pd.merge(expanded, season_means, on=["season", "team"], how="left")
+    for c in cols_list:
+        expanded[f"cum_{c}"] = expanded[f"cum_{c}"].fillna(expanded[f"prev_{c}"]).fillna(0)
+    return expanded
+
+
+def build_latest_team_metrics(team_games, all_teams, ranking_year, cols=EXPANDED_TEAM_METRICS):
+    """Build live team metrics from unshifted completed-game season means.
+
+    Uses ``curr[c].mean()`` across all completed games in ``ranking_year`` so every
+    team's most recent completed game is reflected immediately, falling back to
+    ``prev[c].mean()`` from ``ranking_year - 1`` when ``curr`` is empty (or ``0.0``
+    if neither season has data).
+    """
+    cols_list = list(cols)
+    latest_metrics = {}
+    for t in all_teams:
+        curr = team_games[(team_games["season"] == ranking_year) & (team_games["team"] == t)]
+        if not curr.empty:
+            source = curr
+        else:
+            source = team_games[
+                (team_games["season"] == ranking_year - 1) & (team_games["team"] == t)
+            ]
+
+        if not source.empty:
+            means = source[cols_list].mean()
+            latest_metrics[t] = {
+                c: float(means[c]) if pd.notna(means[c]) else 0.0 for c in cols_list
+            }
+        else:
+            latest_metrics[t] = dict.fromkeys(cols_list, 0.0)
+    return latest_metrics
+
+
 def compute_ranking_year_turnover_margin(raw_pbp, ranking_year):
     """Compute per-team turnover margin for ranking_year without copying unused seasons."""
     to_pbp = raw_pbp[raw_pbp["season"] == ranking_year].copy()
@@ -298,7 +387,7 @@ def extract_feature_weights(team_rating_pipe, team_features=TEAM_EFFICIENCY_FEAT
         base_name = feat.replace("home_", "").replace("away_", "").replace("_", " ").title()
         imp_dict[base_name] = imp_dict.get(base_name, 0.0) + abs(float(w))
     return (
-        pd.DataFrame(list(imp_dict.items()), columns=["Feature", "Importance"])
+        pd.DataFrame(list(imp_dict.items()), columns=FEATURE_WEIGHTS_COLUMNS)
         .sort_values("Importance", ascending=False)
         .reset_index(drop=True)
     )
@@ -356,6 +445,167 @@ def build_season_predictions(
         np.nan,
     )
     return scored
+
+
+def evaluate_out_of_sample_prob_model(completed, tscv, features=MODEL_FEATURES):
+    """Evaluate production prob_pipe out-of-sample on an 80/20 chronological split."""
+    split_idx = int(len(completed) * 0.8)
+    train_df = completed.iloc[:split_idx]
+    test_df = completed.iloc[split_idx:]
+
+    eval_medians = compute_feature_medians(train_df, features)
+    X_train = impute_features(train_df, features, eval_medians, neutral_spread=True)
+    X_test = impute_features(test_df, features, eval_medians, neutral_spread=True)
+    y_train = train_df["home_win"]
+    y_test = test_df["home_win"]
+
+    eval_pipe = build_prediction_pipelines(tscv)[0]
+    eval_pipe.fit(X_train, y_train)
+    preds = eval_pipe.predict(X_test)
+    probs = eval_pipe.predict_proba(X_test)[:, 1]
+    return {
+        "eval_pipe": eval_pipe,
+        "eval_medians": eval_medians,
+        "X_train": X_train,
+        "X_test": X_test,
+        "accuracy": float(accuracy_score(y_test, preds)),
+        "brier_score": float(brier_score_loss(y_test, probs)),
+        "log_loss": float(log_loss(y_test, probs)),
+    }
+
+
+def _select_conference_playoff_mask(conf_teams, scores_2d, team_div):
+    """Select 4 division winners + 3 wild-card bids per simulation for one conference."""
+    n_teams, n_sims = scores_2d.shape
+    made_playoffs = np.zeros((n_teams, n_sims), dtype=bool)
+    sim_cols = np.arange(n_sims)
+
+    div_groups = {}
+    for idx, team in enumerate(conf_teams):
+        div = team_div.get(team)
+        if div:
+            div_groups.setdefault(div, []).append(idx)
+
+    for div in sorted(div_groups):
+        div_idx = np.asarray(div_groups[div], dtype=int)
+        winner_pos = np.argmax(scores_2d[div_idx, :], axis=0)
+        made_playoffs[div_idx[winner_pos], sim_cols] = True
+
+    n_wildcards = min(3, max(0, n_teams - len(div_groups)))
+    if n_wildcards > 0:
+        remaining_scores = np.where(made_playoffs, -np.inf, scores_2d)
+        wc_idx = np.argsort(-remaining_scores, axis=0)[:n_wildcards, :]
+        for k in range(n_wildcards):
+            valid = np.isfinite(remaining_scores[wc_idx[k], sim_cols])
+            made_playoffs[wc_idx[k, valid], sim_cols[valid]] = True
+
+    return made_playoffs
+
+
+def simulate_playoff_probabilities(
+    season_games,
+    all_teams,
+    *,
+    n_sims=10000,
+    seed=42,
+    team_conf=None,
+    team_div=None,
+):
+    """Simulate NFL playoff probabilities with 4 division winners + 3 wild cards per conference.
+
+    Resolves completed seasons (no upcoming games, >= 1 completed game) to binary 100.0% / 0.0%
+    standings using wins, point differential, and deterministic seeded tiebreaks. Falls back to
+    50.0% when no season games exist.
+    """
+    conf_map = TEAM_CONF if team_conf is None else team_conf
+    div_map = TEAM_DIV if team_div is None else team_div
+    ordered_teams = sorted(all_teams)
+    playoff_probs = dict.fromkeys(all_teams, 50.0)
+
+    if season_games is None or season_games.empty:
+        return playoff_probs
+
+    completed = season_games[season_games["result"].notna()]
+    upcoming = season_games[season_games["result"].isna()]
+    if completed.empty and upcoming.empty:
+        return playoff_probs
+
+    base_wins = dict.fromkeys(ordered_teams, 0.0)
+    base_pt_diff = dict.fromkeys(ordered_teams, 0.0)
+    for _, g in completed.iterrows():
+        h, a, res = g["home_team"], g["away_team"], float(g["result"])
+        if h in base_pt_diff:
+            base_pt_diff[h] += res
+        if a in base_pt_diff:
+            base_pt_diff[a] -= res
+        if res > 0:
+            if h in base_wins:
+                base_wins[h] += 1.0
+        elif res < 0:
+            if a in base_wins:
+                base_wins[a] += 1.0
+        else:
+            if h in base_wins:
+                base_wins[h] += 0.5
+            if a in base_wins:
+                base_wins[a] += 0.5
+
+    rng = np.random.default_rng(seed)
+
+    if upcoming.empty:
+        tie_noise = {t: float(rng.random()) for t in ordered_teams}
+        for conf in ("AFC", "NFC"):
+            conf_teams = [t for t in ordered_teams if conf_map.get(t) == conf]
+            if not conf_teams:
+                continue
+            ranked = sorted(
+                conf_teams,
+                key=lambda t: (base_wins[t], base_pt_diff[t], tie_noise[t]),
+                reverse=True,
+            )
+            selected = set()
+            seen_divs = set()
+            for t in ranked:
+                div = div_map.get(t)
+                if div and div not in seen_divs:
+                    seen_divs.add(div)
+                    selected.add(t)
+            wildcards = [t for t in ranked if t not in selected][:3]
+            selected.update(wildcards)
+            for t in conf_teams:
+                playoff_probs[t] = 100.0 if t in selected else 0.0
+        return playoff_probs
+
+    sim_draws = rng.random((n_sims, len(upcoming)))
+    home_probs = upcoming["home_win_prob"].fillna(0.5).to_numpy(dtype=float)
+    sim_hw = (sim_draws < home_probs).astype(float)
+    sim_aw = 1.0 - sim_hw
+
+    sim_st = {t: np.full(n_sims, base_wins.get(t, 0.0), dtype=float) for t in ordered_teams}
+    for i, (h, a) in enumerate(
+        zip(
+            upcoming["home_team"].to_numpy(),
+            upcoming["away_team"].to_numpy(),
+            strict=False,
+        )
+    ):
+        if h in sim_st:
+            sim_st[h] += sim_hw[:, i]
+        if a in sim_st:
+            sim_st[a] += sim_aw[:, i]
+    for t in ordered_teams:
+        sim_st[t] += rng.random(n_sims) * 0.1
+
+    for conf in ("AFC", "NFC"):
+        conf_teams = [t for t in ordered_teams if conf_map.get(t) == conf]
+        if not conf_teams:
+            continue
+        conf_scores = np.array([sim_st[t] for t in conf_teams], dtype=float)
+        made_playoffs = _select_conference_playoff_mask(conf_teams, conf_scores, div_map)
+        for i, t in enumerate(conf_teams):
+            playoff_probs[t] = float(np.sum(made_playoffs[i, :]) / n_sims * 100.0)
+
+    return playoff_probs
 
 
 def merge_prediction_ledger(fresh_preds, sched, pred_file="weekly_predictions.csv", backfill=False):
@@ -449,13 +699,17 @@ def main(backfill=False):
         team_games["off_ints"] + team_games["off_fumbles_lost"]
     )
 
+    cols_to_expand = list(EXPANDED_TEAM_METRICS)
+    team_games = add_pregame_cumulative_features(team_games, cols_to_expand)
     team_games = team_games.sort_values(["season", "week"]).reset_index(drop=True)
 
     cols_to_expand = [
+        "off_epa",
         "off_early_pass_epa",
         "off_rush_epa",
         "off_success",
         "off_explosive",
+        "def_epa",
         "def_early_pass_epa",
         "def_rush_epa",
         "def_success",
@@ -522,35 +776,21 @@ def main(backfill=False):
     # Extract feature weights from the market-free team efficiency model
     try:
         w_df = extract_feature_weights(team_rating_pipe, team_features)
-        w_df.to_csv("feature_weights.csv", index=False)
+        w_df[FEATURE_WEIGHTS_COLUMNS].to_csv("feature_weights.csv", index=False)
     except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
         print(f"Could not export feature weights: {e}")
 
     # Out-of-Sample Logging
     if len(completed) > 50:
-        split_idx = int(len(completed) * 0.8)
-        X_raw = completed[features]
-        X_train, X_test = X_raw.iloc[:split_idx], X_raw.iloc[split_idx:]
-        y_train, y_test = y_prob.iloc[:split_idx], y_prob.iloc[split_idx:]
-
-        eval_pipe = Pipeline(
-            [
-                ("imputer", SimpleImputer(strategy="median")),
-                ("scaler", StandardScaler()),
-                ("model", LogisticRegressionCV(Cs=10, cv=tscv, max_iter=1000)),
-            ]
-        )
-        eval_pipe.fit(X_train, y_train)
-        preds = eval_pipe.predict(X_test)
-        probs = eval_pipe.predict_proba(X_test)[:, 1]
+        eval_res = evaluate_out_of_sample_prob_model(completed, tscv, features)
 
         new_metric = pd.DataFrame(
             [
                 {
                     "date": run_ts.strftime("%Y-%m-%d"),
-                    "accuracy": float(accuracy_score(y_test, preds)),
-                    "brier_score": float(brier_score_loss(y_test, probs)),
-                    "log_loss": float(log_loss(y_test, probs)),
+                    "accuracy": eval_res["accuracy"],
+                    "brier_score": eval_res["brier_score"],
+                    "log_loss": eval_res["log_loss"],
                 }
             ]
         )
@@ -566,23 +806,12 @@ def main(backfill=False):
                 m_df = new_metric
         else:
             m_df = new_metric
-        m_df.to_csv(metrics_file, index=False)
+        m_df[MODEL_METRICS_COLUMNS].to_csv(metrics_file, index=False)
 
     # -------------------------------------------------------------------------
     # PART C: POWER RATINGS (MARKET-FREE NEUTRAL-SITE)
     # -------------------------------------------------------------------------
-    latest_metrics = {}
-    for t in all_teams:
-        curr = team_games[(team_games["season"] == ranking_year) & (team_games["team"] == t)]
-        if not curr.empty:
-            latest_metrics[t] = {c: curr[f"cum_{c}"].iloc[-1] for c in cols_to_expand}
-        else:
-            prev = team_games[
-                (team_games["season"] == ranking_year - 1) & (team_games["team"] == t)
-            ]
-            latest_metrics[t] = {
-                c: prev[f"cum_{c}"].iloc[-1] if not prev.empty else 0.0 for c in cols_to_expand
-            }
+    latest_metrics = build_latest_team_metrics(team_games, all_teams, ranking_year, cols_to_expand)
 
     avg_features = X.mean().to_dict()
     ratings = {}
@@ -621,20 +850,9 @@ def main(backfill=False):
             season_games, prob_pipe, margin_pipe, feature_medians, features
         )
 
-        out_cols = [
-            "game_id",
-            "season",
-            "week",
-            "home_team",
-            "away_team",
-            "home_win_prob",
-            "away_win_prob",
-            "model_margin",
-            "market_margin",
-            "home_edge",
-            "result",
+        fresh_preds = season_games[
+            [c for c in WEEKLY_PREDICTIONS_COLUMNS if c in season_games.columns]
         ]
-        fresh_preds = season_games[[c for c in out_cols if c in season_games.columns]]
 
         # IMMUTABLE LEDGER LOGIC: Never overwrite past predictions unless --backfill is passed.
         pred_file = "weekly_predictions.csv"
@@ -642,53 +860,13 @@ def main(backfill=False):
             fresh_preds, sched, pred_file=pred_file, backfill=backfill
         )
 
-        final_preds.to_csv(pred_file, index=False)
+        final_preds[[c for c in WEEKLY_PREDICTIONS_COLUMNS if c in final_preds.columns]].to_csv(
+            pred_file, index=False
+        )
         print("Exported Immutable Prediction Ledger to weekly_predictions.csv.")
 
-        # Monte Carlo Simulation
-        upcoming = season_games[season_games["result"].isna()]
-        if not upcoming.empty:
-            base_wins = dict.fromkeys(all_teams, 0.0)
-            for _, g in season_games[season_games["result"].notna()].iterrows():
-                if g["result"] > 0:
-                    base_wins[g["home_team"]] += 1.0
-                elif g["result"] < 0:
-                    base_wins[g["away_team"]] += 1.0
-                else:
-                    base_wins[g["home_team"]] += 0.5
-                    base_wins[g["away_team"]] += 0.5
-
-            n_sims = 10000
-            sim_draws = np.random.rand(n_sims, len(upcoming))
-            sim_hw = (sim_draws < upcoming["home_win_prob"].to_numpy()).astype(float)
-            sim_aw = 1.0 - sim_hw
-
-            sim_st = {t: np.full(n_sims, base_wins.get(t, 0.0)) for t in all_teams}
-            for i, (h, a) in enumerate(
-                zip(
-                    upcoming["home_team"].to_numpy(),
-                    upcoming["away_team"].to_numpy(),
-                    strict=False,
-                )
-            ):
-                sim_st[h] += sim_hw[:, i]
-                sim_st[a] += sim_aw[:, i]
-            for t in all_teams:
-                sim_st[t] += np.random.rand(n_sims) * 0.1
-
-            afc_m = np.array(
-                [sim_st[t] for t in [x for x in all_teams if TEAM_CONF.get(x) == "AFC"]]
-            )
-            nfc_m = np.array(
-                [sim_st[t] for t in [x for x in all_teams if TEAM_CONF.get(x) == "NFC"]]
-            )
-            afc_p = afc_m >= np.partition(afc_m, -7, axis=0)[-7, :]
-            nfc_p = nfc_m >= np.partition(nfc_m, -7, axis=0)[-7, :]
-
-            for i, t in enumerate([x for x in all_teams if TEAM_CONF.get(x) == "AFC"]):
-                playoff_probs[t] = (np.sum(afc_p[i, :]) / n_sims) * 100.0
-            for i, t in enumerate([x for x in all_teams if TEAM_CONF.get(x) == "NFC"]):
-                playoff_probs[t] = (np.sum(nfc_p[i, :]) / n_sims) * 100.0
+        # Playoff Seeding & Monte Carlo Simulation
+        playoff_probs = simulate_playoff_probabilities(season_games, all_teams)
 
     # -------------------------------------------------------------------------
     # PART E: EXPORT RANKINGS
@@ -726,16 +904,16 @@ def main(backfill=False):
     ranking_rows = [
         {
             "abbr": t,
-            "raw_off": latest_metrics[t]["off_early_pass_epa"],
-            "raw_def": latest_metrics[t]["def_success"],
+            "raw_off": latest_metrics[t]["off_epa"],
+            "raw_def": latest_metrics[t]["def_epa"],
             "OffEPA": (
-                round(float(latest_metrics[t]["off_early_pass_epa"]), 4)
-                if pd.notna(latest_metrics[t]["off_early_pass_epa"])
+                round(float(latest_metrics[t]["off_epa"]), 4)
+                if pd.notna(latest_metrics[t]["off_epa"])
                 else np.nan
             ),
             "DefEPA": (
-                round(float(latest_metrics[t]["def_success"]), 4)
-                if pd.notna(latest_metrics[t]["def_success"])
+                round(float(latest_metrics[t]["def_epa"]), 4)
+                if pd.notna(latest_metrics[t]["def_epa"])
                 else np.nan
             ),
             "Conf": TEAM_CONF.get(t, ""),
@@ -752,21 +930,7 @@ def main(backfill=False):
     if not rank_df.empty:
         rank_df["Off"] = rank_df["raw_off"].rank(ascending=False, method="min").astype(int)
         rank_df["Def"] = rank_df["raw_def"].rank(ascending=True, method="min").astype(int)
-        rank_df[
-            [
-                "abbr",
-                "Off",
-                "Def",
-                "TO",
-                "SOS",
-                "Rating",
-                "BasePlayoff",
-                "OffEPA",
-                "DefEPA",
-                "Conf",
-                "Div",
-            ]
-        ].to_csv("team_rankings.csv", index=False)
+        rank_df[TEAM_RANKINGS_COLUMNS].to_csv("team_rankings.csv", index=False)
 
     # -------------------------------------------------------------------------
     # PART F: WRITE DATA FRESHNESS MANIFEST (portfolio-data-contract v2)
@@ -792,6 +956,7 @@ def main(backfill=False):
         ),
     ]
     run_ts_iso = run_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+    output_files = list(OUTPUT_CSV_SCHEMAS.keys())
     row_counts = {}
     for _, filename, _ in dataset_specs:
         if os.path.exists(filename):
